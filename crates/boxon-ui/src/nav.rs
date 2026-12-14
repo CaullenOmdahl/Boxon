@@ -86,7 +86,7 @@ impl FocusNode {
     pub fn from_report(id: &str, x: f32, y: f32, w: f32, h: f32, kind: NodeKind) -> Self {
         let actions = match kind {
             NodeKind::Button => vec![hint(GlyphKind::A, "Select")],
-            NodeKind::Selector => vec![hint(GlyphKind::Arrows, "Change")],
+            NodeKind::Selector => vec![hint(GlyphKind::Arrows, "Change"), hint(GlyphKind::A, "Next")],
             NodeKind::Toggle => vec![hint(GlyphKind::A, "Toggle")],
             NodeKind::Hold => vec![hint(GlyphKind::A, "Hold to confirm")],
             NodeKind::Field => vec![hint(GlyphKind::A, "Edit")],
@@ -341,6 +341,18 @@ impl NavEngine {
         self.auto_focus = false;
     }
 
+    /// Requests focus on `id` immediately if already registered, or as soon as it reports.
+    pub fn request_focus(&mut self, id: &str) {
+        if self.nodes.contains_key(id) {
+            self.cancel_hold();
+            self.focused = Some(id.to_owned());
+            self.restore = None;
+            self.auto_focus = false;
+        } else {
+            self.restore = Some(id.to_owned());
+        }
+    }
+
     /// Focus id remembered for a context.
     #[must_use]
     pub fn remembered(&self, route: UiRoute, sheet: SheetKind) -> Option<&str> {
@@ -462,6 +474,7 @@ impl NavEngine {
                     };
                     NavOutcome::Idle
                 }
+                Some(node) if node.is_selector => NavOutcome::Step(node.id, 1),
                 Some(node) => NavOutcome::Activate(node.id),
                 None => NavOutcome::Idle,
             },

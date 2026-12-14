@@ -2,7 +2,6 @@
 
 import { Mode } from "../tokens/mode.slint";
 import { Scale } from "../tokens/scale.slint";
-import { Motion } from "../tokens/motion.slint";
 import { Focus } from "../kit/lid.slint";
 
 export component Scroller inherits Flickable {
@@ -12,8 +11,9 @@ export component Scroller inherits Flickable {
     property <length> focus-h: Focus.height;
     property <bool> nav: root.active && Focus.visible && Mode.keyboard-nav;
 
-    animate content-y { duration: Motion.move; }
-
+    // INVARIANT (#339): Snap content-y immediately with a 0.5px deadband rather than animating
+    // content-y, preventing an asymptotic Focus.y <-> content-y feedback loop that keeps Slint
+    // animations active indefinitely and stalls the focus Lid.
     function keep-focus-visible() {
         if (!root.nav) {
             return;
@@ -21,9 +21,9 @@ export component Scroller inherits Flickable {
         let top = root.absolute-position.y;
         let pad = Scale.u * 6;
         let lowest = Math.min(0px, root.height - root.content-height);
-        if (Focus.y < top + pad) {
+        if (Focus.y < top + pad - 0.5px) {
             root.content-y = Math.min(0px, root.content-y + (top + pad - Focus.y));
-        } else if (Focus.y + Focus.height > top + root.height - pad) {
+        } else if (Focus.y + Focus.height > top + root.height - pad + 0.5px) {
             root.content-y = Math.max(lowest, root.content-y - (Focus.y + Focus.height - (top + root.height - pad)));
         }
     }

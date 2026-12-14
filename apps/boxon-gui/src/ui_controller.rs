@@ -25,12 +25,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use boxon_core::controller::remap::{PlayerLeds, UNBOUND};
 use boxon_core::controller::{BackendRequest, FaceLayout, Family, PromptStyle};
-use boxon_ui::binding::{NavBinding, bind_app_nav};
+use boxon_ui::binding::NavBinding;
 use boxon_ui::model::{
     SystemOptions, TuneOptions, button, hold, readout, section, selector, system_sections,
     toggle, tune_sections,
 };
-use boxon_ui::nav::{NavInput, NavOutcome};
+use boxon_ui::nav::{NavEngine, NavInput, NavOutcome};
 use boxon_ui::{
     AppState, BoxonApp, Focus, LibraryTitle, Mode, PresetItem, PresetOrigin as UiPresetOrigin,
     SaveItem, SettingItem, SettingSection, ShaderState, SheetKind, Shell, StatusTone, Surface,
@@ -165,9 +165,10 @@ pub struct GuiController {
 struct ControllerState {
     core: Arc<AppCore>,
     app_weak: slint::Weak<BoxonApp>,
-    binding: NavBinding,
+    binding: Rc<NavBinding>,
     gamepad: HostGamepad,
     was_a_held: bool,
+    last_tick: Instant,
     advanced_open: bool,
     toast_hide_at: Option<Instant>,
     undo_action: Option<UndoAction>,
@@ -236,12 +237,18 @@ impl GuiController {
             {
                 active_controller_profile = fam.id().to_owned();
             }
-            if shell == boxon_ui::Shell::Leanback || !gamepad.connected_pads().is_empty() {
-                app.global::<Mode>().set_gamepad_nav(true);
-            }
+        }
+        if shell == Shell::Leanback || (!headless_test_mode && !gamepad.connected_pads().is_empty()) {
+            let mode = app.global::<Mode>();
+            mode.set_gamepad_nav(true);
+            mode.set_keyboard_nav(true);
         }
 
-        let binding = bind_app_nav(app);
+        let binding = Rc::new(NavBinding::wire(
+            app,
+            Rc::new(RefCell::new(NavEngine::new())),
+        ));
+        binding.engine().borrow_mut().request_focus("library.primary");
         let (tx, rx) = mpsc::channel();
         let state = Rc::new(RefCell::new(ControllerState {
             core: Arc::clone(&core),
@@ -249,6 +256,7 @@ impl GuiController {
             binding,
             gamepad,
             was_a_held: false,
+            last_tick: Instant::now(),
             advanced_open: false,
             toast_hide_at: None,
             undo_action: None,
@@ -282,9 +290,7 @@ impl GuiController {
             TimerMode::Repeated,
             Duration::from_millis(16),
             move || {
-                if let Ok(mut st) = timer_state.try_borrow_mut() {
-                    st.tick();
-                }
+                tick_frame(&timer_state);
             },
         );
 
@@ -300,10 +306,45 @@ impl GuiController {
             st.drain_messages();
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_pad_inputs(&self, inputs: &[NavInput], dt: Duration) {
+        let step = {
+            let mut st = self.inner.borrow_mut();
+            st.drain_messages();
+            st.app_weak
+                .upgrade()
+                .map(|app| (app, Rc::clone(&st.binding)))
+        };
+        if let Some((app, binding)) = step {
+            for &nav_in in inputs {
+                let _ = binding.input(&app, nav_in);
+            }
+            let _ = binding.pump(&app, dt);
+        }
+    }
+}
+
+fn tick_frame(state: &Rc<RefCell<ControllerState>>) {
+    let step = {
+        let Ok(mut st) = state.try_borrow_mut() else {
+            return;
+        };
+        st.poll_step()
+    };
+    // INVARIANT (#339): Drop RefMut<ControllerState> before driving NavBinding::input/pump so
+    // synchronous Slint callbacks (on_activate, on_step, on_hold_confirmed, on_route_changed,
+    // on_sheet_changed, on_outcome) never hit BorrowMutError.
+    if let Some((app, binding, inputs, dt)) = step {
+        for nav_in in inputs {
+            let _ = binding.input(&app, nav_in);
+        }
+        let _ = binding.pump(&app, dt);
+    }
 }
 
 fn install_callbacks(app: &BoxonApp, state: Rc<RefCell<ControllerState>>) {
-    // NavEngine haptics + secondary X/Y shortcuts.
+    // NavEngine haptics, secondary X/Y shortcuts, and Guide toggle.
     {
         let state_cb = Rc::downgrade(&state);
         state.borrow().binding.on_outcome(move |outcome| {
@@ -314,19 +355,24 @@ fn install_callbacks(app: &BoxonApp, state: Rc<RefCell<ControllerState>>) {
                 return;
             };
             let cfg = st.core.config();
-            if cfg.ui_haptics && !st.headless_test_mode {
-                match outcome {
-                    NavOutcome::Moved(_) | NavOutcome::Route(_) => st.gamepad.rumble(0.12, 0.04, 18),
-                    NavOutcome::Step(_, _) | NavOutcome::Activate(_) => {
-                        st.gamepad.rumble(0.22, 0.08, 28)
-                    }
-                    NavOutcome::HoldConfirmed(_) => st.gamepad.rumble(0.45, 0.25, 65),
-                    _ => {}
-                }
+            if cfg.ui_haptics
+                && !st.headless_test_mode
+                && matches!(outcome, NavOutcome::HoldConfirmed(_))
+            {
+                st.gamepad.rumble(0.35, 0.20, 55);
             }
             match outcome {
                 NavOutcome::SecondaryX(node_id) => st.handle_secondary_x(node_id),
                 NavOutcome::SecondaryY(node_id) => st.handle_secondary_y(node_id),
+                NavOutcome::Guide => {
+                    if let Some(app) = st.app_weak.upgrade() {
+                        if app.global::<AppState>().get_sheet() != SheetKind::None {
+                            st.close_sheet(&app);
+                        } else {
+                            st.open_sheet(&app, SheetKind::Controllers);
+                        }
+                    }
+                }
                 _ => {}
             }
         });
@@ -365,13 +411,9 @@ fn install_callbacks(app: &BoxonApp, state: Rc<RefCell<ControllerState>>) {
         let state = Rc::clone(&state);
         app_state.on_toggle_section(move |id| {
             if let Ok(mut st) = state.try_borrow_mut()
-                && id.as_str() == "advanced"
+                && let Some(app) = st.app_weak.upgrade()
             {
-                st.advanced_open = !st.advanced_open;
-                if let Some(app) = st.app_weak.upgrade() {
-                    st.sync_tune(&app);
-                }
-                st.binding.invalidate();
+                st.toggle_section(&app, id.as_str());
             }
         });
     }
@@ -504,11 +546,45 @@ impl ControllerState {
         }
     }
 
-    fn tick(&mut self) {
+    fn navigate_to(&self, app: &BoxonApp, route: UiRoute) {
+        app.global::<AppState>().set_route(route);
+        match route {
+            UiRoute::Library => self.sync_library(app),
+            UiRoute::Tune => self.sync_tune(app),
+            UiRoute::System => self.sync_system(app),
+        }
+        self.binding.invalidate();
+    }
+
+    fn open_sheet(&mut self, app: &BoxonApp, kind: SheetKind) {
+        app.global::<AppState>().set_sheet(kind);
+        self.populate_sheet(app, kind);
+        self.binding.invalidate();
+    }
+
+    fn close_sheet(&mut self, app: &BoxonApp) {
+        self.open_sheet(app, SheetKind::None);
+    }
+
+    fn toggle_section(&mut self, app: &BoxonApp, id: &str) {
+        if id == "advanced" {
+            self.advanced_open = !self.advanced_open;
+            self.sync_tune(app);
+            self.binding.invalidate();
+        }
+    }
+
+    fn poll_step(&mut self) -> Option<(BoxonApp, Rc<NavBinding>, Vec<NavInput>, Duration)> {
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_tick)
+            .min(Duration::from_millis(100));
+        self.last_tick = now;
+
         self.drain_messages();
 
         if let Some(deadline) = self.toast_hide_at
-            && Instant::now() >= deadline
+            && now >= deadline
         {
             self.toast_hide_at = None;
             self.undo_action = None;
@@ -519,9 +595,7 @@ impl ControllerState {
             }
         }
 
-        let Some(app) = self.app_weak.upgrade() else {
-            return;
-        };
+        let app = self.app_weak.upgrade()?;
 
         let prev_pads = self.gamepad.connected_pads().to_vec();
         let events = self.gamepad.poll_events();
@@ -531,7 +605,9 @@ impl ControllerState {
                 if !self.user_picked_controller_profile && first.family != Family::Generic {
                     self.active_controller_profile = first.family.id().to_owned();
                 }
-                app.global::<Mode>().set_gamepad_nav(true);
+                let mode = app.global::<Mode>();
+                mode.set_gamepad_nav(true);
+                mode.set_keyboard_nav(true);
                 self.show_toast(
                     &app,
                     &format!("Controller connected: {}", first.display_label()),
@@ -563,17 +639,18 @@ impl ControllerState {
             PadButton::A
         };
         let a_held_now = self.gamepad.is_button_held(confirm_btn);
+        let mut inputs = Vec::with_capacity(events.len() + 1);
         for btn in events {
             if let Some(nav_in) = map_pad_button(btn, nintendo_swap) {
-                let _ = self.binding.input(&app, nav_in);
+                inputs.push(nav_in);
             }
         }
         if self.was_a_held && !a_held_now {
-            let _ = self.binding.input(&app, NavInput::ReleaseHold);
+            inputs.push(NavInput::ReleaseHold);
         }
         self.was_a_held = a_held_now;
 
-        let _ = self.binding.pump(&app, Duration::from_millis(16));
+        Some((app, Rc::clone(&self.binding), inputs, dt))
     }
 
     fn drain_messages(&mut self) {
@@ -629,7 +706,7 @@ impl ControllerState {
                         rep.kind.to_uppercase(),
                         rep.reason
                     )));
-                    s.invoke_open_sheet(SheetKind::ReportProblem);
+                    self.open_sheet(&app, SheetKind::ReportProblem);
                 }
             }
             UiMsg::Session(SessionEvent::Notice { tone, message }) => {
@@ -2111,34 +2188,36 @@ impl ControllerState {
             && let Some((pid, _)) = rest.split_once('.')
             && pid != "modified"
         {
-            app.global::<Focus>()
-                .set_current(SharedString::from(format!("preset.{pid}.delete")));
+            let target = format!("preset.{pid}.delete");
+            app.global::<Focus>().set_current(SharedString::from(target.as_str()));
+            self.binding.engine().borrow_mut().request_focus(&target);
             self.binding.invalidate();
             self.show_toast(&app, "Hold Confirm on Delete to remove this preset.", None);
         }
     }
 
-    fn handle_step(&mut self, id: &str, delta: i32) {
+    fn handle_step(&mut self, id: &str, delta: i32) -> bool {
         let Some(app) = self.app_weak.upgrade() else {
-            return;
+            return false;
         };
         if id == "autotune.mode" {
             let s = app.global::<AppState>();
             let next = wrap_step(s.get_autotune_index().max(0) as usize, 2, delta);
             s.set_autotune_index(next as i32);
-            return;
+            return true;
         }
         if id.starts_with("tune.") && self.step_tune(&app, id, delta) {
-            return;
+            return true;
         }
         if (id.starts_with("system.") || id.starts_with("updates.") || id.starts_with("dev."))
             && self.step_system_or_dev(&app, id, delta)
         {
-            return;
+            return true;
         }
         if id.starts_with("ov.") || id.starts_with("ctrl.") || id.starts_with("keys.") {
-            self.step_sheet(&app, id, delta);
+            return self.step_sheet(&app, id, delta);
         }
+        false
     }
 
     fn step_tune(&mut self, app: &BoxonApp, id: &str, delta: i32) -> bool {
@@ -2421,10 +2500,10 @@ impl ControllerState {
         true
     }
 
-    fn step_sheet(&mut self, app: &BoxonApp, id: &str, delta: i32) {
+    fn step_sheet(&mut self, app: &BoxonApp, id: &str, delta: i32) -> bool {
         if let Some(rest) = id.strip_prefix("ov.") {
             let Some(title) = self.core.selected_title() else {
-                return;
+                return false;
             };
             let dir = self.core.config_dir.join("titles");
             let mut ov = load_title_override(&dir, &title.title_id).unwrap_or_default();
@@ -2494,14 +2573,14 @@ impl ControllerState {
                         }
                     }
                 }
-                _ => return,
+                _ => return false,
             }
             if let Err(e) = save_title_override(&dir, &title.title_id, &ov) {
                 self.show_toast(app, &format!("Could not save title override: {e}"), None);
-                return;
+                return true;
             }
             self.sync_title_overrides_sheet(app);
-            return;
+            return true;
         }
 
         if let Some(rest) = id.strip_prefix("ctrl.") {
@@ -2585,16 +2664,16 @@ impl ControllerState {
                     );
                     cfg.controller = res.settings;
                 }
-                _ => return,
+                _ => return false,
             }
             if let Err(e) = self.core.save_and_sync_overlay(cfg) {
                 self.show_toast(app, &format!("Could not save controller settings: {e}"), None);
-                return;
+                return true;
             }
             self.sync_mode(app);
             self.sync_system(app);
             self.sync_controllers_sheet(app);
-            return;
+            return true;
         }
 
         if id == "keys.layout" {
@@ -2607,10 +2686,12 @@ impl ControllerState {
             cfg.key_layout = KEY_LAYOUT_VALUES[next].to_owned();
             if let Err(e) = self.core.save_and_sync_overlay(cfg) {
                 self.show_toast(app, &format!("Could not save keyboard layout: {e}"), None);
-                return;
+                return true;
             }
             self.sync_keyboard_sheet(app);
+            return true;
         }
+        false
     }
 
     fn handle_activate(&mut self, id: &str) {
@@ -2618,24 +2699,36 @@ impl ControllerState {
             return;
         };
 
-        // Toggle / step-1 forwarding when a SettingRow activate reaches on_activate directly.
-        if matches!(
-            id,
-            "tune.hdr"
-                | "tune.ray-tracing"
-                | "tune.vrs"
-                | "system.sounds"
-                | "system.vibration"
-                | "system.reduced-motion"
-                | "system.gamescope"
-                | "system.audio-reverb"
-                | "updates.auto-check"
-                | "dev.enabled"
-                | "dev.live-log"
-                | "dev.lod-dither"
-                | "ctrl.nintendo-labels"
-        ) {
-            self.handle_step(id, 1);
+        // Forward any toggle or selector activation to `handle_step(..., 1)`.
+        if self.handle_step(id, 1) {
+            return;
+        }
+
+        match id {
+            "tab.library" => {
+                self.navigate_to(&app, UiRoute::Library);
+                return;
+            }
+            "tab.tune" => {
+                self.navigate_to(&app, UiRoute::Tune);
+                return;
+            }
+            "tab.system" => {
+                self.navigate_to(&app, UiRoute::System);
+                return;
+            }
+            "sheet.close" => {
+                self.close_sheet(&app);
+                return;
+            }
+            "toast.undo" => {
+                self.handle_toast_undo();
+                return;
+            }
+            _ => {}
+        }
+        if let Some(sec_id) = id.strip_prefix("section.") {
+            self.toggle_section(&app, sec_id);
             return;
         }
 
@@ -2689,6 +2782,31 @@ impl ControllerState {
     }
 
     fn handle_library_activate(&mut self, app: &BoxonApp, action: &str) {
+        let action = if action == "primary" {
+            match app.global::<AppState>().get_hero_shader() {
+                ShaderState::Needed => "prepare",
+                ShaderState::Preparing => "skip",
+                ShaderState::Ready => "continue",
+            }
+        } else {
+            action
+        };
+        match action {
+            "presets" => {
+                self.navigate_to(app, UiRoute::Tune);
+                return;
+            }
+            "saves" => {
+                self.open_sheet(app, SheetKind::Saves);
+                return;
+            }
+            "overrides" => {
+                self.open_sheet(app, SheetKind::TitleOverrides);
+                return;
+            }
+            _ => {}
+        }
+
         let Some(selected) = self.core.selected_title() else {
             if matches!(action, "prepare" | "continue") {
                 self.show_toast(app, "Pick a Library folder with games first.", None);
@@ -2786,8 +2904,12 @@ impl ControllerState {
 
     fn handle_preset_activate(&mut self, app: &BoxonApp, id: &str) {
         match id {
+            "preset.import" => {
+                self.open_sheet(app, SheetKind::PresetImport);
+                return;
+            }
             "preset.save-as" => {
-                app.global::<AppState>().invoke_open_sheet(SheetKind::PresetSave);
+                self.open_sheet(app, SheetKind::PresetSave);
                 return;
             }
             "preset.save.submit" => {
@@ -2808,7 +2930,7 @@ impl ControllerState {
                     Ok(saved) => {
                         cfg.active_preset_id = saved.id.clone();
                         let _ = self.core.save_and_sync_overlay(cfg);
-                        s.invoke_close_sheet();
+                        self.close_sheet(app);
                         self.sync_all(app);
                         self.show_toast(app, &format!("Saved preset {}.", saved.name), None);
                     }
@@ -3024,6 +3146,7 @@ impl ControllerState {
                 self.sync_updates_banner(app);
                 self.binding.invalidate();
             }
+            "whats-new" => self.open_sheet(app, SheetKind::WhatsNew),
             _ => {}
         }
     }
@@ -3032,6 +3155,11 @@ impl ControllerState {
         let data_dir = self.core.data_dir();
         let backups_root = data_dir.join("backups");
         let s = app.global::<AppState>();
+
+        if id == "saves.import" {
+            self.open_sheet(app, SheetKind::SaveImport);
+            return;
+        }
 
         if id == "saves.backup-now" {
             match saves::backup_all_dated(&data_dir, &backups_root, "manual") {
@@ -3213,7 +3341,7 @@ impl ControllerState {
                     let mut cfg = self.core.config();
                     presets::apply_preset(&mut cfg, &saved);
                     let _ = self.core.save_and_sync_overlay(cfg);
-                    s.invoke_close_sheet();
+                    self.close_sheet(app);
                     self.sync_all(app);
                     self.show_toast(app, &format!("Imported & applied preset {}.", saved.name), None);
                 }
@@ -3230,7 +3358,7 @@ impl ControllerState {
             let backups_root = data_dir.join("backups");
             match saves::import_save_safe(&data_dir, &plan, &backups_root, None) {
                 Ok((ver, _)) => {
-                    s.invoke_open_sheet(SheetKind::Saves);
+                    self.open_sheet(app, SheetKind::Saves);
                     self.sync_saves(app);
                     self.show_toast(app, &format!("Imported save (version {ver})."), None);
                 }
@@ -3286,7 +3414,7 @@ impl ControllerState {
                 )) {
                     Ok(Ok(res)) => {
                         s.set_report_attach(false);
-                        s.invoke_close_sheet();
+                        self.close_sheet(app);
                         self.show_toast(
                             app,
                             &format!("Report {} sent to intake.", res.report_id),
@@ -3330,7 +3458,7 @@ impl ControllerState {
                 ) {
                     Ok(res) => {
                         s.set_report_attach(false);
-                        s.invoke_close_sheet();
+                        self.close_sheet(app);
                         self.show_toast(app, &format!("Saved report bundle {}.", res.path), None);
                     }
                     Err(e) => self.show_toast(app, &format!("Bundle export failed: {e}"), None),
@@ -3373,7 +3501,7 @@ impl ControllerState {
                         match desktop::open_external_url(&draft.github_issue_url) {
                             Ok(()) => {
                                 s.set_report_attach(false);
-                                s.invoke_close_sheet();
+                                self.close_sheet(app);
                                 self.show_toast(app, "Opened pre-filled GitHub issue draft.", None);
                             }
                             Err(e) => self.show_toast(app, &format!("Could not open URL: {e}"), None),
@@ -3396,10 +3524,10 @@ impl ControllerState {
         let s = app.global::<AppState>();
         let leanback = app.global::<Mode>().get_shell() == Shell::Leanback;
         match id {
-            "system.controllers" => s.invoke_open_sheet(SheetKind::Controllers),
-            "system.keyboard" => s.invoke_open_sheet(SheetKind::Keyboard),
-            "support.report" => s.invoke_open_sheet(SheetKind::ReportProblem),
-            "updates.whats-new" => s.invoke_open_sheet(SheetKind::WhatsNew),
+            "system.controllers" => self.open_sheet(app, SheetKind::Controllers),
+            "system.keyboard" => self.open_sheet(app, SheetKind::Keyboard),
+            "support.report" => self.open_sheet(app, SheetKind::ReportProblem),
+            "updates.whats-new" => self.open_sheet(app, SheetKind::WhatsNew),
             "updates.check-now" => {
                 let can_install = self
                     .core
@@ -3419,7 +3547,7 @@ impl ControllerState {
             "system.library-folder" | "paths.library" => {
                 if self.headless_test_mode || leanback {
                     if id == "system.library-folder" {
-                        s.invoke_open_sheet(SheetKind::StoragePaths);
+                        self.open_sheet(app, SheetKind::StoragePaths);
                     } else {
                         self.pick_and_set_library_folder(app);
                     }
@@ -3429,7 +3557,7 @@ impl ControllerState {
             }
             "system.saves-folder" | "paths.saves" => {
                 if id == "system.saves-folder" && (self.headless_test_mode || leanback) {
-                    s.invoke_open_sheet(SheetKind::StoragePaths);
+                    self.open_sheet(app, SheetKind::StoragePaths);
                     return;
                 }
                 let start = self.core.data_dir();
@@ -3451,7 +3579,7 @@ impl ControllerState {
             }
             "system.cache-folder" | "paths.cache" => {
                 if id == "system.cache-folder" && (self.headless_test_mode || leanback) {
-                    s.invoke_open_sheet(SheetKind::StoragePaths);
+                    self.open_sheet(app, SheetKind::StoragePaths);
                     return;
                 }
                 let start = self.core.cache_dir();
@@ -3492,12 +3620,12 @@ impl ControllerState {
             },
             "dev.copy-diagnostics" => {
                 let diag = self.core.build_diagnostics();
-                s.invoke_open_sheet(SheetKind::Diagnostics);
+                self.open_sheet(app, SheetKind::Diagnostics);
                 self.copy_text_to_clipboard(app, &diag, "diagnostics");
             }
             "dev.binary-path" | "paths.runtime" => {
                 if id == "dev.binary-path" && (self.headless_test_mode || leanback) {
-                    s.invoke_open_sheet(SheetKind::StoragePaths);
+                    self.open_sheet(app, SheetKind::StoragePaths);
                     return;
                 }
                 let picked = if self.headless_test_mode {
@@ -3518,7 +3646,7 @@ impl ControllerState {
             }
             "dev.wine-path" | "paths.wine" => {
                 if id == "dev.wine-path" && (self.headless_test_mode || leanback) {
-                    s.invoke_open_sheet(SheetKind::StoragePaths);
+                    self.open_sheet(app, SheetKind::StoragePaths);
                     return;
                 }
                 let picked = if self.headless_test_mode {
@@ -3977,5 +4105,122 @@ mod tests {
         s.invoke_step(SharedString::from("ctrl.bind.touchpad"), 1);
         let after = core.config();
         assert_ne!(before, after, "stepping ctrl.bind.touchpad must persist binding");
+    }
+
+    #[test]
+    fn every_focus_anchor_activate_and_pad_tick_runs_without_reentrant_borrow_drop() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().unwrap();
+        let ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Leanback));
+
+        let mode = app.global::<Mode>();
+        assert!(mode.get_gamepad_nav(), "Leanback starts with gamepad_nav on");
+        assert!(
+            mode.get_keyboard_nav(),
+            "Leanback starts with visible amber Lid"
+        );
+
+        let s = app.global::<AppState>();
+
+        // Running tick_frame directly proves poll_step drops RefMut before NavBinding dispatches.
+        tick_frame(&ctrl.inner);
+
+        // 1. Guide via simulate_pad_inputs opens AND populates Controllers sheet without BorrowMutError.
+        ctrl.simulate_pad_inputs(&[NavInput::Guide], Duration::from_millis(16));
+        assert_eq!(s.get_sheet(), SheetKind::Controllers);
+        assert_eq!(s.get_sheet_title().as_str(), "Controllers");
+        assert_eq!(s.get_sheet_sections().row_count(), 3);
+
+        // NavInput::Back closes and clears sheet; pump once to finish the phase-2 rebuild resettle.
+        ctrl.simulate_pad_inputs(&[NavInput::Back], Duration::from_millis(16));
+        assert_eq!(s.get_sheet(), SheetKind::None);
+        assert_eq!(s.get_sheet_sections().row_count(), 0);
+        ctrl.simulate_pad_inputs(&[], Duration::from_millis(16));
+
+        // 2. Confirm on focused "library.primary" fires handle_activate end-to-end inside dispatch.
+        app.global::<Focus>().invoke_report(
+            SharedString::from("library.primary"),
+            40.0,
+            200.0,
+            160.0,
+            40.0,
+            boxon_ui::NodeKind::Button,
+            true,
+        );
+        {
+            let st = ctrl.inner.borrow();
+            st.binding.engine().borrow_mut().request_focus("library.primary");
+        }
+        ctrl.simulate_pad_inputs(&[NavInput::Confirm], Duration::from_millis(16));
+        assert!(s.get_toast_shown());
+        assert_eq!(
+            s.get_toast_message().as_str(),
+            "Pick a Library folder with games first."
+        );
+
+        // 3. Every FocusAnchor activate node reaches its route, populated sheet, section, or config.
+        s.invoke_activate(SharedString::from("tab.tune"));
+        assert_eq!(s.get_route(), UiRoute::Tune);
+
+        s.invoke_activate(SharedString::from("section.advanced"));
+        assert!(
+            s.get_tune_sections()
+                .iter()
+                .find(|sec| sec.id == "advanced")
+                .expect("advanced section")
+                .open
+        );
+
+        s.invoke_activate(SharedString::from("preset.import"));
+        assert_eq!(s.get_sheet(), SheetKind::PresetImport);
+        assert_eq!(s.get_sheet_title().as_str(), "Import preset");
+        s.invoke_activate(SharedString::from("sheet.close"));
+        assert_eq!(s.get_sheet(), SheetKind::None);
+
+        s.invoke_activate(SharedString::from("tab.library"));
+        assert_eq!(s.get_route(), UiRoute::Library);
+
+        s.invoke_activate(SharedString::from("library.saves"));
+        assert_eq!(s.get_sheet(), SheetKind::Saves);
+        assert_eq!(s.get_sheet_title().as_str(), "Saves & backups");
+
+        s.invoke_activate(SharedString::from("saves.import"));
+        assert_eq!(s.get_sheet(), SheetKind::SaveImport);
+        assert_eq!(s.get_sheet_title().as_str(), "Import save");
+
+        s.invoke_activate(SharedString::from("library.overrides"));
+        assert_eq!(s.get_sheet(), SheetKind::TitleOverrides);
+        assert!(s.get_sheet_sections().row_count() > 0);
+        s.invoke_activate(SharedString::from("sheet.close"));
+
+        s.invoke_activate(SharedString::from("update.whats-new"));
+        assert_eq!(s.get_sheet(), SheetKind::WhatsNew);
+        assert_eq!(s.get_sheet_title().as_str(), "What's new");
+        s.invoke_activate(SharedString::from("sheet.close"));
+
+        s.invoke_activate(SharedString::from("library.presets"));
+        assert_eq!(s.get_route(), UiRoute::Tune);
+
+        s.invoke_activate(SharedString::from("tab.system"));
+        assert_eq!(s.get_route(), UiRoute::System);
+
+        s.invoke_activate(SharedString::from("system.controllers"));
+        assert_eq!(s.get_sheet(), SheetKind::Controllers);
+        assert_eq!(s.get_sheet_sections().row_count(), 3);
+
+        // Selector activation steps +1 without needing Left/Right.
+        let before_prompt = core.config().controller.prompt_style;
+        s.invoke_activate(SharedString::from("ctrl.prompt-style"));
+        assert_ne!(core.config().controller.prompt_style, before_prompt);
+
+        let before_fps = (core.config().fps_title_native, core.config().fps_limit);
+        s.invoke_activate(SharedString::from("tune.fps-limit"));
+        assert_ne!(
+            (core.config().fps_title_native, core.config().fps_limit),
+            before_fps
+        );
     }
 }

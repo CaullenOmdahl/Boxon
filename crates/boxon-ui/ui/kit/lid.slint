@@ -45,9 +45,8 @@ export component Lid inherits Rectangle {
     opacity: Focus.visible && Mode.keyboard-nav ? 1.0 : 0.0;
     background: Focus.hold-progress > 0.0 ? Surface.structure : Surface.lid-focus;
 
-    animate x { duration: Motion.move; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
-    animate y { duration: Motion.move; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
-    animate width { duration: Motion.move; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
+    // INVARIANT (#339): Track Focus.{x,y,width} directly so scrolling or SettingRow consequence
+    // expansion never restarts/stalls Lid positioning.
     animate opacity { duration: Motion.instant; }
 
     // Hold-to-confirm fill (0.0 ..= 1.0 of the Lid width)
@@ -59,13 +58,12 @@ export component Lid inherits Rectangle {
         background: Surface.lid-focus;
     }
 
-    // Light-mode 3:1 contrast hairline underneath the amber Lid
+    // Machined contrast groove underneath the amber Lid (keeps primary buttons distinct from focus Lid)
     Rectangle {
-        visible: !Mode.dark;
         x: 0px;
         y: parent.height;
         width: parent.width;
-        height: 1px;
+        height: Scale.seam;
         background: Surface.on-signal;
     }
 }

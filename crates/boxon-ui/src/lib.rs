@@ -275,7 +275,7 @@ mod tests {
             NavOutcome::Activate("a".into())
         );
 
-        // Selectors consume Left / Right as value steps and still move vertically.
+        // Selectors consume Left / Right / Confirm as value steps and still move vertically.
         nav.handle(NavInput::Down);
         nav.handle(NavInput::Down);
         assert_eq!(nav.focused(), Some("sel"));
@@ -286,6 +286,10 @@ mod tests {
         assert_eq!(
             nav.handle(NavInput::Left),
             NavOutcome::Step("sel".into(), -1)
+        );
+        assert_eq!(
+            nav.handle(NavInput::Confirm),
+            NavOutcome::Step("sel".into(), 1)
         );
         assert_eq!(nav.focused(), Some("sel"));
 
@@ -390,6 +394,14 @@ mod tests {
         // Removing the focused node falls back to the nearest remaining one.
         nav.remove("c");
         assert_eq!(nav.focused(), Some("a"));
+
+        // `request_focus` claims focus once the target node reports across rebuilds.
+        nav.request_focus("c");
+        nav.begin_rebuild();
+        nav.upsert(node("a", 0.0, 0.0, 100.0, 40.0, NodeKind::Button));
+        assert_eq!(nav.focused(), Some("a"));
+        nav.upsert(node("c", 0.0, 50.0, 100.0, 40.0, NodeKind::Button));
+        assert_eq!(nav.focused(), Some("c"));
 
         // Hints: gamepad glyphs by default, keycaps in keyboard mode.
         let pad = nav.hints(false);
@@ -551,6 +563,8 @@ mod tests {
         assert!(key_hints.iter().all(|h| h.glyph != GlyphKind::Lb));
 
         // Adaptive PlayStation & Nintendo glyph styles render cleanly without Slint errors.
+        let mut xbox_pixels: Vec<[u8; 4]> = Vec::new();
+        let mut ps_pixels: Vec<[u8; 4]> = Vec::new();
         for style in [
             UiPromptStyle::Xbox,
             UiPromptStyle::Playstation,
@@ -561,12 +575,85 @@ mod tests {
             binding.input(&app, NavInput::Down);
             let pixels = render_app(&window, 960, 600);
             assert!(pixels.iter().any(|p| p.alpha > 0));
+            let raw = || pixels.iter().map(|p| [p.red, p.green, p.blue, p.alpha]).collect();
+            if style == UiPromptStyle::Xbox {
+                xbox_pixels = raw();
+            } else if style == UiPromptStyle::Playstation {
+                ps_pixels = raw();
+            }
         }
+        assert_ne!(
+            xbox_pixels, ps_pixels,
+            "PlayStation vector glyphs must render visibly different pixels from Xbox glyphs"
+        );
 
         let mut overlay = OverlayRenderer::new(1280, 720).expect("overlay");
         overlay.set_items(model::overlay_items());
         overlay.set_prompt_style(UiPromptStyle::Playstation, false);
         assert!(overlay.render_if_dirty().is_some());
+    }
+
+    #[test]
+    fn below_the_fold_scroll_places_lid_on_focused_row_and_settles_animations() {
+        assert!(install_headless_platform());
+        let (app, window) = headless_window(BoxonApp::new).expect("instantiate BoxonApp headless");
+        let (w, h) = (1280u32, 720u32);
+        window.set_size(slint::PhysicalSize::new(w, h));
+        let mode = app.global::<Mode>();
+        mode.set_shell(Shell::Leanback);
+        mode.set_prompt_style(UiPromptStyle::Playstation);
+        mode.set_gamepad_nav(true);
+        mode.set_keyboard_nav(true);
+
+        let state = app.global::<AppState>();
+        state.set_tune_sections(model(model::tune_sections(model::TuneOptions::default())));
+        let nav: SharedNav = Rc::new(RefCell::new(NavEngine::new()));
+        let binding = NavBinding::wire(&app, nav);
+        app.show().expect("show");
+        let _ = render_app(&window, w, h);
+
+        binding.input(&app, NavInput::NextTab);
+        assert_eq!(state.get_route(), UiRoute::Tune);
+        for _ in 0..10 {
+            let _ = render_app(&window, w, h);
+            binding.pump(&app, Duration::from_millis(20));
+        }
+
+        binding.engine().borrow_mut().request_focus("tune.fps-limit");
+        let mut last_pixels = Vec::new();
+        for _ in 0..30 {
+            let px = render_app(&window, w, h);
+            if px.iter().any(|p| p.alpha > 0) {
+                last_pixels = px;
+            }
+            binding.pump(&app, Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(16));
+        }
+
+        assert!(
+            !window.has_active_animations(),
+            "scroller + Lid must settle without an infinite Focus.y feedback loop"
+        );
+        let focus = app.global::<Focus>();
+        assert_eq!(focus.get_current().as_str(), "tune.fps-limit");
+        assert!(focus.get_visible());
+        let lid_y = focus.get_y().round() as usize;
+        let is_amber_row = |y: usize| -> usize {
+            (0..w as usize)
+                .filter(|&x| {
+                    let p = last_pixels[y * w as usize + x];
+                    p.red > 200 && p.green >= 120 && p.blue < 40
+                })
+                .count()
+        };
+        assert!(
+            is_amber_row(lid_y + 2) >= (w as usize / 2),
+            "amber Lid must be rendered directly atop tune.fps-limit at y={lid_y}"
+        );
+        assert!(
+            is_amber_row(21) < 100,
+            "Lid must not remain stalled at top spine y=21"
+        );
     }
 
     #[test]

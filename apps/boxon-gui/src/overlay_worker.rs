@@ -512,7 +512,13 @@ fn wire_overlay_callbacks(
                 return;
             };
             let id_str = id.as_str();
-            if id_str == "overlay.vibration" {
+            if matches!(
+                id_str,
+                "overlay.preset"
+                    | "overlay.fps-limit"
+                    | "overlay.menu-brightness"
+                    | "overlay.vibration"
+            ) {
                 step_overlay_setting(&ui, &core, &title_name, &on_event, id_str, 1);
                 return;
             }

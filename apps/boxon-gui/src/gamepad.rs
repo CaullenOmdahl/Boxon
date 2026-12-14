@@ -432,6 +432,9 @@ mod platform {
             };
             // INVARIANT (#339, #296): Keep Linux signal handlers intact and allow background gamepad
             // events because Slint/winit owns the window instead of SDL3.
+            // INVARIANT (#339): Use Linux kernel evdev (hid-playstation / xpad / hid-nintendo) in the
+            // launcher UI rather than raw /dev/hidraw so third-party DualShock pads report live buttons/axes
+            // without HIDIOCGFEATURE failures, USB resets, or hidraw contention with Wine.
             // SAFETY: static NUL-terminated hint names/values copied by SDL before `SDL_Init`.
             unsafe {
                 (fns.set_hint)(c"SDL_NO_SIGNAL_HANDLERS".as_ptr(), c"1".as_ptr());
@@ -439,6 +442,9 @@ mod platform {
                     c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS".as_ptr(),
                     c"1".as_ptr(),
                 );
+                if std::env::var_os("SDL_JOYSTICK_HIDAPI").is_none() {
+                    (fns.set_hint)(c"SDL_JOYSTICK_HIDAPI".as_ptr(), c"0".as_ptr());
+                }
             }
             // SAFETY: plain SDL3 subsystem init.
             if unsafe { (fns.init)(SDL_INIT_GAMEPAD) } {
