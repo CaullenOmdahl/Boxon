@@ -106,14 +106,32 @@ fn naive(x: &[f32], h: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// `taps` as the spectrum layout for blocks of `n` frames.
+/// `taps` as Scarlett's sliding-window spectrum layout for blocks of `n` frames:
+/// partition `p` is the packed forward FFT of `[taps[(p-1)n..pn], taps[pn..(p+1)n]]`
+/// (`taps[-n..0] = 0`), with one trailing tail partition `[taps[(raw-1)n..raw*n], zeros(n)]`
+/// so the final `n - 1` samples of a finite tap IR ring out cleanly.
 fn to_spectrum(taps: &[f32], n: usize) -> Vec<f32> {
+    if taps.is_empty() {
+        return Vec::new();
+    }
     let fft = RealFft::new(2 * n);
     let (mut re, mut im) = (vec![0.0; n + 1], vec![0.0; n + 1]);
+    let parts = taps.len().div_ceil(n) + 1;
     let mut out = Vec::new();
-    for chunk in taps.chunks(n) {
+    for p in 0..parts {
         let mut window = vec![0.0; 2 * n];
-        window[..chunk.len()].copy_from_slice(chunk);
+        if p > 0 {
+            let prev_start = (p - 1) * n;
+            if prev_start < taps.len() {
+                let prev = &taps[prev_start..(p * n).min(taps.len())];
+                window[..prev.len()].copy_from_slice(prev);
+            }
+        }
+        let cur_start = p * n;
+        if cur_start < taps.len() {
+            let cur = &taps[cur_start..((p + 1) * n).min(taps.len())];
+            window[n..n + cur.len()].copy_from_slice(cur);
+        }
         fft.forward(&window, &mut re, &mut im);
         let mut packed = vec![0.0; 2 * n];
         pack(&re, &im, &mut packed);
@@ -306,7 +324,7 @@ fn empty_ir_and_partial_spectrum_partitions() {
         Ir::decode(&fft, IrLayout::Time, &floats, 1)
             .unwrap()
             .partitions(),
-        5
+        6
     );
     // Planar stereo halves.
     assert_eq!(
@@ -529,10 +547,14 @@ fn transform_prepared_ir_convolves_a_dirac_through_the_abi() {
         };
         let mut ir = Vec::new();
         for _ in 0..ir_channels {
-            for p in 0..2 {
+            for p in 0..3 {
+                // Scarlett sliding 2N window `[h[(p-1)N..pN], h[pN..(p+1)N]]` (`h[-N..0] = 0`).
                 let mut window = vec![0.0; 2 * n];
-                if p == delay / n {
+                if p > 0 && p - 1 == delay / n {
                     window[delay % n] = 1.0;
+                }
+                if p == delay / n {
+                    window[n + delay % n] = 1.0;
                 }
                 let mut spectrum = vec![0.0; 2 * n];
                 submit(fwd, [0.0, 0.0], Some(&window), Some(&mut spectrum));
@@ -1298,4 +1320,27 @@ fn a_changed_ir_still_convolves_with_the_copy() {
         handoff: Arc::clone(&h),
     });
     assert!(!h.failed() && h.take().is_some());
+}
+
+#[test]
+fn footer_magic_partition_is_stripped_without_affecting_convolution_219() {
+    let n = 512usize;
+    let h = noise(2 * n + 13, 42);
+    let x = noise(5 * n, 99);
+    let mut spec = to_spectrum(&h, n);
+    let base_parts = spec.len() / (2 * n);
+    let mut footer = vec![0.0f32; 2 * n];
+    footer[0] = f32::from_bits(conv::FOOTER_MAGIC);
+    footer[1] = f32::from_bits(0x0008_0280);
+    footer[2] = f32::from_bits(0x0021_0200);
+    spec.extend(footer);
+
+    let fft = RealFft::new(2 * n);
+    let ir = Ir::decode(&fft, IrLayout::Spectrum, &spec, 1).unwrap();
+    assert_eq!(ir.partitions(), base_parts, "trailing 0xfffface1 footer must be stripped");
+
+    let mut conv = Convolver::new(fft, ir, 1).unwrap();
+    let got = run(&mut conv, &x, 1, [1.0, 1.0]);
+    let want = naive(&x, &h);
+    assert_close(&got, &want, "footer-stripped Scarlett sliding IR");
 }

@@ -7,16 +7,18 @@
 //! ([`Convolver::process`]) allocates nothing.
 //!
 //! Dataflow per block of `N` frames and per channel, with `L = 2N`:
-//! 1. the channel's `L`-sample window slides by `N` and takes the new input
-//!    (non-finite input samples become zero, so one bad sample cannot
-//!    poison the delay line for the whole impulse response; samples below
-//!    [`FLUSH_BELOW`] become zero too, see the INVARIANT there);
+//! 1. the `L`-sample input window holds `[new_N, zeros(N)]` (non-finite input
+//!    samples become zero, so one bad sample cannot poison the delay line for
+//!    the whole impulse response; samples below [`FLUSH_BELOW`] become zero
+//!    too, see the INVARIANT there);
 //! 2. its spectrum (`N + 1` bins, flushed like the samples) goes into slot
 //!    `head` of the channel's frequency-domain delay line of `P` spectra;
-//! 3. `Y = Σ_k X[head - k] · H_k` over the `P` partitions (split re/im
-//!    arrays: a straight multiply-accumulate loop);
+//! 3. `Y = Σ_k X[head - k] · H_k` over the `P` sliding-window IR partitions
+//!    `H_k = FFT([h[(k-1)N..kN], h[kN..(k+1)N]])` (`h[-N..0] = 0`, split
+//!    re/im arrays: a straight multiply-accumulate loop);
 //! 4. the inverse transform's last `N` samples, times `gain / L`, are the
-//!    output block (overlap-save discards the circular first half).
+//!    output block (dual overlap-save: zero-padded input × sliding IR puts
+//!    the exact alias-free linear convolution in `[N..2N]`).
 //!
 //! The result is the linear convolution of the input stream with the
 //! impulse response, continuous across blocks (exact but for the values
@@ -24,14 +26,35 @@
 
 use super::fft::{RealFft, unpack};
 
+/// Leading sentinel word (`0xfffface1`) of Scarlett's trailing `2N`-float
+/// frequency-band metadata partition at the end of a pre-baked `Spectrum` IR.
+///
+/// INVARIANT (#219): live Scarlett `chad.dll` IRs append one extra `2N`-float
+/// partition starting with `0xfffface1` (a NaN bit pattern followed by packed
+/// `(partition_count << 16) | bin_cutoff` band-truncation entries). Stripping
+/// this trailing metadata partition prevents convolving metadata words as
+/// audio and eliminates spurious `non_finite=1` warnings. Asserted by
+/// `tests::footer_magic_partition_is_stripped_without_affecting_convolution_219`.
+pub const FOOTER_MAGIC: u32 = 0xffff_ace1;
+
+/// Whether `channel_floats` ends with Scarlett's `0xfffface1` metadata partition.
+pub fn has_footer_partition(channel_floats: &[f32], l: usize) -> bool {
+    if l == 0 || channel_floats.len() < l {
+        return false;
+    }
+    let raw_parts = channel_floats.len() / l;
+    channel_floats[(raw_parts - 1) * l].to_bits() == FOOTER_MAGIC
+}
+
 /// How the guest's impulse response floats are laid out (see `mod.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrLayout {
-    /// Each partition is the `2N`-float packed spectrum ([`super::fft::pack`])
-    /// of `N` taps followed by `N` zeros: what a forward block transform of
-    /// `2N` frames writes.
+    /// Scarlett's sliding-window spectrum layout: partition `k` is the
+    /// `2N`-float packed spectrum ([`super::fft::pack`]) of
+    /// `[h[(k-1)N..kN], h[kN..(k+1)N]]` with `h[-N..0] = 0` (optionally
+    /// followed by one trailing `0xfffface1` metadata partition).
     Spectrum,
-    /// Plain taps.
+    /// Plain taps (converted to sliding `2N`-sample partition spectra).
     Time,
 }
 
@@ -77,10 +100,30 @@ impl Ir {
     ) -> Result<Self, IrError> {
         let (l, bins) = (fft.size(), fft.bins());
         let n = l / 2;
-        let per = floats.len() / channels.max(1);
+        let channels = channels.max(1);
+        let per = floats.len() / channels;
         let partitions = match layout {
-            IrLayout::Time => per.div_ceil(n),
-            IrLayout::Spectrum => per / l,
+            IrLayout::Time => {
+                if per == 0 {
+                    0
+                } else {
+                    // Sliding 2N windows `[h[(p-1)N..pN], h[pN..(p+1)N]]`:
+                    // one extra tail partition `[h[(raw-1)N..raw*N], zeros(N)]`
+                    // preserves the final N-1 samples of a finite tap IR.
+                    per.div_ceil(n) + 1
+                }
+            }
+            IrLayout::Spectrum => {
+                let raw_parts = per / l;
+                if raw_parts > 0
+                    && (0..channels)
+                        .all(|c| has_footer_partition(&floats[c * per..(c + 1) * per], l))
+                {
+                    raw_parts - 1
+                } else {
+                    raw_parts
+                }
+            }
         };
         let total = channels * partitions * bins;
         let (mut re, mut im) = (zeroed(total)?, zeroed(total)?);
@@ -93,8 +136,18 @@ impl Ir {
                 match layout {
                     IrLayout::Time => {
                         window.fill(0.0);
-                        let taps = &src[p * n..((p + 1) * n).min(per)];
-                        window[..taps.len()].copy_from_slice(taps);
+                        if p > 0 {
+                            let prev_start = (p - 1) * n;
+                            if prev_start < per {
+                                let prev = &src[prev_start..(p * n).min(per)];
+                                window[..prev.len()].copy_from_slice(prev);
+                            }
+                        }
+                        let cur_start = p * n;
+                        if cur_start < per {
+                            let cur = &src[cur_start..((p + 1) * n).min(per)];
+                            window[n..n + cur.len()].copy_from_slice(cur);
+                        }
                         sanitize(&mut window);
                         fft.forward(&window, hr, hi);
                         flush(hr);
@@ -173,7 +226,7 @@ pub struct Convolver {
     fft: RealFft,
     ir: Ir,
     channels: usize,
-    /// `[channel][L]`: the previous and the current input block.
+    /// `[L]`: reusable zero-padded input window (`[new_N, zeros(N)]`); second half stays zero.
     window: Vec<f32>,
     /// `[channel][partition][bin]`: input spectra, newest at `head`.
     fdl_re: Vec<f32>,
@@ -193,7 +246,7 @@ impl Convolver {
     pub fn new(fft: RealFft, ir: Ir, channels: usize) -> Result<Self, IrError> {
         let (l, bins, p) = (fft.size(), fft.bins(), ir.partitions);
         Ok(Self {
-            window: zeroed(channels * l)?,
+            window: zeroed(l)?,
             fdl_re: zeroed(channels * p * bins)?,
             fdl_im: zeroed(channels * p * bins)?,
             head: 0,
@@ -242,21 +295,23 @@ impl Convolver {
             return;
         }
         let mut output = output;
+        // INVARIANT (#219): Scarlett's `chad.dll` stores sliding `2N`-sample IR
+        // partitions `[h[(k-1)N..kN], h[kN..(k+1)N]]` (`h[-N..0] = 0`). Feeding
+        // a zero-padded `[new_N, zeros(N)]` input block into `X[head - k] * H_k`
+        // places the exact alias-free linear convolution in `time[n..2n]`.
         for c in 0..ch {
-            let win = &mut self.window[c * l..(c + 1) * l];
-            win.copy_within(n.., 0);
             match input {
                 Some(inp) => {
-                    for (i, w) in win[n..].iter_mut().enumerate() {
+                    for (i, w) in self.window[..n].iter_mut().enumerate() {
                         *w = clean(inp[i * ch + c]);
                     }
                 }
-                None => win[n..].fill(0.0),
+                None => self.window[..n].fill(0.0),
             }
             let fdl = c * p * bins;
             let slot = fdl + self.head * bins;
             self.fft.forward(
-                win,
+                &self.window,
                 &mut self.fdl_re[slot..slot + bins],
                 &mut self.fdl_im[slot..slot + bins],
             );

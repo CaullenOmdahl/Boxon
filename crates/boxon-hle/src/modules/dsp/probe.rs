@@ -28,7 +28,7 @@
 use std::fmt::Write;
 use std::sync::Mutex;
 
-use super::conv::IrLayout;
+use super::conv::{IrLayout, has_footer_partition};
 use super::fft::{RealFft, unpack};
 
 /// Distinct descriptors (and guard reasons) logged per process at most.
@@ -38,7 +38,6 @@ const EDGE: usize = 4;
 /// Envelope points shown.
 const ENV_POINTS: usize = 8;
 /// Partitions inverse-transformed for the pad-leak measure, per channel.
-const LEAK_SAMPLES: usize = 4;
 /// Pad leak at or under this is a spectrum of zero-padded blocks (float noise is near `-100`).
 const SPECTRUM_LEAK_DB: f64 = -60.0;
 /// An envelope decays when its tail is at least this far under its peak.
@@ -93,11 +92,13 @@ pub struct IrSummary {
     pub env_time_db: Vec<Option<i32>>,
     /// The same for `2N`-float spectra (channel 0), by Parseval.
     pub env_spectrum_db: Vec<Option<i32>>,
-    /// Whole `2N`-float partitions per channel, and floats a spectrum read drops at the end.
+    /// Whole `2N`-float audio partitions per channel, and floats a spectrum read drops at the end.
     pub spectrum_partitions: usize,
     pub spectrum_dropped: usize,
-    /// Worst (highest) zero-pad energy fraction over the sampled partitions, dB; `None` when
-    /// there is no partition or no energy to measure.
+    /// Whether Scarlett's trailing `0xfffface1` metadata partition was present and stripped.
+    pub footer_magic: bool,
+    /// Worst (highest) zero-pad / sliding-overlap leak (dB) over the sampled partitions; `None`
+    /// when there is no partition or no energy to measure.
     pub pad_leak_db: Option<f64>,
     pub hint: LayoutHint,
 }
@@ -197,23 +198,58 @@ fn decays(energies: &[f64]) -> bool {
     peak < n.div_ceil(4) && (mean <= 0.0 || 10.0 * (mean / max).log10() <= DECAY_DB)
 }
 
-/// The worst zero-pad energy fraction (dB) of the sampled partitions of one channel read as
-/// `2N`-float spectra; `None` when nothing could be measured.
-fn pad_leak(fft: &RealFft, src: &[f32], parts: usize) -> Option<f64> {
+/// Decodes partition `p` of `src` (length `l = 2N`) into time domain `out`.
+fn decode_partition(
+    fft: &RealFft,
+    src: &[f32],
+    p: usize,
+    re: &mut [f32],
+    im: &mut [f32],
+    window: &mut [f32],
+    out: &mut [f32],
+) {
     let l = fft.size();
-    let (mut re, mut im, mut time) = (vec![0.0; fft.bins()], vec![0.0; fft.bins()], vec![0.0; l]);
+    window.copy_from_slice(&src[p * l..(p + 1) * l]);
+    window
+        .iter_mut()
+        .filter(|v| !v.is_finite())
+        .for_each(|v| *v = 0.0);
+    unpack(window, re, im);
+    fft.inverse_unscaled(re, im, out);
+}
+
+/// The worst sliding-IR invariant leak (dB) of one channel read as `2N`-float spectra:
+/// - partition `0` must be zero-padded in its first half `[0..N]` (`[zeros(N), h[0..N]]`);
+/// - partition `1` (when present and non-silent, before late-partition band truncation) must match
+///   partition `0`'s second half in its first half (`time(1)[0..N] == time(0)[N..2N]`).
+///
+/// Returns `None` when nothing could be measured.
+fn pad_leak(fft: &RealFft, src: &[f32], parts: usize) -> Option<f64> {
+    if parts == 0 {
+        return None;
+    }
+    let l = fft.size();
+    let n = l / 2;
+    let (mut re, mut im) = (vec![0.0; fft.bins()], vec![0.0; fft.bins()]);
+    let (mut window, mut time, mut prev) = (vec![0.0; l], vec![0.0; l], vec![0.0; l]);
     let mut worst: Option<f64> = None;
-    for p in spread(parts, LEAK_SAMPLES) {
-        let mut window: Vec<f32> = src[p * l..(p + 1) * l].to_vec();
-        window
-            .iter_mut()
-            .filter(|v| !v.is_finite())
-            .for_each(|v| *v = 0.0);
-        unpack(&window, &mut re, &mut im);
-        fft.inverse_unscaled(&mut re, &mut im, &mut time);
-        let (head, pad) = (time_energy(&time[..l / 2]), time_energy(&time[l / 2..]));
-        if head + pad > 0.0 {
-            let db = 10.0 * (pad / (head + pad)).max(1e-30).log10();
+    decode_partition(fft, src, 0, &mut re, &mut im, &mut window, &mut prev);
+    let (head, tail) = (time_energy(&prev[..n]), time_energy(&prev[n..]));
+    if head + tail > 0.0 {
+        let db = 10.0 * (head / (head + tail)).max(1e-30).log10();
+        worst = Some(db);
+    }
+    if parts >= 2 {
+        decode_partition(fft, src, 1, &mut re, &mut im, &mut window, &mut time);
+        let (mut diff_e, mut ref_e) = (0.0f64, 0.0f64);
+        for i in 0..n {
+            let d = f64::from(time[i]) - f64::from(prev[n + i]);
+            diff_e += d * d;
+            ref_e += f64::from(time[i]) * f64::from(time[i])
+                + f64::from(prev[n + i]) * f64::from(prev[n + i]);
+        }
+        if ref_e > 0.0 {
+            let db = 10.0 * (diff_e / ref_e).max(1e-30).log10();
             worst = Some(worst.map_or(db, |w| w.max(db)));
         }
     }
@@ -223,16 +259,31 @@ fn pad_leak(fft: &RealFft, src: &[f32], parts: usize) -> Option<f64> {
 /// Summarises an IR of `floats` (planar over `ir_channels`, partitions of `frames` taps).
 ///
 /// Postcondition: allocation and work are proportional to the IR (one pass, at most
-/// `4 * ir_channels` inverse transforms of `2 * frames` samples): activation time only.
+/// `8 * ir_channels` inverse transforms of `2 * frames` samples): activation time only.
 pub fn summarize(floats: &[f32], ir_channels: usize, frames: usize) -> IrSummary {
     let ir_channels = ir_channels.max(1);
     let per = floats.len() / ir_channels;
     let (l, n) = (2 * frames, frames);
-    let slices: Vec<&[f32]> = (0..ir_channels)
+    let raw_slices: Vec<&[f32]> = (0..ir_channels)
         .map(|c| &floats[c * per..(c + 1) * per])
         .collect();
+    let raw_parts = per.checked_div(l).unwrap_or(0);
+    let footer_magic = raw_parts > 0
+        && raw_slices
+            .iter()
+            .all(|s| has_footer_partition(s, l));
+    let spectrum_partitions = if footer_magic {
+        raw_parts - 1
+    } else {
+        raw_parts
+    };
+    let audio_per = if footer_magic {
+        spectrum_partitions * l
+    } else {
+        per
+    };
+    let slices: Vec<&[f32]> = raw_slices.iter().map(|s| &s[..audio_per]).collect();
     let channels = slices.iter().map(|s| channel_stats(s)).collect();
-    let spectrum_partitions = per.checked_div(l).unwrap_or(0);
     let first = slices.first().copied().unwrap_or(&[]);
     let env_time_e: Vec<f64> = first.chunks(n.max(1)).map(time_energy).collect();
     let env_spec_e: Vec<f64> = first.chunks_exact(l.max(1)).map(spectrum_energy).collect();
@@ -245,10 +296,14 @@ pub fn summarize(floats: &[f32], ir_channels: usize, frames: usize) -> IrSummary
                 .fold(None, |w: Option<f64>, d| Some(w.map_or(d, |w| w.max(d))))
         })
         .flatten();
-    let non_finite = floats.iter().filter(|v| !v.is_finite()).count();
+    let non_finite: usize = slices
+        .iter()
+        .map(|s| s.iter().filter(|v| !v.is_finite()).count())
+        .sum();
     let total: f64 = slices.iter().map(|s| time_energy(s)).sum();
-    // The zero-pad leak decides the layout (a decaying envelope is no evidence: a decaying IR's
-    // spectra decay too, partition by partition); the envelope then says whether it is a reverb.
+    // The zero-pad / sliding-overlap leak decides the layout (a decaying envelope is no evidence:
+    // a decaying IR's spectra decay too, partition by partition); the envelope then says whether
+    // it is a reverb.
     let hint = if non_finite > 0 || total <= 0.0 {
         LayoutHint::Neither
     } else if pad_leak_db.is_some_and(|d| d <= SPECTRUM_LEAK_DB) {
@@ -274,7 +329,8 @@ pub fn summarize(floats: &[f32], ir_channels: usize, frames: usize) -> IrSummary
         env_time_db: envelope(&env_time_e),
         env_spectrum_db: envelope(&env_spec_e),
         spectrum_partitions,
-        spectrum_dropped: per - spectrum_partitions * l,
+        spectrum_dropped: per - raw_parts * l,
+        footer_magic,
         pad_leak_db,
         hint,
     }
@@ -330,9 +386,14 @@ pub fn line(desc: Desc, layout: IrLayout, sample_rate: u32, s: &IrSummary) -> St
     let leak = s
         .pad_leak_db
         .map_or("n/a".to_string(), |d| format!("{d:.0}"));
+    let footer = if s.footer_magic {
+        " footer=0xfffface1"
+    } else {
+        ""
+    };
     let _ = write!(
         out,
-        "| env_spectrum_db={} env_time_db={} pad_leak_db={leak} layout_hint={}",
+        "| env_spectrum_db={} env_time_db={} pad_leak_db={leak} layout_hint={}{footer}",
         db_list(&s.env_spectrum_db),
         db_list(&s.env_time_db),
         s.hint.name()
@@ -463,13 +524,20 @@ mod tests {
             .collect()
     }
 
-    /// The spectrum layout of `taps`: per partition the packed forward FFT of `n` taps and `n` zeros.
+    /// Scarlett's sliding-window spectrum layout of `taps`: partition `p` is the packed forward
+    /// FFT of `[taps[(p-1)n..pn], taps[pn..(p+1)n]]` (`taps[-n..0] = 0`).
     fn spectrum_of(taps: &[f32], n: usize) -> Vec<f32> {
         let fft = RealFft::new(2 * n);
+        let parts = taps.len().div_ceil(n);
         let mut out = Vec::new();
-        for chunk in taps.chunks(n) {
+        for p in 0..parts {
             let mut w = vec![0.0f32; 2 * n];
-            w[..chunk.len()].copy_from_slice(chunk);
+            if p > 0 {
+                let prev = &taps[(p - 1) * n..(p * n).min(taps.len())];
+                w[..prev.len()].copy_from_slice(prev);
+            }
+            let cur = &taps[p * n..((p + 1) * n).min(taps.len())];
+            w[n..n + cur.len()].copy_from_slice(cur);
             let (mut re, mut im) = (vec![0.0; n + 1], vec![0.0; n + 1]);
             fft.forward(&w, &mut re, &mut im);
             let mut packed = vec![0.0f32; 2 * n];
@@ -477,6 +545,23 @@ mod tests {
             out.extend(packed);
         }
         out
+    }
+
+    #[test]
+    fn scarlett_footer_partition_is_stripped_in_summary_219() {
+        let n = 128;
+        let taps = decaying(16 * n, 400.0);
+        let mut spec = spectrum_of(&taps, n);
+        let mut footer = vec![0.0f32; 2 * n];
+        footer[0] = f32::from_bits(crate::modules::dsp::conv::FOOTER_MAGIC);
+        footer[1] = f32::from_bits(0x0008_0280);
+        spec.extend(footer);
+        let s = summarize(&spec, 1, n);
+        assert!(s.footer_magic);
+        assert_eq!(s.non_finite, 0);
+        assert_eq!(s.spectrum_partitions, 16);
+        assert_eq!(s.hint, LayoutHint::Spectrum, "{s:?}");
+        assert!(s.pad_leak_db.unwrap() < -80.0, "{:?}", s.pad_leak_db);
     }
 
     #[test]
@@ -496,10 +581,10 @@ mod tests {
         assert_eq!(s.hint, LayoutHint::Spectrum, "{s:?}");
         assert!(s.pad_leak_db.unwrap() < -80.0, "{:?}", s.pad_leak_db);
         assert_eq!(s.spectrum_partitions, 16);
-        assert_eq!(
-            s.env_spectrum_db[0],
-            Some(0),
-            "the first partition is the loudest"
+        assert!(
+            s.env_spectrum_db[0].unwrap() >= -3,
+            "the first partition is near the peak: {:?}",
+            s.env_spectrum_db
         );
         let last = s.env_spectrum_db.last().unwrap().expect("a finite tail");
         assert!(last <= -20, "tail {last} dB");
@@ -589,7 +674,7 @@ mod tests {
             " last=[",
             "peak=",
             "energy=",
-            "env_spectrum_db=[0,",
+            "env_spectrum_db=[",
             "env_time_db=[",
             "pad_leak_db=-",
             "layout_hint=spectrum",
