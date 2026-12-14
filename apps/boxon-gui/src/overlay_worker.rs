@@ -357,9 +357,22 @@ fn build_overlay_items(
     (items, preset_list, cfg.ui_nits)
 }
 
-fn build_overlay_saves(core: &AppCore, _title_name: &str) -> Vec<SaveItem> {
+fn build_overlay_saves(core: &AppCore, title_name: &str) -> Vec<SaveItem> {
     let data_dir = core.data_dir();
-    let containers = saves::list_containers_enriched(&data_dir, None).unwrap_or_default();
+    let other_titles: Vec<String> = core
+        .report
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .iter()
+        .map(|e| e.display_name.clone())
+        .filter(|n| !n.eq_ignore_ascii_case(title_name))
+        .collect();
+    let containers = saves::filter_containers_for_title(
+        saves::list_containers_enriched(&data_dir, None).unwrap_or_default(),
+        title_name,
+        &other_titles,
+    );
     let mut out = Vec::new();
     for c in containers.into_iter().take(6) {
         let kb = c.total_bytes.div_ceil(1024);
@@ -378,7 +391,11 @@ fn build_overlay_saves(core: &AppCore, _title_name: &str) -> Vec<SaveItem> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let pending_restore = core.pending_overlay_restore();
-    let backups = saves::list_backups(&data_dir.join("backups")).unwrap_or_default();
+    let backups: Vec<_> = saves::list_backups(&data_dir.join("backups"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| saves::backup_matches_title(&b.path, title_name, &other_titles))
+        .collect();
     for b in backups.into_iter().take(3) {
         if let Some(dir_name) = b.path.file_name().and_then(|n| n.to_str()) {
             let queued = pending_restore.as_deref() == Some(dir_name);
@@ -589,9 +606,19 @@ fn handle_overlay_save_action(
     if let Some((slot_key, action)) = rest.rsplit_once('.') {
         if let Some(container) = slot_key.strip_prefix("slot:") {
             match action {
-                "primary" => match saves::backup_all_dated(&data_dir, &backups_root, "overlay") {
+                // INVARIANT (#401): Per-card "Back up" backs up only the selected container,
+                // never unrelated save slots.
+                "primary" => match saves::backup_container_dated(
+                    &data_dir,
+                    container,
+                    &backups_root,
+                    &format!("overlay-{container}"),
+                ) {
                     Ok(snap) => {
-                        let msg = format!("Backed up {} save slots.", snap.slot_count);
+                        let msg = format!(
+                            "Backed up save slot {container} ({} files).",
+                            snap.file_count
+                        );
                         set_overlay_status(ui, status_until, StatusTone::Ok, &msg);
                         on_event(SessionEvent::Notice {
                             tone: StatusTone::Ok,
@@ -1847,6 +1874,60 @@ mod tests {
             .find(|i| i.id.as_str() == "overlay.menu-brightness")
             .expect("brightness row in HDR");
         assert!(!bright_hdr.disabled, "menu brightness must be enabled in HDR (#398)");
+    }
+
+    #[test]
+    fn overlay_saves_filter_to_running_title_and_backup_only_selected_card_401() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let mut cfg = core.config();
+        cfg.data_dir = data_dir.display().to_string();
+        core.save_and_sync_overlay(cfg).unwrap();
+
+        // Populate two different titles' save containers in the shared save root.
+        boxon_hle::modules::xgamesave::import_container_blob(
+            &data_dir,
+            "alpha_slot0",
+            "Alpha Rally - Slot 1",
+            "save.dat",
+            b"alpha-bytes",
+        )
+        .unwrap();
+        boxon_hle::modules::xgamesave::import_container_blob(
+            &data_dir,
+            "beta_slot0",
+            "Beta Racer - Slot 1",
+            "save.dat",
+            b"beta-bytes",
+        )
+        .unwrap();
+
+        let alpha_saves = build_overlay_saves(&core, "Alpha Rally");
+        assert_eq!(alpha_saves.len(), 1, "only running title's saves should appear");
+        assert_eq!(alpha_saves[0].id.as_str(), "slot:alpha_slot0");
+
+        // Triggering per-card "Back up" on alpha_slot0 must back up ONLY alpha_slot0 (slot_count == 1).
+        let renderer = OverlayRenderer::new(1280, 720).unwrap();
+        let status_until = Cell::new(None);
+        let sink: EventSink = Arc::new(|_| {});
+        assert!(handle_overlay_save_action(
+            renderer.ui(),
+            &core,
+            "Alpha Rally",
+            &sink,
+            &status_until,
+            "overlay.save.slot:alpha_slot0.primary",
+        ));
+
+        let backups = saves::list_backups(&data_dir.join("backups")).unwrap();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            backups[0].slot_count, 1,
+            "per-card Back up must snapshot only the chosen container, not every save"
+        );
     }
 
     #[test]

@@ -405,6 +405,121 @@ pub fn backup_all_dated(root: &Path, backups_root: &Path, tag: &str) -> Result<B
     snapshot_containers(backups_root, tag, &containers)
 }
 
+/// Backs up a single named save container under `root` into a new dated snapshot
+/// `<backups_root>/<unix_ts>-<tag>` (#401). Fails if the container name is invalid or missing.
+pub fn backup_container_dated(
+    root: &Path,
+    container_name: &str,
+    backups_root: &Path,
+    tag: &str,
+) -> Result<BackupSnapshot> {
+    if !is_valid_container_name(container_name) {
+        bail!("invalid XGameSave container name: {container_name:?}");
+    }
+    let matched = list_containers(root)?
+        .into_iter()
+        .find(|c| c.name == container_name)
+        .ok_or_else(|| anyhow::anyhow!("save slot {container_name:?} not found"))?;
+    snapshot_containers(backups_root, tag, &[matched])
+}
+
+/// Normalizes a title or container label into lowercase ASCII alphanumeric words separated by
+/// single spaces so `"Alpha Rally"`, `"alpha_rally_slot1"`, and `"Alpha-Rally: Auto"` match.
+fn normalize_title_key(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn label_matches_title(display: &str, name: &str, title_key: &str) -> bool {
+    if title_key.is_empty() {
+        return false;
+    }
+    normalize_title_key(display).contains(title_key)
+        || normalize_title_key(name).contains(title_key)
+}
+
+/// Filters enriched save containers to those belonging to `title_name` (#401).
+///
+/// INVARIANT (#401): When containers carry title metadata or naming, only the running title's
+/// saves are returned; containers belonging to another known title in `other_titles` are always
+/// excluded. Generic untagged containers in a single-title save root are retained as fallback.
+pub fn filter_containers_for_title(
+    containers: Vec<EnrichedSaveContainer>,
+    title_name: &str,
+    other_titles: &[String],
+) -> Vec<EnrichedSaveContainer> {
+    let running_key = normalize_title_key(title_name);
+    if running_key.is_empty() {
+        return containers;
+    }
+    let other_keys: Vec<String> = other_titles
+        .iter()
+        .map(|t| normalize_title_key(t))
+        .filter(|k| !k.is_empty() && k != &running_key)
+        .collect();
+    let any_matches_running = containers
+        .iter()
+        .any(|c| label_matches_title(&c.display_name, &c.container_name, &running_key));
+    containers
+        .into_iter()
+        .filter(|c| {
+            if label_matches_title(&c.display_name, &c.container_name, &running_key) {
+                return true;
+            }
+            if other_keys
+                .iter()
+                .any(|ok| label_matches_title(&c.display_name, &c.container_name, ok))
+            {
+                return false;
+            }
+            !any_matches_running
+        })
+        .collect()
+}
+
+/// Returns `true` when a dated backup snapshot belongs to `title_name` (or is untagged and does
+/// not belong exclusively to another known title) (#401).
+pub fn backup_matches_title(backup_dir: &Path, title_name: &str, other_titles: &[String]) -> bool {
+    let running_key = normalize_title_key(title_name);
+    if running_key.is_empty() {
+        return true;
+    }
+    let Ok(meta) = read_snapshot_meta(backup_dir) else {
+        return false;
+    };
+    if meta.containers.is_empty() {
+        return false;
+    }
+    if meta
+        .containers
+        .iter()
+        .any(|c| label_matches_title(&c.display, &c.name, &running_key))
+    {
+        return true;
+    }
+    let other_keys: Vec<String> = other_titles
+        .iter()
+        .map(|t| normalize_title_key(t))
+        .filter(|k| !k.is_empty() && k != &running_key)
+        .collect();
+    let all_other = meta.containers.iter().all(|c| {
+        other_keys
+            .iter()
+            .any(|ok| label_matches_title(&c.display, &c.name, ok))
+    });
+    !all_other
+}
+
 fn read_snapshot_meta(dir: &Path) -> Result<SnapshotMeta> {
     let bytes = std::fs::read(dir.join(SNAPSHOT_META))
         .with_context(|| format!("{} is not a Boxon save backup", dir.display()))?;
