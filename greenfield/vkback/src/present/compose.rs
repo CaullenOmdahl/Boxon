@@ -12,7 +12,9 @@
 //! 2. RCAS sharpens the scene alone;
 //! 3. plane 1 (the UI) is decoded to linear premultiplied alpha ([`AlphaMode`]), area filtered and
 //!    composited `ui + scene * (1 - a)`;
-//! 4. the result is encoded once, by the output [`Transfer`] (the single transfer-function site).
+//! 4. when the Quick Menu is open (`p.hdr.y > 0.0`), HDR highlight roll-off (`p.hdr.z`) and scene+UI
+//!    dimming (`1.0 - p.hdr.y`) apply to the composited frame (#339, INVARIANT (#399));
+//! 5. the result is encoded once, by the output [`Transfer`] (the single transfer-function site).
 //!
 //! HDR10 (#217): the working space depends on the scene. An SDR scene is linear BT.709 relative to
 //! SDR white (1.0 = paper white = `hdr::SDR_REFERENCE_WHITE_NITS`, 203 nits), as before. A scene the title renders in HDR ([`Encoding::Pq`]:
