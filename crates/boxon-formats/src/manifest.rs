@@ -25,6 +25,7 @@ pub struct ExecutableEntry {
 pub struct ShellVisuals {
     pub default_display_name: String,
     pub splash_screen_image: String,
+    pub square_480x480_logo: String,
     pub square_150x150_logo: String,
     pub square_44x44_logo: String,
     pub store_logo: String,
@@ -201,6 +202,9 @@ fn apply_element(
             if let Some(v) = attr("SplashScreenImage") {
                 manifest.visuals.splash_screen_image = v;
             }
+            if let Some(v) = attr("Square480x480Logo") {
+                manifest.visuals.square_480x480_logo = v;
+            }
             if let Some(v) = attr("Square150x150Logo") {
                 manifest.visuals.square_150x150_logo = v;
             }
@@ -340,7 +344,7 @@ mod tests {
               <ExtendedProperties>\n\
                 <ExtendedProperty Name=\"Scid\" Value=\"00000000-0000-0000-0000-0000BEEF4444\"/>\n\
               </ExtendedProperties>\n\
-              <ShellVisuals DefaultDisplayName=\"Homebrew &amp; GDK\" SplashScreenImage=\"Assets\\Splash.png\" Square150x150Logo=\"Assets\\Logo.png\" Square44x44Logo=\"Assets\\Small.png\" StoreLogo=\"Assets\\Store.png\"/>\n\
+              <ShellVisuals DefaultDisplayName=\"Homebrew &amp; GDK\" SplashScreenImage=\"Assets\\Splash.png\" Square480x480Logo=\"Assets\\Logo480.png\" Square150x150Logo=\"Assets\\Logo.png\" Square44x44Logo=\"Assets\\Small.png\" StoreLogo=\"Assets\\Store.png\"/>\n\
               <ExecutableList>\n\
                 <Executable Name=\"app.exe\" Id=\"Game\" TargetDeviceFamily=\"Scarlett\"/>\n\
                 <Executable Name=\"tools.exe\" Id=\"Tools\" TargetDeviceFamily=\"XboxOne\"/>\n\
@@ -364,6 +368,7 @@ mod tests {
         assert_eq!(m.identity.version, "1.2.3.4");
         assert_eq!(m.visuals.default_display_name, "Homebrew & GDK");
         assert_eq!(m.visuals.splash_screen_image, "Assets\\Splash.png");
+        assert_eq!(m.visuals.square_480x480_logo, "Assets\\Logo480.png");
         assert_eq!(m.visuals.square_150x150_logo, "Assets\\Logo.png");
         assert_eq!(m.visuals.square_44x44_logo, "Assets\\Small.png");
         assert_eq!(m.visuals.store_logo, "Assets\\Store.png");

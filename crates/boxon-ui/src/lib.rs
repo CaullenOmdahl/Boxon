@@ -435,6 +435,8 @@ mod tests {
             title: "Sample Title".into(),
             status: "Ready".into(),
             selected: true,
+            cover: slint::Image::default(),
+            has_cover: false,
         }]));
         state.set_tune_sections(model(model::tune_sections(model::TuneOptions::default())));
         state.set_system_sections(model(model::system_sections(
@@ -904,6 +906,8 @@ mod tests {
             title: "Sample Title".into(),
             status: "Ready".into(),
             selected: true,
+            cover: slint::Image::default(),
+            has_cover: false,
         }]));
         state.set_tune_sections(model(model::tune_sections(model::TuneOptions::default())));
         state.set_system_sections(model(model::system_sections(
@@ -972,6 +976,8 @@ mod tests {
             title: "Sample Title".into(),
             status: "Ready".into(),
             selected: true,
+            cover: slint::Image::default(),
+            has_cover: false,
         }]));
         state.set_tune_sections(model(model::tune_sections(model::TuneOptions::default())));
         state.set_system_sections(model(model::system_sections(
@@ -1233,6 +1239,62 @@ mod tests {
         assert!(
             !dev_ids.iter().any(|id| id == "dev.raw-gpu"),
             "duplicate dev.raw-gpu control must stay removed (#385)"
+        );
+    }
+
+    #[test]
+    fn library_hero_and_title_tile_render_synthetic_cover_artwork_358() {
+        assert!(install_headless_platform());
+        let (app, window) = headless_window(BoxonApp::new).expect("instantiate BoxonApp headless");
+        window.set_size(slint::PhysicalSize::new(960, 600));
+        let state = app.global::<AppState>();
+        state.set_hero_title("Sample Title".into());
+
+        // Synthesize a distinct magenta-cyan test cover image (no binary asset fixture on disk).
+        let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(32, 32);
+        for px in buf.make_mut_slice() {
+            *px = slint::Rgba8Pixel::new(0x12, 0xd4, 0xee, 0xff);
+        }
+        let img = slint::Image::from_rgba8(buf);
+
+        // Baseline render without artwork.
+        state.set_hero_has_cover(false);
+        state.set_library_titles(model(vec![LibraryTitle {
+            id: "t1".into(),
+            title: "Sample Title".into(),
+            status: "Shaders ready".into(),
+            selected: true,
+            cover: slint::Image::default(),
+            has_cover: false,
+        }]));
+        app.show().expect("show app");
+        let without_art = render_app(&window, 960, 600);
+
+        // Render with synthetic artwork in both hero and TitleTile.
+        state.set_hero_cover(img.clone());
+        state.set_hero_has_cover(true);
+        state.set_library_titles(model(vec![LibraryTitle {
+            id: "t1".into(),
+            title: "Sample Title".into(),
+            status: "Shaders ready".into(),
+            selected: true,
+            cover: img,
+            has_cover: true,
+        }]));
+        let with_art = render_app(&window, 960, 600);
+
+        let count_cyan = |pixels: &[slint::platform::software_renderer::PremultipliedRgbaColor]| {
+            pixels
+                .iter()
+                .filter(|p| p.red < 0x40 && p.green > 0xb0 && p.blue > 0xc0)
+                .count()
+        };
+        assert_eq!(count_cyan(&without_art), 0, "baseline render must not have synthetic cyan");
+        let art_pixels = count_cyan(&with_art);
+        // Hero slot (~144x144) + TitleTile slot (~64x64) should contribute thousands of cyan pixels.
+        assert!(
+            art_pixels > 10_000,
+            "expected synthetic cover artwork to render in hero and TitleTile slots, got {art_pixels} cyan pixels"
         );
     }
 }

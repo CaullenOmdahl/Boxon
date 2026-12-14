@@ -29,22 +29,56 @@ component TitleTile inherits Rectangle {
         fill: ta.has-hover ? Surface.raised : Surface.plate;
     }
 
-    VerticalLayout {
+    HorizontalLayout {
         padding: Scale.u * 3;
-        spacing: Scale.u;
-        alignment: center;
-        Text {
-            text: root.title.title;
-            color: Surface.ink;
-            font-size: Scale.t-row;
-            font-weight: 700;
-            overflow: elide;
+        spacing: Scale.u * 3;
+        alignment: start;
+
+        // Framed square cover slot with machined fallback plate (#358).
+        Rectangle {
+            width: Scale.u * 16;
+            height: Scale.u * 16;
+            background: Surface.well;
+            border-width: 1px;
+            border-color: Surface.edge;
+            clip: true;
+
+            if root.title.has-cover: Image {
+                width: 100%;
+                height: 100%;
+                source: root.title.cover;
+                image-fit: cover;
+            }
+            if !root.title.has-cover: Text {
+                width: 100%;
+                height: 100%;
+                text: "GDK";
+                color: Surface.muted;
+                font-size: Scale.t-label;
+                font-weight: Scale.w-label;
+                font-family: Scale.f-mono;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
         }
-        Text {
-            text: root.title.status;
-            color: Surface.muted;
-            font-size: Scale.t-caption;
-            overflow: elide;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: Scale.u;
+            alignment: center;
+            Text {
+                text: root.title.title;
+                color: Surface.ink;
+                font-size: Scale.t-row;
+                font-weight: 700;
+                overflow: elide;
+            }
+            Text {
+                text: root.title.status;
+                color: Surface.muted;
+                font-size: Scale.t-caption;
+                overflow: elide;
+            }
         }
     }
 
@@ -116,128 +150,170 @@ export component LibraryView inherits Rectangle {
                 preferred-height: hero.preferred-height;
                 min-height: hero.min-height;
 
-                hero := VerticalLayout {
+                hero := HorizontalLayout {
                     padding: Scale.u * 6;
-                    spacing: Scale.u * 2;
+                    spacing: Scale.u * 5;
+                    alignment: start;
 
-                    Text {
-                        text: "CONTINUE";
-                        color: Surface.muted;
-                        font-size: Scale.t-label;
-                        font-weight: Scale.w-label;
-                        letter-spacing: Scale.u * 0.4;
-                    }
+                    // Framed square package cover artwork slot with machined fallback (#358).
+                    Rectangle {
+                        width: Scale.u * 36;
+                        height: Scale.u * 36;
+                        background: Surface.well;
+                        border-width: 1px;
+                        border-color: Surface.edge;
+                        clip: true;
 
-                    Text {
-                        text: AppState.hero-title;
-                        color: Surface.ink;
-                        font-size: Scale.t-display;
-                        font-weight: 700;
-                        overflow: elide;
-                    }
-
-                    HorizontalLayout {
-                        spacing: Scale.u * 3;
-                        Text {
-                            text: "Preset";
-                            color: Surface.muted;
-                            font-size: Scale.t-body;
-                            vertical-alignment: center;
+                        if AppState.hero-has-cover: Image {
+                            width: 100%;
+                            height: 100%;
+                            source: AppState.hero-cover;
+                            image-fit: cover;
                         }
-                        Text {
-                            text: AppState.hero-preset;
-                            color: Surface.ink;
-                            font-size: Scale.t-body;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                    }
-
-                    // Shader status: Ready (green), Needed (silver), Preparing (progress bar)
-                    HorizontalLayout {
-                        spacing: Scale.u * 3;
-                        Text {
-                            text: "Shaders";
-                            color: Surface.muted;
-                            font-size: Scale.t-body;
-                            vertical-alignment: center;
-                        }
-                        Badge {
-                            text: AppState.hero-shader == ShaderState.ready ? "Ready"
-                                : (AppState.hero-shader == ShaderState.needed ? "Need preparing" : "Preparing");
-                            tone: AppState.hero-shader == ShaderState.ready ? BadgeTone.ok : BadgeTone.silver;
-                        }
-                        if AppState.hero-shader == ShaderState.preparing: ProgressBar {
-                            y: (parent.height - self.height) / 2;
-                            value: AppState.hero-progress;
-                            horizontal-stretch: 1;
-                            min-width: Scale.u * 40;
-                        }
-                        Rectangle {
-                            horizontal-stretch: 1;
-                        }
-                    }
-
-                    HorizontalLayout {
-                        spacing: Scale.u * 3;
-                        visible: AppState.hero-fps-band != "";
-                        Text {
-                            text: "Measured";
-                            color: Surface.muted;
-                            font-size: Scale.t-body;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: AppState.hero-fps-band;
-                            color: Surface.ink;
-                            font-size: Scale.t-num;
-                            font-family: Scale.f-mono;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                    }
-
-                    // One primary action only: Prepare shaders / Skip to launch / Continue
-                    HorizontalLayout {
-                        spacing: Scale.seam;
-                        alignment: start;
-                        padding-top: Scale.u * 2;
-
-                        BoxonButton {
-                            label: AppState.hero-shader == ShaderState.needed ? "Prepare shaders"
-                                : (AppState.hero-shader == ShaderState.preparing ? "Skip to launch" : "Continue");
-                            kind: ButtonKind.primary;
-                            node-id: "library.primary";
-                            active: root.active;
-                            clicked => {
-                                AppState.activate(AppState.hero-shader == ShaderState.needed ? "library.prepare"
-                                    : (AppState.hero-shader == ShaderState.preparing ? "library.skip" : "library.continue"));
+                        if !AppState.hero-has-cover: VerticalLayout {
+                            alignment: center;
+                            spacing: Scale.u;
+                            Text {
+                                text: "BOXON";
+                                color: Surface.muted;
+                                font-size: Scale.t-label;
+                                font-weight: Scale.w-label;
+                                font-family: Scale.f-mono;
+                                letter-spacing: Scale.u * 0.4;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: "NO ARTWORK";
+                                color: Surface.muted;
+                                font-size: Scale.t-caption;
+                                horizontal-alignment: center;
                             }
                         }
-                        if AppState.hero-shader == ShaderState.needed: BoxonButton {
-                            label: "Continue";
-                            node-id: "library.continue";
-                            active: root.active;
-                            clicked => { AppState.activate("library.continue"); }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: Scale.u * 2;
+
+                        Text {
+                            text: "CONTINUE";
+                            color: Surface.muted;
+                            font-size: Scale.t-label;
+                            font-weight: Scale.w-label;
+                            letter-spacing: Scale.u * 0.4;
                         }
-                        BoxonButton {
-                            label: "Presets";
-                            node-id: "library.presets";
-                            active: root.active;
-                            clicked => { AppState.navigate(UiRoute.tune); }
+
+                        Text {
+                            text: AppState.hero-title;
+                            color: Surface.ink;
+                            font-size: Scale.t-display;
+                            font-weight: 700;
+                            overflow: elide;
                         }
-                        BoxonButton {
-                            label: "Saves";
-                            node-id: "library.saves";
-                            active: root.active;
-                            clicked => { AppState.open-sheet(SheetKind.saves); }
+
+                        HorizontalLayout {
+                            spacing: Scale.u * 3;
+                            Text {
+                                text: "Preset";
+                                color: Surface.muted;
+                                font-size: Scale.t-body;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: AppState.hero-preset;
+                                color: Surface.ink;
+                                font-size: Scale.t-body;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
                         }
-                        BoxonButton {
-                            label: "Title overrides";
-                            node-id: "library.overrides";
-                            active: root.active;
-                            clicked => { AppState.open-sheet(SheetKind.title-overrides); }
+
+                        // Shader status: Ready (green), Needed (silver), Preparing (progress bar)
+                        HorizontalLayout {
+                            spacing: Scale.u * 3;
+                            Text {
+                                text: "Shaders";
+                                color: Surface.muted;
+                                font-size: Scale.t-body;
+                                vertical-alignment: center;
+                            }
+                            Badge {
+                                text: AppState.hero-shader == ShaderState.ready ? "Ready"
+                                    : (AppState.hero-shader == ShaderState.needed ? "Need preparing" : "Preparing");
+                                tone: AppState.hero-shader == ShaderState.ready ? BadgeTone.ok : BadgeTone.silver;
+                            }
+                            if AppState.hero-shader == ShaderState.preparing: ProgressBar {
+                                y: (parent.height - self.height) / 2;
+                                value: AppState.hero-progress;
+                                horizontal-stretch: 1;
+                                min-width: Scale.u * 40;
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Scale.u * 3;
+                            visible: AppState.hero-fps-band != "";
+                            Text {
+                                text: "Measured";
+                                color: Surface.muted;
+                                font-size: Scale.t-body;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: AppState.hero-fps-band;
+                                color: Surface.ink;
+                                font-size: Scale.t-num;
+                                font-family: Scale.f-mono;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        // One primary action only: Prepare shaders / Skip to launch / Continue
+                        HorizontalLayout {
+                            spacing: Scale.seam;
+                            alignment: start;
+                            padding-top: Scale.u * 2;
+
+                            BoxonButton {
+                                label: AppState.hero-shader == ShaderState.needed ? "Prepare shaders"
+                                    : (AppState.hero-shader == ShaderState.preparing ? "Skip to launch" : "Continue");
+                                kind: ButtonKind.primary;
+                                node-id: "library.primary";
+                                active: root.active;
+                                clicked => {
+                                    AppState.activate(AppState.hero-shader == ShaderState.needed ? "library.prepare"
+                                        : (AppState.hero-shader == ShaderState.preparing ? "library.skip" : "library.continue"));
+                                }
+                            }
+                            if AppState.hero-shader == ShaderState.needed: BoxonButton {
+                                label: "Continue";
+                                node-id: "library.continue";
+                                active: root.active;
+                                clicked => { AppState.activate("library.continue"); }
+                            }
+                            BoxonButton {
+                                label: "Presets";
+                                node-id: "library.presets";
+                                active: root.active;
+                                clicked => { AppState.navigate(UiRoute.tune); }
+                            }
+                            BoxonButton {
+                                label: "Saves";
+                                node-id: "library.saves";
+                                active: root.active;
+                                clicked => { AppState.open-sheet(SheetKind.saves); }
+                            }
+                            BoxonButton {
+                                label: "Title overrides";
+                                node-id: "library.overrides";
+                                active: root.active;
+                                clicked => { AppState.open-sheet(SheetKind.title-overrides); }
+                            }
                         }
                     }
                 }

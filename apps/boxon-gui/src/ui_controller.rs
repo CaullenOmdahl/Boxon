@@ -282,6 +282,8 @@ fn select_preflight_banner(
     Some(candidate)
 }
 
+type CoverCache = std::collections::HashMap<PathBuf, (Option<SystemTime>, Option<slint::Image>)>;
+
 struct ControllerState {
     core: Arc<AppCore>,
     app_weak: slint::Weak<BoxonApp>,
@@ -309,6 +311,12 @@ struct ControllerState {
     // INVARIANT (#384): Keep a single `arboard::Clipboard` alive for the controller's lifetime so
     // X11/Wayland clipboard selection ownership persists after copying without a clipboard manager.
     clipboard: Option<arboard::Clipboard>,
+    // INVARIANT (#358): mtime-keyed cover artwork cache ensures `sync_library` never performs
+    // repeat disk image decoding when `(PathBuf, mtime)` is unchanged, and corrupt/oversized
+    // artwork files degrade cleanly to `has_cover = false`.
+    cover_cache: RefCell<CoverCache>,
+    #[cfg(test)]
+    cover_decode_count: std::cell::Cell<usize>,
     #[cfg(test)]
     library_sync_count: std::cell::Cell<usize>,
     tx: Sender<UiMsg>,
@@ -407,6 +415,9 @@ impl GuiController {
             picker_busy: false,
             preflight_dismissed_id: None,
             clipboard: None,
+            cover_cache: RefCell::new(std::collections::HashMap::new()),
+            #[cfg(test)]
+            cover_decode_count: std::cell::Cell::new(0),
             #[cfg(test)]
             library_sync_count: std::cell::Cell::new(0),
             tx,
@@ -1339,6 +1350,40 @@ impl ControllerState {
         s.set_hero_shader(ShaderState::Preparing);
     }
 
+    /// Loads a package cover image through an mtime-keyed cache with file-size (`8 MiB`) and
+    /// dimension (`2048px`) caps (#358). Returns `None` cleanly on missing, oversized, or corrupt files.
+    fn load_cover_image_cached(&self, path: &std::path::Path) -> Option<slint::Image> {
+        const MAX_ARTWORK_FILE_BYTES: u64 = 8 * 1024 * 1024;
+        const MAX_ARTWORK_DIM: u32 = 2048;
+
+        let meta = std::fs::metadata(path).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        if let Some((cached_mtime, cached_img)) = self.cover_cache.borrow().get(path)
+            && *cached_mtime == mtime
+        {
+            return cached_img.clone();
+        }
+
+        #[cfg(test)]
+        self.cover_decode_count
+            .set(self.cover_decode_count.get() + 1);
+
+        let decoded = meta
+            .filter(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_ARTWORK_FILE_BYTES)
+            .and_then(|_| slint::Image::load_from_path(path).ok())
+            .filter(|img| {
+                let sz = img.size();
+                sz.width > 0
+                    && sz.height > 0
+                    && sz.width <= MAX_ARTWORK_DIM
+                    && sz.height <= MAX_ARTWORK_DIM
+            });
+        self.cover_cache
+            .borrow_mut()
+            .insert(path.to_path_buf(), (mtime, decoded.clone()));
+        decoded
+    }
+
     fn sync_library(&self, app: &BoxonApp) {
         #[cfg(test)]
         self.library_sync_count
@@ -1428,6 +1473,18 @@ impl ControllerState {
             .unwrap_or_default();
         s.set_hero_fps_band(SharedString::from(fps_band));
 
+        let hero_art = selected
+            .as_ref()
+            .and_then(|t| t.cover_image.as_deref().or(t.splash_image.as_deref()))
+            .and_then(|p| self.load_cover_image_cached(p));
+        if let Some(img) = hero_art {
+            s.set_hero_cover(img);
+            s.set_hero_has_cover(true);
+        } else {
+            s.set_hero_cover(slint::Image::default());
+            s.set_hero_has_cover(false);
+        }
+
         let sel_id = selected.as_ref().map(|t| t.title_id.as_str());
         let titles: Vec<LibraryTitle> = report
             .entries
@@ -1441,11 +1498,19 @@ impl ControllerState {
                 } else {
                     "Shaders not prepared"
                 };
+                let cover_opt = e
+                    .cover_image
+                    .as_deref()
+                    .or(e.splash_image.as_deref())
+                    .and_then(|p| self.load_cover_image_cached(p));
+                let has_cover = cover_opt.is_some();
                 LibraryTitle {
                     id: SharedString::from(e.title_id.as_str()),
                     title: SharedString::from(e.display_name.as_str()),
                     status: SharedString::from(status),
                     selected: Some(e.title_id.as_str()) == sel_id,
+                    cover: cover_opt.unwrap_or_default(),
+                    has_cover,
                 }
             })
             .collect();
@@ -5839,5 +5904,74 @@ mod tests {
             .handle_system_dev_or_sheet_button(&app, "support.report");
         assert_eq!(s.get_sheet_title().as_str(), "Report a problem");
         assert!(s.get_report_text().is_empty());
+    }
+
+    #[test]
+    fn sync_library_caches_cover_images_by_mtime_and_degrades_on_corrupt_png_358() {
+        boxon_ui::overlay_host::install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("lib");
+        let good_dir = lib_dir.join("CAFE1111");
+        let bad_dir = lib_dir.join("BAD22222");
+        std::fs::create_dir_all(&good_dir).unwrap();
+        std::fs::create_dir_all(&bad_dir).unwrap();
+
+        // Valid minimal 1x1 RGBA PNG synthesized in memory (zero committed fixtures).
+        const MINIMAL_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // signature
+            0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, // IHDR len + type
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // 1x1
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, // RGBA8 + CRC
+            0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, // IDAT len + type
+            0x78, 0x9c, 0x63, 0x10, 0xba, 0xf2, 0xee, 0x3f, 0x00, 0x05, 0xa4, 0x02, 0xd4, // zlib
+            0xb9, 0xdd, 0x1f, 0x98, // CRC
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82, // IEND
+        ];
+        std::fs::write(good_dir.join("cover.png"), MINIMAL_1X1_PNG).unwrap();
+        std::fs::write(
+            good_dir.join("MicrosoftGame.config"),
+            "<Game configVersion=\"0\"><Identity Name=\"Good\" Version=\"1.0\"/><TitleId>CAFE1111</TitleId><ShellVisuals DefaultDisplayName=\"Alpha Good\" Square480x480Logo=\"cover.png\"/><ExecutableList><Executable Name=\"g.exe\"/></ExecutableList></Game>",
+        )
+        .unwrap();
+        std::fs::write(good_dir.join("g.exe"), b"MZ").unwrap();
+
+        std::fs::write(bad_dir.join("corrupt.png"), b"not-a-valid-png").unwrap();
+        std::fs::write(
+            bad_dir.join("MicrosoftGame.config"),
+            "<Game configVersion=\"0\"><Identity Name=\"Bad\" Version=\"1.0\"/><TitleId>BAD22222</TitleId><ShellVisuals DefaultDisplayName=\"Beta Corrupt\" Square480x480Logo=\"corrupt.png\"/><ExecutableList><Executable Name=\"b.exe\"/></ExecutableList></Game>",
+        )
+        .unwrap();
+        std::fs::write(bad_dir.join("b.exe"), b"MZ").unwrap();
+
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        {
+            let mut cfg = core.config();
+            cfg.library_root = lib_dir.display().to_string();
+            core.save_and_sync_overlay(cfg).unwrap();
+        }
+        core.rescan_library(lib_dir.display().to_string()).unwrap();
+
+        let app = BoxonApp::new().expect("BoxonApp");
+        let ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+        let s = app.global::<AppState>();
+
+        assert!(s.get_hero_has_cover(), "valid selected cover must populate hero");
+        let tiles: Vec<LibraryTitle> = s.get_library_titles().iter().collect();
+        assert_eq!(tiles.len(), 2);
+        assert!(tiles[0].has_cover, "valid PNG title must have cover");
+        assert!(!tiles[1].has_cover, "corrupt PNG must degrade cleanly to has_cover = false");
+
+        let initial_decodes = ctrl.inner.borrow().cover_decode_count.get();
+        assert_eq!(initial_decodes, 2, "expected exactly 1 decode attempt per unique cover path");
+
+        // Warm-cache sync_library must perform zero repeat disk decodes.
+        ctrl.inner.borrow().sync_library(&app);
+        ctrl.inner.borrow().sync_library(&app);
+        assert_eq!(
+            ctrl.inner.borrow().cover_decode_count.get(),
+            initial_decodes,
+            "warm-cache sync_library must not re-decode unchanged artwork files"
+        );
     }
 }
