@@ -204,7 +204,10 @@ impl AppCore {
         cfg.migrate();
         let config_path = self.config_dir.join("boxon-gui.toml");
         save_global_config(&config_path, &cfg).map_err(|e| e.to_string())?;
-        let _ = write_overlay_conf(&self.config_dir, &cfg);
+        // INVARIANT (#380): surface overlay.conf write errors instead of discarding them so
+        // callers never show a success toast when runtime config failed to persist.
+        write_overlay_conf(&self.config_dir, &cfg)
+            .map_err(|e| format!("Could not write overlay.conf: {e}"))?;
         *self.global_cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
         self.invalidate_shader_ready_cache();
         Ok(cfg)
@@ -368,6 +371,44 @@ impl AppCore {
         hw
     }
 
+    /// Re-reads the latest live config, merges only Auto-Tune's recommended fields, saves the
+    /// `"Measured"` preset, and persists the merged config.
+    pub(crate) fn finalize_measured_auto_tune(
+        &self,
+        profile: &crate::gpu::SystemProfile,
+        probe: MeasuredGpuProbe,
+        goal: TuneGoal,
+    ) -> Result<(AutoTuneReport, MeasuredGpuProbe, PortablePreset), String> {
+        // INVARIANT (#380): re-read current config after the multi-second probe finishes so
+        // concurrent edits made in System or Tune survive Auto-Tune completion.
+        let latest_cfg = self.config();
+        let report = recommend_settings_measured(&latest_cfg, profile, &probe, goal);
+
+        let saved_preset = presets::save_user_preset(
+            &self.config_dir,
+            "Measured",
+            &report.config,
+            PresetOrigin::Measured,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut final_cfg = report.config.clone();
+        presets::apply_preset(&mut final_cfg, &saved_preset);
+        let final_cfg = self.save_and_sync_overlay(final_cfg)?;
+        *self
+            .session_suggestion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        Ok((
+            AutoTuneReport {
+                config: final_cfg,
+                ..report
+            },
+            probe,
+            saved_preset,
+        ))
+    }
+
     /// Runs the measured headless Vulkan GPU micro-benchmark + settings recommendation,
     /// saves it as the `"Measured"` preset, and applies it to config (#339).
     pub fn run_measured_auto_tune(
@@ -402,31 +443,7 @@ impl AppCore {
             .unwrap_or_else(|e| e.into_inner()) = Some(probe.clone());
 
         let profile = probe_system_profile(&hw, display_hint);
-        let report = recommend_settings_measured(&cfg, &profile, &probe, goal);
-
-        let saved_preset = presets::save_user_preset(
-            &self.config_dir,
-            "Measured",
-            &report.config,
-            PresetOrigin::Measured,
-        )
-        .map_err(|e| e.to_string())?;
-        let mut final_cfg = report.config.clone();
-        presets::apply_preset(&mut final_cfg, &saved_preset);
-        self.save_and_sync_overlay(final_cfg.clone())?;
-        *self
-            .session_suggestion
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-
-        Ok((
-            AutoTuneReport {
-                config: final_cfg,
-                ..report
-            },
-            probe,
-            saved_preset,
-        ))
+        self.finalize_measured_auto_tune(&profile, probe, goal)
     }
 
     pub fn clear_shader_cache(&self) -> Result<(usize, u64, String), String> {
