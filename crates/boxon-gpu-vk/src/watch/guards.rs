@@ -222,7 +222,7 @@ impl Guards {
     /// nobody knowing). Its thread needs no lock for that, so waiting with
     /// the lock held cannot deadlock. What it does after, under the lock,
     /// leaves alone the blocks no longer guarded by then.
-    fn land(&self, first: usize, last: usize) {
+    pub(super) fn land(&self, first: usize, last: usize) {
         for flight in &self.flights {
             if flight.overlaps(first, last) {
                 wait_for(&flight.landed);
@@ -928,6 +928,14 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
+    // INVARIANT (#231): `PROTECTED.set(b)` is always published (`SeqCst`) before
+    // `g.protected.insert(b)` and cleared only after `g.protected.remove(b)`. Checking the
+    // lock-free `PROTECTED` bitset first (matching `writing()`) lets DirectStorage workers
+    // writing to unguarded streaming pages skip `GUARDS` completely, eliminating ~8 s of
+    // cross-thread `GuardWait` contention during cutscene streaming.
+    if !PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK)) {
+        return;
+    }
     {
         let mut g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
@@ -941,16 +949,17 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     // A placed texture there changed with no descriptor written.
 }
 
-/// The runtime mapped a view of the physical bytes `[offset, offset + len)`
-/// of `section` (`crate::sections::title_memory_view`): the view is
-/// writable, so the same bytes guarded at another view must be checked
-/// again - and are, the pages noted written, which also has the next check
-/// guard the new view ([`cover`]).
-pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
-    let ranges = crate::sections::views_of_section(section, offset, len);
-    // (A block is noted in `PROTECTED` ahead of the look at its page's views
-    // that did not find this one yet.)
-    if !ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK))) {
+/// Whether `page`'s 64 KiB block is currently marked read-only in [`PROTECTED`] (lock-free).
+pub(crate) fn page_is_protected(page: usize) -> bool {
+    let block = page / BLOCK;
+    PROTECTED.any(block, block + 1)
+}
+
+/// The runtime mapped one or more views whose physical pages are also shown at `pages`
+/// (`crate::sections::title_memory_views_batch`), at least one of which was [`PROTECTED`]:
+/// unguards every currently guarded block among `pages` under one [`GUARDS`] lock (`#231`).
+pub(crate) fn views_mapped_pages(pages: &[usize]) {
+    if pages.is_empty() {
         return;
     }
     // All of them, once one is guarded: another may have been made clean
@@ -958,17 +967,22 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
     let mut g = guards();
-    let blocks: Vec<usize> =
-        ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
+    let blocks: Vec<usize> = pages
+        .iter()
+        .map(|&page| page / BLOCK)
+        .filter(|&block| g.protected.contains(block))
+        .collect();
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    unguard(&mut g, &blocks);
+    if !blocks.is_empty() {
+        unguard(&mut g, &blocks);
+    }
 }
 
 /// The runtime is about to unmap a view of which it maps a part again at
 /// once ([`title_memory_unmapping`] of all of it comes next): the title's
 /// threads may write through that part before we are told of it
-/// ([`views_mapped`]). What is guarded of its pages at other views is opened,
+/// (`views_mapped_pages`). What is guarded of its pages at other views is opened,
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
@@ -1025,80 +1039,8 @@ impl Drop for Remapping {
 /// shows: odd while one is under way.
 static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How often a VRAM demotion/compaction batch began or ended (`migrate_begin` / `Drop` of
-/// [`MigrationFreeze`]): odd while a migration batch is frozen/in-flight (`#231`).
-static MIGRATING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// For [`again_after_migration`]: odd while a migration batch is in flight.
-pub(crate) fn migrating() -> u64 {
-    MIGRATING.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Whether `block` is currently frozen mid-DMA by an in-flight [`MigrationFreeze`].
-/// Fast-path is a single atomic load when no migration is active.
-pub(crate) fn is_migrating_block(block: usize) -> bool {
-    if migrating().is_multiple_of(2) {
-        return false;
-    }
-    guards().migrating.iter().any(|&(first, last)| (first..last).contains(&block))
-}
-
-/// [`migrating`], when no migration batch is in flight (or one has been for a second).
-fn migration_done() -> u64 {
-    let mut tries = 0;
-    let mut started = None;
-    loop {
-        let now = migrating();
-        if now.is_multiple_of(2) {
-            return now;
-        }
-        tries += 1;
-        if tries < 100 {
-            std::hint::spin_loop();
-            continue;
-        }
-        if started.get_or_insert_with(std::time::Instant::now).elapsed().as_secs() >= 1 {
-            return now;
-        }
-        // SAFETY: gives the processor to another thread.
-        unsafe { windows_sys::Win32::System::Threading::Sleep(u32::from(tries > 200)) };
-    }
-}
-
-/// Like [`again_after_change`], waiting for an in-flight [`MigrationFreeze`] to complete.
-fn again_after_migration(since: u64, mut f: impl FnMut() -> bool) -> bool {
-    let mut since = since;
-    for _ in 0..4 {
-        let now = migration_done();
-        if now == since {
-            return false;
-        }
-        since = now;
-        if f() {
-            return true;
-        }
-    }
-    false
-}
-
-/// Waits for an in-flight [`MigrationFreeze`] only when `[at, at + len)` actually overlaps one of
-/// its frozen block ranges (`#231`). Unrelated ranges return immediately without blocking.
-fn wait_migrating_if_overlaps(at: usize, len: usize) {
-    if len == 0 || migrating().is_multiple_of(2) {
-        return;
-    }
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    for _ in 0..4 {
-        if migrating().is_multiple_of(2) {
-            return;
-        }
-        let overlaps = guards().migrating_overlaps(first, last);
-        if !overlaps {
-            return;
-        }
-        let _ = migration_done();
-    }
-}
+pub(crate) use super::migrate::is_migrating_block;
+use super::migrate::{again_after_migration, migrating, wait_migrating_if_overlaps};
 
 thread_local! {
     /// This thread holds [`Remapping`]; and put blocks in
@@ -1256,10 +1198,46 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
-    wait_migrating_if_overlaps(at, len);
+    title_memory_remapped_batch(&[(at, len)]);
+}
+
+/// Batched [`title_memory_remapped`]: notifies `vkback`, clears section views, clears
+/// absent/foreign/aliased watch state, and opens any guarded blocks across all `ranges`
+/// under a single `LIVE_WRITTEN`, `VIEWS.write()`, and `GUARDS` acquisition (`#231`).
+///
+/// // INVARIANT (#231): `xmem::change` and `xmem::map_runs` MUST call the batched
+/// // `title_memory_remapped_batch` / `title_memory_views_batch` APIs rather than acquiring
+/// // `GUARDS` + `VIEWS` per 64 KiB page while holding `PHYSICAL`; per-page lock thrash
+/// // inflated `PHYSICAL` hold time (`~1.5 s` / 40s cutscene) and DirectStorage `GuardWait`
+/// // (`~8.0 s`). Lock order matches single-range `title_memory_remapped`:
+/// // `wait_migrating_if_overlaps` -> `live_note_batch` -> `views_gone_batch` -> `GUARDS`.
+pub fn title_memory_remapped_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    for &(at, len) in ranges {
+        wait_migrating_if_overlaps(at, len);
+    }
     // What vkback filled from there is stale.
-    live_note(at, len);
-    open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+    live_note_batch(ranges);
+    crate::sections::views_gone_batch(ranges);
+    let mut g = guards();
+    for &(at, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        clear_changed_range(&mut g, at, len);
+        let first = at / BLOCK;
+        let end = at.saturating_add(len);
+        let last = end.div_ceil(BLOCK);
+        if last == first + 1 {
+            if g.protected.contains(first) || g.aliased.contains(first) {
+                open(&mut g, at, end);
+            }
+        } else {
+            open(&mut g, at, end);
+        }
+    }
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -1268,113 +1246,56 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
-    wait_migrating_if_overlaps(at, len);
+    title_memory_unmapping_batch(&[(at, len)]);
+}
+
+/// Batched [`title_memory_unmapping`]: notifies `vkback`, clears section views, records
+/// `Guards::changing` ranges, and forgets guarded blocks across all `ranges` under a single
+/// `LIVE_WRITTEN`, `VIEWS.write()`, and `GUARDS` acquisition (`#231`).
+pub fn title_memory_unmapping_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    for &(at, len) in ranges {
+        wait_migrating_if_overlaps(at, len);
+    }
     // What vkback filled from there is stale.
-    live_note(at, len);
-    let mut g = title_memory_changed(at, len);
-    if CHANGING.get().0 && len != 0 {
-        CHANGING.set((true, true));
-        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-        match g.changing.last_mut() {
-            Some(before) if before.1 == first => before.1 = last,
-            _ => g.changing.push((first, last)),
-        }
-    }
-    let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
-    for block in blocks {
-        g.protected.remove(block);
-        g.clean.remove(block);
-        PUBLISHED.clear(block);
-        PROTECTED.clear(block);
-    }
-}
-
-/// RAII guard holding suspended read-only watch guards for an in-flight VRAM demotion/compaction
-/// batch without acquiring [`MAPPING`] (`#194`, `#231`).
-///
-/// // INVARIANT (#231): `MigrationFreeze` must NOT acquire `MAPPING.write()` across `migwait`
-/// // (the 29–121 ms GPU fence wait in `umem::migrate_complete`), because holding `MAPPING.write()`
-/// // stalls all unrelated `XMemMapPhysicalPages` and `vkback-remaps` calls (and cascades into
-/// // `xmem::PHYSICAL`). Instead, `MIGRATING` + `Guards::migrating` gates only guest write faults
-/// // (`came_back` / `live_open`), guard refreshes (`left_alone` / `live_protect`), and overlapping
-/// // unmap/remap calls on the migrating blocks themselves.
-pub struct MigrationFreeze {
-    saved_blocks: Vec<usize>,
-    active: bool,
-}
-
-impl MigrationFreeze {
-    /// Suspended 64 KiB block indices that will have `PAGE_READONLY` restored on drop.
-    #[cfg(test)]
-    pub(crate) fn saved_blocks(&self) -> &[usize] {
-        &self.saved_blocks
-    }
-}
-
-/// Suspends active read-only guards over `ranges` (`(at, len)` pairs) for an in-flight VRAM
-/// demotion/compaction batch without acquiring [`MAPPING`] (`#194`, `#231`). Any concurrent guest
-/// write to a frozen block faults past `PROTECTED` into [`came_back`], waiting on
-/// [`migration_done`] until [`MigrationFreeze`] drops after `umem::migrate_complete`.
-pub fn migrate_begin(ranges: &[(usize, usize)]) -> MigrationFreeze {
-    install();
-    let mut saved_blocks = Vec::new();
+    live_note_batch(ranges);
+    crate::sections::views_gone_batch(ranges);
+    let changing = CHANGING.get().0;
     let mut g = guards();
-    let mut any = false;
     for &(at, len) in ranges {
         if len == 0 {
             continue;
         }
-        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-        g.land(first, last);
-        match g.migrating.last_mut() {
-            Some(before) if before.1 == first => before.1 = last,
-            _ => g.migrating.push((first, last)),
-        }
-        let blocks: Vec<usize> = g.protected.range(first..last).collect();
-        for &block in &blocks {
-            g.protected.remove(block);
-            PROTECTED.clear(block);
-        }
-        saved_blocks.extend(blocks);
-        any = true;
-    }
-    if any {
-        MIGRATING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-    MigrationFreeze { saved_blocks, active: any }
-}
-
-impl Drop for MigrationFreeze {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
-        let mut g = guards();
-        for &block in &self.saved_blocks {
-            PROTECTED.set(block);
-            if gpu_only_blocks(block, block + 1) {
-                g.protected.insert(block);
-                continue;
+        clear_changed_range(&mut g, at, len);
+        let first = at / BLOCK;
+        let last = at.saturating_add(len).div_ceil(BLOCK);
+        if changing {
+            CHANGING.set((true, true));
+            match g.changing.last_mut() {
+                Some(before) if before.1 == first => before.1 = last,
+                _ => g.changing.push((first, last)),
             }
-            let mut old = 0;
-            // SAFETY: title view memory frozen during migration; restoring its read-only guard.
-            let ok = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
-            if ok {
-                g.protected.insert(block);
-            } else {
-                PROTECTED.clear(block);
+        }
+        if last == first + 1 {
+            if g.protected.remove(first) {
+                g.clean.remove(first);
+                PUBLISHED.clear(first);
+                PROTECTED.clear(first);
+            }
+        } else {
+            let blocks: Vec<usize> = g.protected.range(first..last).collect();
+            for block in blocks {
+                g.protected.remove(block);
                 g.clean.remove(block);
                 PUBLISHED.clear(block);
-                // SAFETY: restores read/write on a block this module protected.
-                unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+                PROTECTED.clear(block);
             }
         }
-        g.migrating.clear();
-        MIGRATING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
+
 
 /// The title is about to free or decommit memory of its own,
 /// `[at, at + len)`, or with no length the whole allocation at `at`: what
@@ -1434,18 +1355,30 @@ fn allocation_end(at: usize, inside: usize) -> usize {
     end
 }
 
-/// Tells what keeps track of what title memory shows; the guards, with no
-/// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
-    // A placed texture there arrives, goes or changes with no descriptor
-    // written.
-    // The views the runtime told us of there are no longer what it shows.
-    crate::sections::views_gone(at, len);
-    let mut g = guards();
-    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+/// Clears absent/held/foreign/aliased state for `[at, at + len)` under an already-held
+/// [`GUARDS`] lock, waiting for any overlapping protection flight to land first.
+fn clear_changed_range(g: &mut Guards, at: usize, len: usize) {
+    let first = at / BLOCK;
+    let last = at.saturating_add(len).div_ceil(BLOCK);
+    if first >= last {
+        return;
+    }
     // No flight makes a block read-only after this, under what the runtime
     // maps there next.
-    g.land(range.start, range.end);
+    if !g.flights.is_empty() {
+        g.land(first, last);
+    }
+    if last == first + 1 {
+        if g.absent.remove(first) && g.held.remove(first) {
+            PUBLISHED.clear(first);
+        }
+        if !g.foreign.is_empty() {
+            g.foreign.remove(&first);
+        }
+        g.aliased.remove(first);
+        return;
+    }
+    let range = first..last;
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
@@ -1453,13 +1386,14 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
             PUBLISHED.clear(block);
         }
     }
-    let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
-    for block in foreign {
-        g.foreign.remove(&block);
+    if !g.foreign.is_empty() {
+        let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
+        for block in foreign {
+            g.foreign.remove(&block);
+        }
     }
     let aliased: Vec<usize> = g.aliased.range(range).collect();
     for block in aliased {
         g.aliased.remove(block);
     }
-    g
 }

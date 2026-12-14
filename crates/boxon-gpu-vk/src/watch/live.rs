@@ -74,6 +74,20 @@ pub(super) fn live_note(at: usize, len: usize) {
     live_written().push((at, at.saturating_add(len)));
 }
 
+/// Notes every non-empty `[at, at + len)` range written, for vkback, under one `LIVE_WRITTEN` lock.
+pub(super) fn live_note_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() || !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let mut out = live_written();
+    out.reserve(ranges.len());
+    for &(at, len) in ranges {
+        if len != 0 {
+            out.push((at, at.saturating_add(len)));
+        }
+    }
+}
+
 /// A write fault at `at` in a block vkback has guarded that the guards no longer hold as
 /// read-only (a remapping cleared their note after we protected it): write access back, noted.
 pub(super) fn live_reopen(at: usize) -> bool {

@@ -16,12 +16,23 @@ static GPU_ONLY_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 /// boxon-hle made (`on`) or took away a GPU-only view of `[at, at + len)` (see [`GPU_ONLY`]).
 pub fn title_gpu_only_mapped(at: usize, len: usize, on: bool) {
+    title_gpu_only_mapped_batch(&[(at, len)], on);
+}
+
+/// Batched [`title_gpu_only_mapped`]: registers (`on`) or removes every `(at, len)` under one
+/// `GPU_ONLY` lock (`#231`).
+pub fn title_gpu_only_mapped_batch(ranges: &[(usize, usize)], on: bool) {
+    if ranges.is_empty() {
+        return;
+    }
     let mut m = GPU_ONLY.lock().unwrap_or_else(|e| e.into_inner());
     GPU_ONLY_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
-    if on {
-        m.insert(at, at + len);
-    } else {
-        m.remove(&at);
+    for &(at, len) in ranges {
+        if on {
+            m.insert(at, at + len);
+        } else {
+            m.remove(&at);
+        }
     }
 }
 
@@ -51,12 +62,23 @@ static UMEM_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// umem mapped (`on`) or unmapped `[at, at + len)`: the kernel's write watch does not see
 /// writes there, so such memory is watched by the guards like a view.
 pub fn title_umem_mapped(at: usize, len: usize, on: bool) {
+    title_umem_mapped_batch(&[(at, len)], on);
+}
+
+/// Batched [`title_umem_mapped`]: registers (`on`) or removes every `(at, len)` under one
+/// `UMEM` lock (`#231`).
+pub fn title_umem_mapped_batch(ranges: &[(usize, usize)], on: bool) {
+    if ranges.is_empty() {
+        return;
+    }
     let mut m = UMEM.lock().unwrap_or_else(|e| e.into_inner());
     UMEM_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
-    if on {
-        m.insert(at, at + len);
-    } else {
-        m.remove(&at);
+    for &(at, len) in ranges {
+        if on {
+            m.insert(at, at + len);
+        } else {
+            m.remove(&at);
+        }
     }
     // (The caller tells the change itself: `title_memory_remapped` after a mapping,
     // `title_memory_unmapping` before an unmapping.)
