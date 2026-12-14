@@ -1361,6 +1361,13 @@ pub(crate) mod tests {
     /// host (the run is not under Wine), and the globals stay empty.
     #[test]
     fn off_wine_the_library_is_never_started() {
+        // INVARIANT (#245): `tools/ci-local.sh --wine-tests` runs every listed test under
+        // Wine where `on_wine()` is true by definition; skip cleanly there and keep the full
+        // assertion on native Linux and native Windows.
+        if on_wine() {
+            println!("SKIPPED: requires a non-Wine host (#245)");
+            return;
+        }
         assert!(!on_wine());
         assert!(PADS_STATE.get().is_none());
         shutdown();

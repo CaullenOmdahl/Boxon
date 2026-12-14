@@ -777,6 +777,19 @@ impl Section {
         }
         true
     }
+
+    /// Marks the pages in `[index, index + len / PAGE)` as no longer fresh.
+    ///
+    /// INVARIANT (#245): `umem` pool views (`show_pool` / `map_runs`) do not call
+    /// [`Self::commit_shown`], so they must still mark `committed` bits here to prevent
+    /// [`arrange`] from treating already-mapped pool pages as fresh and swapping their slices.
+    fn mark_committed(&self, index: usize, len: usize) {
+        use std::sync::atomic::Ordering;
+        let pages = index..(index + len / PAGE).min(self.pages);
+        for p in pages {
+            self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+        }
+    }
 }
 
 // SAFETY: a section handle may be used from any thread.
@@ -2589,6 +2602,7 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
                 return false;
             }
             for (at, len, slice) in runs {
+                slice.section.mark_committed(slice.index, len);
                 physical.holes.remove(&at);
                 boxon_gpu_vk::title_gpu_only_mapped(at, len, true);
                 shown_mut().note(at, len, &slice);
@@ -2664,6 +2678,7 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
                     }
                 }
                 let _ = idx;
+                slice.section.mark_committed(slice.index, *len);
                 boxon_gpu_vk::title_umem_mapped(*at, *len, true);
                 shown_mut().note(*at, *len, slice);
                 boxon_gpu_vk::title_memory_remapped(*at, *len);
@@ -2718,7 +2733,11 @@ fn split(base: usize, len: usize) {
 /// long already.
 fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
     if let Some(pool) = slice.section.pool {
-        return counted(Call::Map, || show_pool(base, len, pool + (slice.index * PAGE) as u64));
+        let ok = counted(Call::Map, || show_pool(base, len, pool + (slice.index * PAGE) as u64));
+        if ok {
+            slice.section.mark_committed(slice.index, len);
+        }
+        return ok;
     }
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
@@ -3460,7 +3479,12 @@ mod tests {
             assert_eq!(info.flags, GRAPHICS);
             // SAFETY: 3000 bytes were allocated.
             unsafe { p.cast::<u8>().write_bytes(0xab, 3000) };
-            assert!(watched(p, 3000), "write-watched");
+            // INVARIANT (#245): when `umem` backs a `GRAPHICS` allocation (`commit_range`),
+            // it replaces the host VMA with a GPU BO mapping and registers `title_umem_mapped`
+            // so the guards watch it instead of kernel `MEM_WRITE_WATCH` (`GetWriteWatch`).
+            if !super::super::umem::backs(p as usize) {
+                assert!(watched(p, 3000), "write-watched");
+            }
             assert!(reserved(p));
             // Released whatever attributes the free names.
             XMemFreeDefault(p, 0);

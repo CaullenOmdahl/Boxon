@@ -2638,7 +2638,12 @@ mod tests {
 
     #[test]
     fn bcpack_execute_writes_in_place_without_reading_destination() {
-        let tables = bcpack_tables().expect("builtin bcpack tables");
+        // INVARIANT (#245): under `#[cfg(test)]`, `load_bcpack_tables` reads `BCPACK_DIR`
+        // populated by `with_test_tables()`. Calling `bcpack_tables()` without it both fails
+        // with `E_NOTIMPL` and poisons the process-global `TABLES` `OnceLock` for all later
+        // BCPack tests in the same process.
+        with_test_tables();
+        let tables = bcpack_tables().expect("test bcpack tables");
         // Empty valid BC1-packed stream is invalid; use a valid 1-block BC1 fragment header + payload:
         // model 0 (width 7 -> header 0xc0 = top=3 -> group=4, model=64?), actually verify roundtrip
         // against `boxon_formats::bcpack::decode` using the shortest valid synthetic BC1 stream:
