@@ -12,6 +12,7 @@ import { SaveCard } from "../kit/save_card.slint";
 import { HintBar } from "../kit/hint_bar.slint";
 import { Lid, Focus } from "../kit/lid.slint";
 import { OverlayState } from "../model/state.slint";
+import { StatusTone } from "../model/types.slint";
 import { Scroller } from "scroller.slint";
 import { SettingItemList } from "settings_list.slint";
 import { ReportForm } from "report_form.slint";
@@ -109,6 +110,41 @@ export component OverlayWindow inherits Window {
                         node-id: "overlay.report";
                         active: !OverlayState.report-open;
                         clicked => { OverlayState.activate("overlay.report"); }
+                    }
+                }
+            }
+
+            if OverlayState.status != "": Rectangle {
+                background: Surface.well;
+                border-width: Scale.seam;
+                border-color: OverlayState.status-tone == StatusTone.fault
+                    ? Surface.fault
+                    : (OverlayState.status-tone == StatusTone.ok ? Surface.ok : Surface.edge);
+
+                HorizontalLayout {
+                    padding-left: Scale.u * 3;
+                    padding-right: Scale.u * 3;
+                    padding-top: Scale.u * 2;
+                    padding-bottom: Scale.u * 2;
+                    spacing: Scale.u * 2;
+                    alignment: start;
+
+                    Rectangle {
+                        width: Scale.u * 2;
+                        height: Scale.u * 2;
+                        y: (parent.height - self.height) / 2;
+                        background: OverlayState.status-tone == StatusTone.fault
+                            ? Surface.fault
+                            : (OverlayState.status-tone == StatusTone.ok ? Surface.ok : Surface.muted);
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: OverlayState.status;
+                        color: OverlayState.status-tone == StatusTone.fault ? Surface.fault : Surface.ink;
+                        font-size: Scale.t-caption;
+                        font-weight: Scale.w-body;
+                        wrap: word-wrap;
                     }
                 }
             }

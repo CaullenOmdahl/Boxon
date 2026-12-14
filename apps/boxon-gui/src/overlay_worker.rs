@@ -23,6 +23,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use boxon_formats::overlay_shm::{MAX_OVERLAY_PIXELS, OverlayShm, nav as shm_nav};
@@ -364,15 +365,25 @@ fn build_overlay_saves(core: &AppCore, _title_name: &str) -> Vec<SaveItem> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let pending_restore = core.pending_overlay_restore();
     let backups = saves::list_backups(&data_dir.join("backups")).unwrap_or_default();
     for b in backups.into_iter().take(3) {
         if let Some(dir_name) = b.path.file_name().and_then(|n| n.to_str()) {
+            let queued = pending_restore.as_deref() == Some(dir_name);
             out.push(SaveItem {
                 id: SharedString::from(format!("bak:{dir_name}")),
                 title: SharedString::from(format!("Backup ({})", b.label)),
                 when: SharedString::from(saves::age_label(Some(b.created_unix_secs), now_secs)),
-                meta: SharedString::from(format!("{} slots · {} files", b.slot_count, b.file_count)),
-                primary_label: SharedString::from("Restore"),
+                meta: SharedString::from(if queued {
+                    format!("{} slots · queued for exit", b.slot_count)
+                } else {
+                    format!("{} slots · {} files", b.slot_count, b.file_count)
+                }),
+                primary_label: SharedString::from(if queued {
+                    "Cancel restore"
+                } else {
+                    "Restore on exit"
+                }),
                 secondary_label: SharedString::default(),
                 can_delete: false,
             });
@@ -460,11 +471,35 @@ fn refresh_overlay_report_preview(
     }
 }
 
+struct OverlayReportOutcome {
+    attach_requested: bool,
+    screenshot_attached: bool,
+    result: Result<String, String>,
+}
+
+fn set_overlay_status(
+    ui: &OverlayWindow,
+    status_until: &Cell<Option<Instant>>,
+    tone: StatusTone,
+    message: &str,
+) {
+    let os = ui.global::<OverlayState>();
+    os.set_status(SharedString::from(message));
+    os.set_status_tone(tone);
+    let ttl = if tone == StatusTone::Fault {
+        Duration::from_secs(12)
+    } else {
+        Duration::from_secs(7)
+    };
+    status_until.set(Some(Instant::now() + ttl));
+}
+
 fn step_overlay_setting(
     ui: &OverlayWindow,
     core: &AppCore,
     title_name: &str,
     on_event: &EventSink,
+    status_until: &Cell<Option<Instant>>,
     id: &str,
     delta: i32,
 ) {
@@ -506,9 +541,11 @@ fn step_overlay_setting(
         _ => return,
     }
     if let Err(e) = core.save_and_sync_overlay(cfg) {
+        let msg = format!("Could not save setting: {e}");
+        set_overlay_status(ui, status_until, StatusTone::Fault, &msg);
         on_event(SessionEvent::Notice {
             tone: StatusTone::Fault,
-            message: format!("Could not save setting: {e}"),
+            message: msg,
         });
         return;
     }
@@ -521,6 +558,7 @@ fn handle_overlay_save_action(
     core: &AppCore,
     title_name: &str,
     on_event: &EventSink,
+    status_until: &Cell<Option<Instant>>,
     id: &str,
 ) -> bool {
     let Some(rest) = id.strip_prefix("overlay.save.") else {
@@ -532,26 +570,43 @@ fn handle_overlay_save_action(
         if let Some(container) = slot_key.strip_prefix("slot:") {
             match action {
                 "primary" => match saves::backup_all_dated(&data_dir, &backups_root, "overlay") {
-                    Ok(snap) => on_event(SessionEvent::Notice {
-                        tone: StatusTone::Ok,
-                        message: format!("Backed up {} save slots.", snap.slot_count),
-                    }),
-                    Err(e) => on_event(SessionEvent::Notice {
-                        tone: StatusTone::Fault,
-                        message: format!("Save backup failed: {e}"),
-                    }),
+                    Ok(snap) => {
+                        let msg = format!("Backed up {} save slots.", snap.slot_count);
+                        set_overlay_status(ui, status_until, StatusTone::Ok, &msg);
+                        on_event(SessionEvent::Notice {
+                            tone: StatusTone::Ok,
+                            message: msg,
+                        });
+                    }
+                    Err(e) => {
+                        let msg = format!("Save backup failed: {e}");
+                        set_overlay_status(ui, status_until, StatusTone::Fault, &msg);
+                        on_event(SessionEvent::Notice {
+                            tone: StatusTone::Fault,
+                            message: msg,
+                        });
+                    }
                 },
                 "secondary" => {
                     let dest = data_dir.join("exports").join(container);
                     match saves::export_container(&data_dir, container, &dest) {
-                        Ok(files) => on_event(SessionEvent::Notice {
-                            tone: StatusTone::Ok,
-                            message: format!("Exported {} files to {}.", files.len(), dest.display()),
-                        }),
-                        Err(e) => on_event(SessionEvent::Notice {
-                            tone: StatusTone::Fault,
-                            message: format!("Save export failed: {e}"),
-                        }),
+                        Ok(files) => {
+                            let msg =
+                                format!("Exported {} files to {}.", files.len(), dest.display());
+                            set_overlay_status(ui, status_until, StatusTone::Ok, &msg);
+                            on_event(SessionEvent::Notice {
+                                tone: StatusTone::Ok,
+                                message: msg,
+                            });
+                        }
+                        Err(e) => {
+                            let msg = format!("Save export failed: {e}");
+                            set_overlay_status(ui, status_until, StatusTone::Fault, &msg);
+                            on_event(SessionEvent::Notice {
+                                tone: StatusTone::Fault,
+                                message: msg,
+                            });
+                        }
                     }
                 }
                 _ => return false,
@@ -562,17 +617,19 @@ fn handle_overlay_save_action(
         if let Some(bak_dir) = slot_key.strip_prefix("bak:")
             && action == "primary"
         {
-            match saves::restore_backup_safe(&data_dir, &backups_root.join(bak_dir), &backups_root)
-            {
-                Ok((n, _)) => on_event(SessionEvent::Notice {
-                    tone: StatusTone::Ok,
-                    message: format!("Restored {n} save slots from backup."),
-                }),
-                Err(e) => on_event(SessionEvent::Notice {
-                    tone: StatusTone::Fault,
-                    message: format!("Save restore failed: {e}"),
-                }),
-            }
+            // INVARIANT (#381): never overwrite live save files while the title is running; queue
+            // the backup restore so `run_launch_session` applies it cleanly after the title exits.
+            let queued = core.toggle_pending_overlay_restore(bak_dir);
+            let msg = if queued {
+                "Restore queued: will apply safely when the game exits.".to_owned()
+            } else {
+                "Cancelled queued backup restore.".to_owned()
+            };
+            set_overlay_status(ui, status_until, StatusTone::Ok, &msg);
+            on_event(SessionEvent::Notice {
+                tone: StatusTone::Ok,
+                message: msg,
+            });
             refresh_overlay_models(ui, core, title_name);
             return true;
         }
@@ -580,6 +637,7 @@ fn handle_overlay_save_action(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wire_overlay_callbacks(
     ui: &OverlayWindow,
     core: Arc<AppCore>,
@@ -588,6 +646,9 @@ fn wire_overlay_callbacks(
     on_event: EventSink,
     nav_dirty: Rc<Cell<bool>>,
     report_attach_armed_at: Rc<Cell<Option<SystemTime>>>,
+    status_until: Rc<Cell<Option<Instant>>>,
+    report_sending: Rc<Cell<bool>>,
+    report_tx: Sender<OverlayReportOutcome>,
 ) {
     let state = ui.global::<OverlayState>();
     let ui_weak = ui.as_weak();
@@ -596,12 +657,21 @@ fn wire_overlay_callbacks(
         let core = Arc::clone(&core);
         let title_name = title_name.clone();
         let on_event = Arc::clone(&on_event);
+        let status_until = Rc::clone(&status_until);
         let ui_weak = ui_weak.clone();
         state.on_step(move |id, delta| {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            step_overlay_setting(&ui, &core, &title_name, &on_event, id.as_str(), delta);
+            step_overlay_setting(
+                &ui,
+                &core,
+                &title_name,
+                &on_event,
+                &status_until,
+                id.as_str(),
+                delta,
+            );
         });
     }
 
@@ -612,6 +682,7 @@ fn wire_overlay_callbacks(
         let on_event = Arc::clone(&on_event);
         let nav_dirty = Rc::clone(&nav_dirty);
         let armed_at = Rc::clone(&report_attach_armed_at);
+        let status_until = Rc::clone(&status_until);
         let ui_weak = ui_weak.clone();
         state.on_activate(move |id| {
             let Some(ui) = ui_weak.upgrade() else {
@@ -626,10 +697,25 @@ fn wire_overlay_callbacks(
                     | "overlay.menu-brightness"
                     | "overlay.vibration"
             ) {
-                step_overlay_setting(&ui, &core, &title_name, &on_event, id_str, 1);
+                step_overlay_setting(
+                    &ui,
+                    &core,
+                    &title_name,
+                    &on_event,
+                    &status_until,
+                    id_str,
+                    1,
+                );
                 return;
             }
-            if handle_overlay_save_action(&ui, &core, &title_name, &on_event, id_str) {
+            if handle_overlay_save_action(
+                &ui,
+                &core,
+                &title_name,
+                &on_event,
+                &status_until,
+                id_str,
+            ) {
                 nav_dirty.set(true);
                 return;
             }
@@ -722,13 +808,18 @@ fn wire_overlay_callbacks(
         let core = Arc::clone(&core);
         let title_name = title_name.clone();
         let on_event = Arc::clone(&on_event);
-        let nav_dirty = Rc::clone(&nav_dirty);
         let armed_at = Rc::clone(&report_attach_armed_at);
+        let status_until = Rc::clone(&status_until);
+        let report_sending = Rc::clone(&report_sending);
+        let report_tx = report_tx.clone();
         let ui_weak = ui_weak.clone();
         state.on_report_send(move || {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            if report_sending.replace(true) {
+                return;
+            }
             let os = ui.global::<OverlayState>();
             let notes = os.get_report_text().to_string();
             let kind = infer_report_kind(&notes);
@@ -744,52 +835,73 @@ fn wire_overlay_callbacks(
                     .collect()
             };
             let attach_requested = os.get_report_attach();
-            let screenshot = if attach_requested {
-                armed_at
-                    .get()
-                    .and_then(|ts| capture_live_screenshot_since(ts, SCREENSHOT_WAIT_TIMEOUT))
-            } else {
-                None
-            };
+            let armed = armed_at.get();
             let snap = core.snapshot_for_telemetry();
             let data_dir = core.data_dir();
             let channel = snap.cfg.update_channel.clone();
-            match block_on_http(telemetry::submit_report_pure(
-                &snap,
-                &data_dir,
-                &channel,
-                kind,
-                &summary,
-                &notes,
-                true,
-                true,
-                None,
-                screenshot.as_deref(),
-            )) {
-                Ok(Ok(res)) => {
-                    os.set_report_open(false);
-                    os.set_report_attach(false);
-                    armed_at.set(None);
-                    AppCore::clear_diagnostic_capture();
-                    nav_dirty.set(true);
-                    let suffix = if attach_requested && screenshot.is_none() {
-                        " (no fresh screenshot was captured)"
+            os.set_report_preview(SharedString::from("Sending problem report..."));
+            set_overlay_status(
+                &ui,
+                &status_until,
+                StatusTone::Info,
+                "Sending problem report...",
+            );
+            // INVARIANT (#381): never block the overlay compositor thread on screenshot waits or
+            // report HTTP so Quick Menu navigation stays live and `OverlayShmCleanup::drop` never
+            // delays session teardown on an unreachable endpoint.
+            let report_tx = report_tx.clone();
+            let on_event = Arc::clone(&on_event);
+            let _ = std::thread::Builder::new()
+                .name("boxon-overlay-report".to_owned())
+                .spawn(move || {
+                    let screenshot = if attach_requested {
+                        armed.and_then(|ts| capture_live_screenshot_since(ts, SCREENSHOT_WAIT_TIMEOUT))
                     } else {
-                        ""
+                        None
                     };
-                    on_event(SessionEvent::Notice {
-                        tone: StatusTone::Ok,
-                        message: format!("Sent problem report {}{suffix}.", res.report_id),
-                    });
-                }
-                Ok(Err(e)) | Err(e) => {
-                    os.set_report_preview(SharedString::from(format!("Send failed: {e}")));
-                    on_event(SessionEvent::Notice {
-                        tone: StatusTone::Fault,
-                        message: format!("Report send failed: {e}"),
-                    });
-                }
-            }
+                    let result = match block_on_http(telemetry::submit_report_pure(
+                        &snap,
+                        &data_dir,
+                        &channel,
+                        kind,
+                        &summary,
+                        &notes,
+                        true,
+                        true,
+                        None,
+                        screenshot.as_deref(),
+                    )) {
+                        Ok(Ok(res)) => Ok(res.report_id),
+                        Ok(Err(e)) | Err(e) => Err(e),
+                    };
+                    let outcome = OverlayReportOutcome {
+                        attach_requested,
+                        screenshot_attached: screenshot.is_some(),
+                        result,
+                    };
+                    if let Err(err) = report_tx.send(outcome) {
+                        // Overlay worker already exited; deliver result straight to the launcher.
+                        let outcome = err.0;
+                        match outcome.result {
+                            Ok(report_id) => {
+                                let suffix =
+                                    if outcome.attach_requested && !outcome.screenshot_attached {
+                                        " (no fresh screenshot was captured)"
+                                    } else {
+                                        ""
+                                    };
+                                on_event(SessionEvent::Notice {
+                                    tone: StatusTone::Ok,
+                                    message: format!("Sent problem report {report_id}{suffix}."),
+                                });
+                            }
+                            Err(e) => on_event(SessionEvent::Notice {
+                                tone: StatusTone::Fault,
+                                message: format!("Report send failed: {e}"),
+                            }),
+                        }
+                    }
+                });
         });
     }
 
@@ -799,6 +911,7 @@ fn wire_overlay_callbacks(
         let on_event = Arc::clone(&on_event);
         let nav_dirty = Rc::clone(&nav_dirty);
         let armed_at = Rc::clone(&report_attach_armed_at);
+        let status_until = Rc::clone(&status_until);
         let ui_weak = ui_weak.clone();
         state.on_report_save_file(move || {
             let Some(ui) = ui_weak.upgrade() else {
@@ -832,13 +945,21 @@ fn wire_overlay_callbacks(
                     armed_at.set(None);
                     AppCore::clear_diagnostic_capture();
                     nav_dirty.set(true);
+                    let msg = format!("Saved bundle to {}.", res.path);
+                    set_overlay_status(&ui, &status_until, StatusTone::Ok, &msg);
                     on_event(SessionEvent::Notice {
                         tone: StatusTone::Ok,
-                        message: format!("Saved bundle to {}.", res.path),
+                        message: msg,
                     });
                 }
                 Err(e) => {
-                    os.set_report_preview(SharedString::from(format!("Save failed: {e}")));
+                    let msg = format!("Save failed: {e}");
+                    os.set_report_preview(SharedString::from(msg.as_str()));
+                    set_overlay_status(&ui, &status_until, StatusTone::Fault, &msg);
+                    on_event(SessionEvent::Notice {
+                        tone: StatusTone::Fault,
+                        message: msg,
+                    });
                 }
             }
         });
@@ -849,6 +970,7 @@ fn wire_overlay_callbacks(
         let on_event = Arc::clone(&on_event);
         let nav_dirty = Rc::clone(&nav_dirty);
         let armed_at = Rc::clone(&report_attach_armed_at);
+        let status_until = Rc::clone(&status_until);
         let ui_weak = ui_weak.clone();
         state.on_report_github(move || {
             let Some(ui) = ui_weak.upgrade() else {
@@ -885,24 +1007,30 @@ fn wire_overlay_callbacks(
             ) {
                 Ok(draft) => {
                     if let Err(e) = desktop::open_external_url(&draft.github_issue_url) {
+                        let msg = format!("Could not open browser: {e}");
                         os.set_report_preview(SharedString::from(format!(
-                            "Could not open browser: {e}\n\n{}",
+                            "{msg}\n\n{}",
                             draft.github_issue_url
                         )));
+                        set_overlay_status(&ui, &status_until, StatusTone::Fault, &msg);
                     } else {
                         os.set_report_open(false);
                         os.set_report_attach(false);
                         armed_at.set(None);
                         AppCore::clear_diagnostic_capture();
                         nav_dirty.set(true);
+                        let msg = "Opened pre-filled GitHub issue draft.".to_owned();
+                        set_overlay_status(&ui, &status_until, StatusTone::Ok, &msg);
                         on_event(SessionEvent::Notice {
                             tone: StatusTone::Ok,
-                            message: "Opened pre-filled GitHub issue draft.".to_owned(),
+                            message: msg,
                         });
                     }
                 }
                 Err(e) => {
-                    os.set_report_preview(SharedString::from(format!("Draft failed: {e}")));
+                    let msg = format!("Draft failed: {e}");
+                    os.set_report_preview(SharedString::from(msg.as_str()));
+                    set_overlay_status(&ui, &status_until, StatusTone::Fault, &msg);
                 }
             }
         });
@@ -1057,6 +1185,9 @@ fn run_overlay_worker(
 
     let nav_dirty = Rc::new(Cell::new(true));
     let report_attach_armed_at: Rc<Cell<Option<SystemTime>>> = Rc::new(Cell::new(None));
+    let status_until: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let report_sending = Rc::new(Cell::new(false));
+    let (report_tx, report_rx) = mpsc::channel::<OverlayReportOutcome>();
     wire_overlay_callbacks(
         renderer.ui(),
         Arc::clone(&core),
@@ -1065,6 +1196,9 @@ fn run_overlay_worker(
         Arc::clone(&on_event),
         Rc::clone(&nav_dirty),
         Rc::clone(&report_attach_armed_at),
+        Rc::clone(&status_until),
+        Rc::clone(&report_sending),
+        report_tx,
     );
     renderer.binding().invalidate();
 
@@ -1120,6 +1254,48 @@ fn run_overlay_worker(
         let dt = now.saturating_duration_since(last_tick);
         last_tick = now;
         let _ = renderer.tick(dt);
+
+        while let Ok(outcome) = report_rx.try_recv() {
+            report_sending.set(false);
+            let os = renderer.ui().global::<OverlayState>();
+            match outcome.result {
+                Ok(report_id) => {
+                    os.set_report_open(false);
+                    os.set_report_attach(false);
+                    report_attach_armed_at.set(None);
+                    AppCore::clear_diagnostic_capture();
+                    nav_dirty.set(true);
+                    let suffix = if outcome.attach_requested && !outcome.screenshot_attached {
+                        " (no fresh screenshot was captured)"
+                    } else {
+                        ""
+                    };
+                    let msg = format!("Sent problem report {report_id}{suffix}.");
+                    set_overlay_status(renderer.ui(), &status_until, StatusTone::Ok, &msg);
+                    on_event(SessionEvent::Notice {
+                        tone: StatusTone::Ok,
+                        message: msg,
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("Report send failed: {e}");
+                    os.set_report_preview(SharedString::from(format!("Send failed: {e}")));
+                    set_overlay_status(renderer.ui(), &status_until, StatusTone::Fault, &msg);
+                    on_event(SessionEvent::Notice {
+                        tone: StatusTone::Fault,
+                        message: msg,
+                    });
+                }
+            }
+        }
+        if let Some(until) = status_until.get()
+            && now >= until
+        {
+            status_until.set(None);
+            let os = renderer.ui().global::<OverlayState>();
+            os.set_status(SharedString::default());
+            os.set_status_tone(StatusTone::None);
+        }
 
         let cur_report_open = renderer.ui().global::<OverlayState>().get_report_open();
         if cur_report_open != last_report_open {
@@ -1334,6 +1510,124 @@ mod tests {
         AppCore::clear_diagnostic_capture_in_dir(dir.path());
         assert!(!req.exists(), "shot.req must be removed");
         assert!(!trace.exists(), "shot.trace must be removed");
+    }
+
+    #[test]
+    fn overlay_backup_failure_shows_fault_inside_overlay_381() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        // Point data_dir at a file (not a directory) so `backup_all_dated` deterministically fails.
+        let blocking_file = dir.path().join("not-a-dir");
+        std::fs::write(&blocking_file, b"x").unwrap();
+        let mut cfg = core.config();
+        cfg.data_dir = blocking_file.display().to_string();
+        core.save_and_sync_overlay(cfg).unwrap();
+
+        let renderer = OverlayRenderer::new(1280, 720).unwrap();
+        let status_until = Cell::new(None);
+        let events = Arc::new(std::sync::Mutex::new(Vec::<(StatusTone, String)>::new()));
+        let events_cb = Arc::clone(&events);
+        let sink: EventSink = Arc::new(move |ev| {
+            if let SessionEvent::Notice { tone, message } = ev {
+                events_cb.lock().unwrap().push((tone, message));
+            }
+        });
+
+        let handled = handle_overlay_save_action(
+            renderer.ui(),
+            &core,
+            "Test Title",
+            &sink,
+            &status_until,
+            "overlay.save.slot:slot0.primary",
+        );
+        assert!(handled);
+        let os = renderer.ui().global::<OverlayState>();
+        assert_eq!(os.get_status_tone(), StatusTone::Fault);
+        assert!(
+            os.get_status().as_str().contains("Save backup failed"),
+            "overlay status must surface backup fault, got: {}",
+            os.get_status()
+        );
+        assert!(status_until.get().is_some());
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, StatusTone::Fault);
+    }
+
+    #[test]
+    fn overlay_report_send_to_unreachable_endpoint_stays_responsive_and_tears_down_fast_381() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accept connections and stall without responding to simulate a hanging endpoint.
+        let _blackhole = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let mut cfg = core.config();
+        cfg.telemetry_endpoint = format!("https://127.0.0.1:{port}/report");
+        core.save_and_sync_overlay(cfg).unwrap();
+
+        let shm_path = dir.path().join("test-overlay-381.shm");
+        let shm = OverlayShm::create(&shm_path).unwrap();
+        shm.publish_host_state(1280, 720, false);
+        shm.set_open(true);
+        shm.push_nav(shm_nav::TOGGLE);
+
+        let worker_shm = OverlayShm::open(&shm_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let sink: EventSink = Arc::new(|_| {});
+        let handle = spawn_overlay_worker(
+            Arc::clone(&core),
+            "Test Title".to_owned(),
+            worker_shm,
+            Arc::clone(&stop),
+            sink,
+        );
+
+        let mut pixels = Vec::new();
+        let mut got_frame = false;
+        for _ in 0..100 {
+            if shm.read_frame_into(&mut pixels).is_some() {
+                got_frame = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got_frame, "overlay must render initial frame");
+
+        // Navigate down past 5 settings to "Report a problem", open it, then trigger Send.
+        for _ in 0..5 {
+            assert!(shm.push_nav(shm_nav::DOWN));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(shm.push_nav(shm_nav::CONFIRM));
+        std::thread::sleep(Duration::from_millis(80));
+        // Move to Send button and activate it while the endpoint stalls.
+        for _ in 0..6 {
+            assert!(shm.push_nav(shm_nav::DOWN));
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(shm.push_nav(shm_nav::CONFIRM));
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Quick Menu must remain responsive (accept Back nav) and tear down immediately on stop.
+        assert!(shm.push_nav(shm_nav::BACK));
+        std::thread::sleep(Duration::from_millis(30));
+
+        let t0 = Instant::now();
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "overlay teardown must not block on in-flight report HTTP (took {:?})",
+            t0.elapsed()
+        );
     }
 
     #[test]

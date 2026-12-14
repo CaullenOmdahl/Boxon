@@ -189,6 +189,8 @@ struct ControllerState {
     user_picked_controller_profile: bool,
     sysfs_devices: Vec<controllers::DeviceView>,
     headless_test_mode: bool,
+    session_hidden: bool,
+    pending_session_faults: Vec<String>,
     last_check_user_initiated: bool,
     report_attach_armed_at: Option<SystemTime>,
     #[cfg(test)]
@@ -280,6 +282,8 @@ impl GuiController {
             user_picked_controller_profile: false,
             sysfs_devices,
             headless_test_mode,
+            session_hidden: false,
+            pending_session_faults: Vec::new(),
             last_check_user_initiated: false,
             report_attach_armed_at: None,
             #[cfg(test)]
@@ -733,6 +737,8 @@ impl ControllerState {
                 sync.warm_progress = true;
             }
             UiMsg::Session(SessionEvent::GameStarted) => {
+                self.session_hidden = true;
+                self.pending_session_faults.clear();
                 self.gamepad.set_suspended(true);
                 if !self.headless_test_mode {
                     // INVARIANT (#339): `main` runs `slint::run_event_loop_until_quit()` so hiding
@@ -742,6 +748,7 @@ impl ControllerState {
                 }
             }
             UiMsg::Session(SessionEvent::GameFinished { report }) => {
+                self.session_hidden = false;
                 self.gamepad.set_suspended(false);
                 if !self.headless_test_mode {
                     let _ = self.gamepad.poll_events();
@@ -775,13 +782,21 @@ impl ControllerState {
                 } else {
                     None
                 };
+                let queued_faults = std::mem::take(&mut self.pending_session_faults);
                 if let Some(err) = failed_err {
                     self.show_toast(app, &format!("Launch failed: {err}"), None);
+                } else if !queued_faults.is_empty() {
+                    // INVARIANT (#381): surface faults emitted while the launcher was hidden so
+                    // in-game Quick Menu errors are never lost in an expired 7-second toast.
+                    self.show_toast(app, &queued_faults.join(" · "), None);
                 }
             }
             UiMsg::Session(SessionEvent::Notice { tone, message }) => {
-                let _ = tone;
-                self.show_toast(app, &message, None);
+                if self.session_hidden && tone == StatusTone::Fault {
+                    self.pending_session_faults.push(message);
+                } else {
+                    self.show_toast(app, &message, None);
+                }
             }
             UiMsg::Session(SessionEvent::OverlayConfigChanged) => {
                 self.core.invalidate_shader_ready_cache();
@@ -4674,6 +4689,43 @@ mod tests {
             after.extra_args,
             vec!["--verbose".to_owned()],
             "concurrent extra_args edit must survive Auto-Tune"
+        );
+    }
+
+    #[test]
+    fn session_fault_notice_queues_while_hidden_and_shows_on_game_finished_381() {
+        boxon_ui::overlay_host::install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().unwrap();
+        let ctrl = GuiController::attach_headless_for_test(&app, Arc::clone(&core), None);
+
+        {
+            let st = ctrl.inner.borrow();
+            st.tx.send(UiMsg::Session(SessionEvent::GameStarted)).unwrap();
+            st.tx
+                .send(UiMsg::Session(SessionEvent::Notice {
+                    tone: StatusTone::Fault,
+                    message: "Save backup failed: disk full".to_owned(),
+                }))
+                .unwrap();
+        }
+        ctrl.inner.borrow_mut().drain_messages();
+        assert!(
+            !app.global::<AppState>().get_toast_shown(),
+            "fault notices during hidden gameplay must queue rather than expire unseen"
+        );
+
+        ctrl.inner
+            .borrow()
+            .tx
+            .send(UiMsg::Session(SessionEvent::GameFinished { report: None }))
+            .unwrap();
+        ctrl.inner.borrow_mut().drain_messages();
+        let toast = app.global::<AppState>().get_toast_message();
+        assert!(
+            toast.as_str().contains("Save backup failed: disk full"),
+            "queued session fault must surface on GameFinished, got: {toast}"
         );
     }
 }
