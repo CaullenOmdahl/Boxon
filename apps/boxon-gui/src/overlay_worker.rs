@@ -129,13 +129,14 @@ pub(crate) fn dynamic_governor_index(raw: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Prepends a quick-symptom tag prefix (`crash`, `visual`, `perf`, `input`) to report text.
+/// Prepends a quick-symptom tag prefix (`crash`, `visual`, `perf`, `input`, `hardware`) to report text.
 pub(crate) fn apply_report_tag(existing: &str, tag: &str) -> String {
     let prefix = match tag {
         "crash" => "[Crash]",
         "visual" => "[Visual]",
         "perf" => "[Performance]",
         "input" => "[Input]",
+        "hardware" => "[Hardware Verification]",
         _ => return existing.to_owned(),
     };
     let trimmed = existing.trim();
@@ -150,8 +151,13 @@ pub(crate) fn apply_report_tag(existing: &str, tag: &str) -> String {
 }
 
 /// Infers telemetry report kind from symptom prefix tags in report text.
+///
+/// `[Hardware Verification]` maps to `"compat"` so reports are accepted by both local
+/// `normalize_kind` and the deployed `telemetry-worker` (`crash|bug|perf|compat|session`) (#369).
 pub(crate) fn infer_report_kind(notes: &str) -> &'static str {
-    if notes.contains("[Crash]") {
+    if notes.contains("[Hardware Verification]") {
+        "compat"
+    } else if notes.contains("[Crash]") {
         "crash"
     } else if notes.contains("[Visual]") {
         "visual"
@@ -162,6 +168,25 @@ pub(crate) fn infer_report_kind(notes: &str) -> &'static str {
     } else {
         "manual"
     }
+}
+
+/// Derives a concise summary line for a launcher/overlay report draft (#369).
+pub(crate) fn default_report_summary(kind: &str, notes: &str) -> String {
+    let trimmed = notes.trim();
+    if trimmed.is_empty() || (kind == "compat" && trimmed == "[Hardware Verification]") {
+        return if kind == "compat" {
+            "Hardware & Performance Verification report".to_owned()
+        } else {
+            "Launcher problem report".to_owned()
+        };
+    }
+    trimmed
+        .lines()
+        .next()
+        .unwrap_or("Launcher problem report")
+        .chars()
+        .take(80)
+        .collect()
 }
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";

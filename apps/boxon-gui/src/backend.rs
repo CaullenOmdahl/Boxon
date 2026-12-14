@@ -426,6 +426,7 @@ impl AppCore {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            connected_controllers: Vec::new(),
         }
     }
 

@@ -49,7 +49,8 @@ use crate::gpu::{self, AutoTuneReport, MeasuredGpuProbe, TuneGoal};
 use crate::keys::{self, EditOp as KeyEditOp};
 use crate::overlay_worker::{
     DYNAMIC_GOVERNOR_LABELS, FPS_LIMIT_LABELS, UI_NITS_LABELS, apply_fps_index, apply_report_tag,
-    apply_ui_nits_index, dynamic_governor_index, fps_index_from_cfg, infer_report_kind,
+    apply_ui_nits_index, default_report_summary, dynamic_governor_index, fps_index_from_cfg,
+    infer_report_kind,
     ui_nits_index, wrap_step,
 };
 use crate::presets::{self, PortablePreset, PresetImportPreview, PresetOrigin};
@@ -2160,7 +2161,12 @@ impl ControllerState {
                 s.set_sheet_body(SharedString::from(notes));
             }
             SheetKind::ReportProblem => {
-                s.set_sheet_title(SharedString::from("Report a problem"));
+                let title = if infer_report_kind(s.get_report_text().as_str()) == "compat" {
+                    "Help development"
+                } else {
+                    "Report a problem"
+                };
+                s.set_sheet_title(SharedString::from(title));
                 // INVARIANT (#339, #379, Rule #1): Screenshot attach starts OFF on every sheet open
                 // and is disabled in the launcher unless a game is actively running.
                 self.clear_report_attach_state(app);
@@ -2621,22 +2627,23 @@ impl ControllerState {
             )])));
     }
 
+    fn snapshot_for_telemetry(&self) -> telemetry::CaptureSnapshot {
+        let mut snap = self.core.snapshot_for_telemetry();
+        snap.connected_controllers = self
+            .gamepad
+            .connected_pads()
+            .iter()
+            .map(ConnectedPad::display_label)
+            .collect();
+        snap
+    }
+
     fn refresh_report_preview(&self, app: &BoxonApp) {
         let s = app.global::<AppState>();
         let notes = s.get_report_text().to_string();
         let kind = infer_report_kind(&notes);
-        let summary = if notes.trim().is_empty() {
-            "Launcher problem report".to_owned()
-        } else {
-            notes
-                .lines()
-                .next()
-                .unwrap_or("Launcher problem report")
-                .chars()
-                .take(80)
-                .collect()
-        };
-        let snap = self.core.snapshot_for_telemetry();
+        let summary = default_report_summary(kind, &notes);
+        let snap = self.snapshot_for_telemetry();
         let data_dir = self.core.data_dir();
         let channel = snap.cfg.update_channel.clone();
         match telemetry::build_report_draft(
@@ -4023,21 +4030,11 @@ impl ControllerState {
                 self.report_sending = true;
                 let notes = s.get_report_text().to_string();
                 let kind = infer_report_kind(&notes);
-                let summary = if notes.trim().is_empty() {
-                    "Launcher problem report".to_owned()
-                } else {
-                    notes
-                        .lines()
-                        .next()
-                        .unwrap_or("Launcher problem report")
-                        .chars()
-                        .take(80)
-                        .collect()
-                };
+                let summary = default_report_summary(kind, &notes);
                 let attach_requested = s.get_report_attach() && self.is_game_running();
                 let armed_at = self.report_attach_armed_at;
                 let headless = self.headless_test_mode;
-                let snap = self.core.snapshot_for_telemetry();
+                let snap = self.snapshot_for_telemetry();
                 let data_dir = self.core.data_dir();
                 let channel = snap.cfg.update_channel.clone();
                 s.set_report_preview(SharedString::from("Sending problem report..."));
@@ -4098,18 +4095,8 @@ impl ControllerState {
                 }
                 let notes = s.get_report_text().to_string();
                 let kind = infer_report_kind(&notes);
-                let summary = if notes.trim().is_empty() {
-                    "Launcher problem report".to_owned()
-                } else {
-                    notes
-                        .lines()
-                        .next()
-                        .unwrap_or("Launcher problem report")
-                        .chars()
-                        .take(80)
-                        .collect()
-                };
-                let snap = self.core.snapshot_for_telemetry();
+                let summary = default_report_summary(kind, &notes);
+                let snap = self.snapshot_for_telemetry();
                 let data_dir = self.core.data_dir();
                 let channel = snap.cfg.update_channel.clone();
                 let headless = self.headless_test_mode;
@@ -4141,18 +4128,8 @@ impl ControllerState {
             "report.github" => {
                 let notes = s.get_report_text().to_string();
                 let kind = infer_report_kind(&notes);
-                let summary = if notes.trim().is_empty() {
-                    "Launcher problem report".to_owned()
-                } else {
-                    notes
-                        .lines()
-                        .next()
-                        .unwrap_or("Launcher problem report")
-                        .chars()
-                        .take(80)
-                        .collect()
-                };
-                let snap = self.core.snapshot_for_telemetry();
+                let summary = default_report_summary(kind, &notes);
+                let snap = self.snapshot_for_telemetry();
                 let data_dir = self.core.data_dir();
                 let channel = snap.cfg.update_channel.clone();
                 // INVARIANT (#339, Rule #1): Public GitHub issues NEVER include screenshots.
@@ -4199,7 +4176,21 @@ impl ControllerState {
         match id {
             "system.controllers" => self.open_sheet(app, SheetKind::Controllers),
             "system.keyboard" => self.open_sheet(app, SheetKind::Keyboard),
-            "support.report" => self.open_sheet(app, SheetKind::ReportProblem),
+            "support.report" => {
+                let s = app.global::<AppState>();
+                if s.get_report_text().trim() == "[Hardware Verification]" {
+                    s.set_report_text(SharedString::from(""));
+                }
+                self.open_sheet(app, SheetKind::ReportProblem);
+            }
+            "support.help-development" => {
+                // INVARIANT (#369, O80): Opens the explicit-consent sanitized report sheet
+                // pre-tagged for hardware & performance verification; never uploads silently.
+                let s = app.global::<AppState>();
+                let next = apply_report_tag(s.get_report_text().as_str(), "hardware");
+                s.set_report_text(SharedString::from(next));
+                self.open_sheet(app, SheetKind::ReportProblem);
+            }
             "updates.whats-new" => self.open_sheet(app, SheetKind::WhatsNew),
             "updates.check-now" => {
                 let can_install = self
@@ -5638,6 +5629,8 @@ mod tests {
                 detail: String::new(),
                 vrs: None,
                 vram_mb: Some(2048),
+                local_heap_bytes: Some(2048 << 20),
+                effective_budget_bytes: None,
             },
             crate::gpu::DetectedGpu {
                 selector: "0000:0c:00.0".to_owned(),
@@ -5647,6 +5640,8 @@ mod tests {
                 detail: String::new(),
                 vrs: None,
                 vram_mb: Some(16384),
+                local_heap_bytes: Some(16384 << 20),
+                effective_budget_bytes: None,
             },
         ];
         assert_eq!(gpu_selector_choice_index(&gpus, ""), 0);
@@ -5790,5 +5785,59 @@ mod tests {
         assert_eq!(s.get_preflight_tone(), StatusTone::Fault);
         assert_eq!(s.get_preflight_tag().as_str(), "GPU / DRIVER");
         assert!(s.get_preflight_detail().as_str().contains("64-lane subgroups"));
+    }
+
+    #[test]
+    fn help_development_button_opens_sanitized_hardware_verification_report_369() {
+        boxon_ui::overlay_host::install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        *core.hardware.lock().unwrap() = gpu::HardwareReport {
+            gpus: vec![gpu::DetectedGpu {
+                name: "AMD Radeon 8060S".to_owned(),
+                kind: "Integrated".to_owned(),
+                selector: "pci:0000:c5:00.0".to_owned(),
+                usable: true,
+                detail: String::new(),
+                vrs: Some(true),
+                vram_mb: Some(49152),
+                local_heap_bytes: Some(536_870_912),
+                effective_budget_bytes: Some(51_539_607_552),
+            }],
+            selected_gpu: Some("pci:0000:c5:00.0".to_owned()),
+            checks: Vec::new(),
+            hdr10: Some(true),
+        };
+        let app = BoxonApp::new().expect("BoxonApp");
+        let ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+        let s = app.global::<AppState>();
+
+        ctrl.inner
+            .borrow_mut()
+            .handle_system_dev_or_sheet_button(&app, "support.help-development");
+
+        assert_eq!(s.get_sheet(), SheetKind::ReportProblem);
+        assert_eq!(s.get_sheet_title().as_str(), "Help development");
+        assert!(
+            s.get_report_text()
+                .as_str()
+                .contains("[Hardware Verification]")
+        );
+        assert!(!s.get_report_attach());
+        assert!(!ctrl.inner.borrow().report_sending);
+        let preview = s.get_report_preview().to_string();
+        assert!(preview.contains("\"kind\": \"compat\""), "{preview}");
+        assert!(preview.contains("\"is_uma\": true"), "{preview}");
+        assert!(preview.contains("\"local_heap_bytes\": 536870912"), "{preview}");
+        assert!(preview.contains("\"effective_budget_bytes\": 51539607552"), "{preview}");
+        assert!(preview.contains("\"keyboard_layout\""), "{preview}");
+
+        // Switching back to "Report a problem" clears the bare verification tag.
+        ctrl.inner
+            .borrow_mut()
+            .handle_system_dev_or_sheet_button(&app, "support.report");
+        assert_eq!(s.get_sheet_title().as_str(), "Report a problem");
+        assert!(s.get_report_text().is_empty());
     }
 }

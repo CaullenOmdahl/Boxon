@@ -38,7 +38,7 @@ export component ReportForm inherits Scroller {
             BoxonButton {
                 label: "Crash";
                 kind: ButtonKind.quiet;
-                min-width: Scale.u * 14;
+                min-width: Scale.u * 12;
                 node-id: root.prefix + ".tag.crash";
                 active: root.active;
                 clicked => { root.quick-tag("crash"); }
@@ -46,7 +46,7 @@ export component ReportForm inherits Scroller {
             BoxonButton {
                 label: "Visual";
                 kind: ButtonKind.quiet;
-                min-width: Scale.u * 14;
+                min-width: Scale.u * 12;
                 node-id: root.prefix + ".tag.visual";
                 active: root.active;
                 clicked => { root.quick-tag("visual"); }
@@ -54,7 +54,7 @@ export component ReportForm inherits Scroller {
             BoxonButton {
                 label: "Stutter";
                 kind: ButtonKind.quiet;
-                min-width: Scale.u * 14;
+                min-width: Scale.u * 12;
                 node-id: root.prefix + ".tag.perf";
                 active: root.active;
                 clicked => { root.quick-tag("perf"); }
@@ -62,10 +62,18 @@ export component ReportForm inherits Scroller {
             BoxonButton {
                 label: "Input";
                 kind: ButtonKind.quiet;
-                min-width: Scale.u * 14;
+                min-width: Scale.u * 12;
                 node-id: root.prefix + ".tag.input";
                 active: root.active;
                 clicked => { root.quick-tag("input"); }
+            }
+            BoxonButton {
+                label: "Hardware";
+                kind: ButtonKind.quiet;
+                min-width: Scale.u * 12;
+                node-id: root.prefix + ".tag.hardware";
+                active: root.active;
+                clicked => { root.quick-tag("hardware"); }
             }
         }
 

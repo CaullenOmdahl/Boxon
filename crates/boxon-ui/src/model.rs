@@ -487,6 +487,15 @@ pub fn system_sections(opts: SystemOptions) -> Vec<SettingSection> {
             "Report",
             "",
         ),
+        // INVARIANT (#369, O80): Help Development opens the explicit-consent sanitized report
+        // sheet pre-selected to hardware & performance verification; never uploads silently.
+        button(
+            "support.help-development",
+            "Help development",
+            "Send sanitized hardware, controller, and framerate diagnostics.",
+            "Send diagnostics",
+            "",
+        ),
         readout(
             "support.vulkan",
             "Vulkan driver",
