@@ -135,6 +135,14 @@ fn device_bus_label(bus: &str) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PathPickKind {
+    Saves,
+    Cache,
+    Runtime,
+    Wine,
+}
+
 enum UiMsg {
     Session(SessionEvent),
     AutoTuneDone(Box<Result<(AutoTuneReport, MeasuredGpuProbe, PortablePreset), String>>),
@@ -144,6 +152,45 @@ enum UiMsg {
     },
     UpdateProgress(UpdateProgressEvent),
     UpdateInstalled(Result<InstallUpdateResult, String>),
+    /// Background hardware probe completed (#376).
+    HardwareRefreshed {
+        generation: u64,
+    },
+    /// Background library folder scan completed (#376).
+    LibraryRescanned {
+        result: Result<crate::library::DiscoveryReport, String>,
+        silent: bool,
+    },
+    /// Background problem-report HTTP submission completed (#376).
+    ReportSent {
+        attach_requested: bool,
+        screenshot_attached: bool,
+        result: Result<String, String>,
+    },
+    /// Background report bundle export completed (#376).
+    ReportBundleExported(Result<String, String>),
+    /// Native file picker for preset/save import returned (#376).
+    ImportFilePicked(Option<PathBuf>),
+    /// Native folder/file picker for a storage/runtime path returned (#376).
+    PathPicked {
+        kind: PathPickKind,
+        path: Option<PathBuf>,
+    },
+    /// Background save backup/restore/import/delete completed (#376).
+    SaveOpDone {
+        sync_saves: bool,
+        open_saves_sheet: bool,
+        toast: String,
+    },
+    /// Generic background action (preset/save export) completed (#376).
+    ActionDone {
+        clear_picker: bool,
+        toast: Option<String>,
+    },
+    /// Background shader cache wipe completed (#376).
+    ShaderCacheCleared(Result<(usize, u64), String>),
+    /// Background update rollback completed (#376).
+    UpdateRolledBack(Result<String, String>),
 }
 
 #[derive(Clone)]
@@ -193,6 +240,9 @@ struct ControllerState {
     pending_session_faults: Vec<String>,
     last_check_user_initiated: bool,
     report_attach_armed_at: Option<SystemTime>,
+    hw_refresh_gen: u64,
+    report_sending: bool,
+    picker_busy: bool,
     #[cfg(test)]
     library_sync_count: std::cell::Cell<usize>,
     tx: Sender<UiMsg>,
@@ -286,6 +336,9 @@ impl GuiController {
             pending_session_faults: Vec::new(),
             last_check_user_initiated: false,
             report_attach_armed_at: None,
+            hw_refresh_gen: 0,
+            report_sending: false,
+            picker_busy: false,
             #[cfg(test)]
             library_sync_count: std::cell::Cell::new(0),
             tx,
@@ -300,9 +353,17 @@ impl GuiController {
 
         install_callbacks(app, Rc::clone(&state));
 
-        if !headless_test_mode && cfg.auto_check_updates {
+        if !headless_test_mode {
             let mut st = state.borrow_mut();
-            st.spawn_update_check(false, false);
+            // INVARIANT (#376): run the initial Wine GPU probe and library discovery on worker
+            // threads after the window is created so startup never stalls the event loop.
+            st.spawn_hardware_refresh();
+            if !cfg.library_root.trim().is_empty() {
+                st.spawn_library_rescan(cfg.library_root.clone(), true);
+            }
+            if cfg.auto_check_updates {
+                st.spawn_update_check(false, false);
+            }
         }
 
         let timer = Timer::default();
@@ -909,7 +970,187 @@ impl ControllerState {
                     }
                 }
             }
+            UiMsg::HardwareRefreshed { generation } => {
+                if generation == self.hw_refresh_gen {
+                    sync.system = true;
+                    sync.tune = true;
+                }
+            }
+            UiMsg::LibraryRescanned { result, silent } => {
+                self.picker_busy = false;
+                match result {
+                    Ok(rep) => {
+                        sync.all = true;
+                        if !silent {
+                            self.show_toast(
+                                app,
+                                &format!("Library updated — {} games found.", rep.entries.len()),
+                                None,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if !silent {
+                            self.show_toast(app, &format!("Rescan failed: {e}"), None);
+                        }
+                    }
+                }
+            }
+            UiMsg::ReportSent {
+                attach_requested,
+                screenshot_attached,
+                result,
+            } => {
+                self.report_sending = false;
+                match result {
+                    Ok(report_id) => {
+                        self.clear_report_attach_state(app);
+                        self.close_sheet(app);
+                        let suffix = if attach_requested && !screenshot_attached {
+                            " (no fresh screenshot was captured)"
+                        } else {
+                            ""
+                        };
+                        self.show_toast(
+                            app,
+                            &format!("Report {report_id} sent to intake{suffix}."),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        app.global::<AppState>()
+                            .set_report_preview(SharedString::from(format!("Send failed: {e}")));
+                        self.show_toast(app, &format!("Send failed: {e}"), None);
+                    }
+                }
+            }
+            UiMsg::ReportBundleExported(res) => {
+                self.picker_busy = false;
+                match res {
+                    Ok(path) => {
+                        self.clear_report_attach_state(app);
+                        self.close_sheet(app);
+                        self.show_toast(app, &format!("Saved report bundle {path}."), None);
+                    }
+                    Err(e) => self.show_toast(app, &format!("Bundle export failed: {e}"), None),
+                }
+            }
+            UiMsg::ImportFilePicked(picked) => {
+                self.picker_busy = false;
+                if let Some(path) = picked {
+                    app.global::<AppState>()
+                        .set_input_text(SharedString::from(path.display().to_string()));
+                    self.preview_import(app);
+                }
+            }
+            UiMsg::PathPicked { kind, path } => {
+                self.picker_busy = false;
+                let Some(chosen) = path else {
+                    return;
+                };
+                let mut cfg = self.core.config();
+                let toast = match kind {
+                    PathPickKind::Saves => {
+                        cfg.data_dir = chosen.display().to_string();
+                        format!("Saves folder set to {}.", chosen.display())
+                    }
+                    PathPickKind::Cache => {
+                        cfg.cache_dir = chosen.display().to_string();
+                        format!("Cache folder set to {}.", chosen.display())
+                    }
+                    PathPickKind::Runtime => {
+                        cfg.runtime_path = chosen.display().to_string();
+                        "Updated custom runtime path.".to_owned()
+                    }
+                    PathPickKind::Wine => {
+                        cfg.wine_path = chosen.display().to_string();
+                        "Updated custom Wine binary.".to_owned()
+                    }
+                };
+                if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                    self.show_toast(app, &format!("Could not save config: {e}"), None);
+                    return;
+                }
+                if matches!(kind, PathPickKind::Cache) {
+                    sync.all = true;
+                } else {
+                    sync.system = true;
+                }
+                if app.global::<AppState>().get_sheet() == SheetKind::StoragePaths {
+                    self.sync_storage_paths_sheet(app);
+                }
+                self.show_toast(app, &toast, None);
+            }
+            UiMsg::SaveOpDone {
+                sync_saves,
+                open_saves_sheet,
+                toast,
+            } => {
+                if open_saves_sheet {
+                    self.open_sheet(app, SheetKind::Saves);
+                }
+                if sync_saves {
+                    self.sync_saves(app);
+                }
+                self.show_toast(app, &toast, None);
+            }
+            UiMsg::ActionDone {
+                clear_picker,
+                toast,
+            } => {
+                if clear_picker {
+                    self.picker_busy = false;
+                }
+                if let Some(msg) = toast {
+                    self.show_toast(app, &msg, None);
+                }
+            }
+            UiMsg::ShaderCacheCleared(res) => match res {
+                Ok((files, bytes)) => {
+                    sync.all = true;
+                    self.show_toast(
+                        app,
+                        &format!(
+                            "Cleared {files} shader cache files ({:.1} MB).",
+                            bytes as f64 / (1024.0 * 1024.0)
+                        ),
+                        None,
+                    );
+                }
+                Err(e) => self.show_toast(app, &format!("Clear cache failed: {e}"), None),
+            },
+            UiMsg::UpdateRolledBack(res) => match res {
+                Ok(ver) => {
+                    sync.system = true;
+                    self.show_toast(app, &format!("Rolled back update {ver}."), None);
+                }
+                Err(e) => self.show_toast(app, &e, None),
+            },
         }
+    }
+
+    fn spawn_hardware_refresh(&mut self) {
+        self.hw_refresh_gen = self.hw_refresh_gen.wrapping_add(1);
+        let generation = self.hw_refresh_gen;
+        let core = Arc::clone(&self.core);
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("boxon-hw-probe".to_owned())
+            .spawn(move || {
+                let _ = core.refresh_hardware();
+                let _ = tx.send(UiMsg::HardwareRefreshed { generation });
+            });
+    }
+
+    fn spawn_library_rescan(&mut self, root: String, silent: bool) {
+        let core = Arc::clone(&self.core);
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("boxon-lib-scan".to_owned())
+            .spawn(move || {
+                let result = core.rescan_library(root);
+                let _ = tx.send(UiMsg::LibraryRescanned { result, silent });
+            });
     }
 
     fn event_sink(&self) -> EventSink {
@@ -2665,7 +2906,8 @@ impl ControllerState {
             return true;
         }
         if refresh_hw && !self.headless_test_mode {
-            let _ = self.core.refresh_hardware();
+            // INVARIANT (#376): never run Wine/Vulkan hardware probes on the Slint UI thread.
+            self.spawn_hardware_refresh();
         }
         self.sync_mode(app);
         self.sync_system(app);
@@ -3033,34 +3275,44 @@ impl ControllerState {
         if self.headless_test_mode {
             let root = self.core.config_dir.join("library");
             let _ = std::fs::create_dir_all(&root);
-            match self.core.rescan_library(root.display().to_string()) {
-                Ok(rep) => {
-                    self.sync_all(app);
-                    self.show_toast(
-                        app,
-                        &format!("Found {} games.", rep.entries.len()),
-                        None,
-                    );
-                }
-                Err(e) => self.show_toast(app, &e, None),
-            }
+            self.spawn_library_rescan(root.display().to_string(), false);
             return;
         }
+        if app.global::<Mode>().get_shell() == Shell::Leanback {
+            // INVARIANT (#376): never spawn a desktop folder dialog in Leanback / gamescope mode.
+            self.show_toast(
+                app,
+                "Folder picker is unavailable in Leanback mode — switch to Desktop shell to change paths.",
+                None,
+            );
+            return;
+        }
+        if self.picker_busy {
+            return;
+        }
+        self.picker_busy = true;
         let cfg = self.core.config();
         let start = (!cfg.library_root.is_empty()).then(|| PathBuf::from(&cfg.library_root));
-        if let Some(chosen) = desktop::pick_folder("Choose games Library folder", start.as_deref()) {
-            match self.core.rescan_library(chosen.display().to_string()) {
-                Ok(rep) => {
-                    self.sync_all(app);
-                    self.show_toast(
-                        app,
-                        &format!("Library updated — {} games found.", rep.entries.len()),
-                        None,
-                    );
+        let core = Arc::clone(&self.core);
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("boxon-picker".to_owned())
+            .spawn(move || {
+                if let Some(chosen) =
+                    desktop::pick_folder("Choose games Library folder", start.as_deref())
+                {
+                    let result = core.rescan_library(chosen.display().to_string());
+                    let _ = tx.send(UiMsg::LibraryRescanned {
+                        result,
+                        silent: false,
+                    });
+                } else {
+                    let _ = tx.send(UiMsg::ActionDone {
+                        clear_picker: true,
+                        toast: None,
+                    });
                 }
-                Err(e) => self.show_toast(app, &format!("Rescan failed: {e}"), None),
-            }
-        }
+            });
     }
 
     fn rescan_library_ui(&mut self, app: &BoxonApp) {
@@ -3069,13 +3321,7 @@ impl ControllerState {
             self.pick_and_set_library_folder(app);
             return;
         }
-        match self.core.rescan_library(root) {
-            Ok(rep) => {
-                self.sync_all(app);
-                self.show_toast(app, &format!("Rescanned library: {} games.", rep.entries.len()), None);
-            }
-            Err(e) => self.show_toast(app, &format!("Rescan failed: {e}"), None),
-        }
+        self.spawn_library_rescan(root, false);
     }
 
     fn handle_preset_activate(&mut self, app: &BoxonApp, id: &str) {
@@ -3161,24 +3407,54 @@ impl ControllerState {
 
     fn export_preset_to_user_dest(&mut self, app: &BoxonApp, preset: &PortablePreset) {
         let filename = format!("{}.boxon-preset.toml", preset.id);
-        let dest = if self.headless_test_mode {
-            Some(self.core.data_dir().join("presets").join(filename))
-        } else {
-            let start = self.core.data_dir();
-            desktop::pick_folder("Export preset into folder", Some(&start))
-                .map(|dir| dir.join(filename))
-        };
-        let Some(dest_path) = dest else {
+        let preset_owned = preset.clone();
+        let data_dir = self.core.data_dir();
+        if self.headless_test_mode {
+            let dest_path = data_dir.join("presets").join(filename);
+            let tx = self.tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("boxon-preset-export".to_owned())
+                .spawn(move || {
+                    let toast = match presets::export_preset(&preset_owned, &dest_path) {
+                        Ok(()) => format!("Exported {} to {}.", preset_owned.name, dest_path.display()),
+                        Err(e) => format!("Export failed: {e}"),
+                    };
+                    let _ = tx.send(UiMsg::ActionDone {
+                        clear_picker: false,
+                        toast: Some(toast),
+                    });
+                });
             return;
-        };
-        match presets::export_preset(preset, &dest_path) {
-            Ok(()) => self.show_toast(
-                app,
-                &format!("Exported {} to {}.", preset.name, dest_path.display()),
-                None,
-            ),
-            Err(e) => self.show_toast(app, &format!("Export failed: {e}"), None),
         }
+        if app.global::<Mode>().get_shell() == Shell::Leanback {
+            self.show_toast(
+                app,
+                "Folder picker is unavailable in Leanback mode — switch to Desktop shell to export.",
+                None,
+            );
+            return;
+        }
+        if self.picker_busy {
+            return;
+        }
+        self.picker_busy = true;
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("boxon-picker".to_owned())
+            .spawn(move || {
+                let toast = desktop::pick_folder("Export preset into folder", Some(&data_dir))
+                    .map(|dir| dir.join(filename))
+                    .map(|dest_path| match presets::export_preset(&preset_owned, &dest_path) {
+                        Ok(()) => {
+                            format!("Exported {} to {}.", preset_owned.name, dest_path.display())
+                        }
+                        Err(e) => format!("Export failed: {e}"),
+                    });
+                let _ = tx.send(UiMsg::ActionDone {
+                    clear_picker: true,
+                    toast,
+                });
+            });
     }
 
     fn handle_autotune_activate(&mut self, app: &BoxonApp, action: &str) {
@@ -3317,7 +3593,6 @@ impl ControllerState {
     fn handle_saves_or_import_activate(&mut self, app: &BoxonApp, id: &str) {
         let data_dir = self.core.data_dir();
         let backups_root = data_dir.join("backups");
-        let s = app.global::<AppState>();
 
         if id == "saves.import" {
             self.open_sheet(app, SheetKind::SaveImport);
@@ -3325,17 +3600,20 @@ impl ControllerState {
         }
 
         if id == "saves.backup-now" {
-            match saves::backup_all_dated(&data_dir, &backups_root, "manual") {
-                Ok(snap) => {
-                    self.sync_saves(app);
-                    self.show_toast(
-                        app,
-                        &format!("Backed up {} save slots.", snap.slot_count),
-                        None,
-                    );
-                }
-                Err(e) => self.show_toast(app, &format!("Backup failed: {e}"), None),
-            }
+            let tx = self.tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("boxon-save-io".to_owned())
+                .spawn(move || {
+                    let toast = match saves::backup_all_dated(&data_dir, &backups_root, "manual") {
+                        Ok(snap) => format!("Backed up {} save slots.", snap.slot_count),
+                        Err(e) => format!("Backup failed: {e}"),
+                    };
+                    let _ = tx.send(UiMsg::SaveOpDone {
+                        sync_saves: true,
+                        open_saves_sheet: false,
+                        toast,
+                    });
+                });
             return;
         }
 
@@ -3343,49 +3621,95 @@ impl ControllerState {
             && let Some((key, action)) = rest.rsplit_once('.')
         {
             if let Some(container) = key.strip_prefix("slot:") {
+                let container_owned = container.to_owned();
                 match action {
-                    "primary" => match saves::backup_all_dated(&data_dir, &backups_root, "slot") {
-                        Ok(snap) => {
-                            self.sync_saves(app);
+                    "primary" => {
+                        let tx = self.tx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("boxon-save-io".to_owned())
+                            .spawn(move || {
+                                let toast =
+                                    match saves::backup_all_dated(&data_dir, &backups_root, "slot")
+                                    {
+                                        Ok(snap) => format!("Backed up {} slots.", snap.slot_count),
+                                        Err(e) => format!("Backup failed: {e}"),
+                                    };
+                                let _ = tx.send(UiMsg::SaveOpDone {
+                                    sync_saves: true,
+                                    open_saves_sheet: false,
+                                    toast,
+                                });
+                            });
+                    }
+                    "secondary" => {
+                        if !self.headless_test_mode
+                            && app.global::<Mode>().get_shell() == Shell::Leanback
+                        {
                             self.show_toast(
                                 app,
-                                &format!("Backed up {} slots.", snap.slot_count),
+                                "Folder picker is unavailable in Leanback mode — switch to Desktop shell to export.",
                                 None,
                             );
+                            return;
                         }
-                        Err(e) => self.show_toast(app, &format!("Backup failed: {e}"), None),
-                    },
-                    "secondary" => {
-                        let out_dir = if self.headless_test_mode {
-                            Some(data_dir.join("exports").join(container))
-                        } else {
-                            desktop::pick_folder("Export save into folder", Some(&data_dir))
-                                .map(|d| d.join(container))
-                        };
-                        if let Some(dest) = out_dir {
-                            match saves::export_container(&data_dir, container, &dest) {
-                                Ok(files) => self.show_toast(
-                                    app,
-                                    &format!("Exported {} files to {}.", files.len(), dest.display()),
-                                    None,
-                                ),
-                                Err(e) => self.show_toast(app, &format!("Export failed: {e}"), None),
+                        if !self.headless_test_mode {
+                            if self.picker_busy {
+                                return;
                             }
+                            self.picker_busy = true;
                         }
+                        let headless = self.headless_test_mode;
+                        let tx = self.tx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("boxon-picker".to_owned())
+                            .spawn(move || {
+                                let out_dir = if headless {
+                                    Some(data_dir.join("exports").join(&container_owned))
+                                } else {
+                                    desktop::pick_folder("Export save into folder", Some(&data_dir))
+                                        .map(|d| d.join(&container_owned))
+                                };
+                                let toast = out_dir.map(|dest| {
+                                    match saves::export_container(
+                                        &data_dir,
+                                        &container_owned,
+                                        &dest,
+                                    ) {
+                                        Ok(files) => format!(
+                                            "Exported {} files to {}.",
+                                            files.len(),
+                                            dest.display()
+                                        ),
+                                        Err(e) => format!("Export failed: {e}"),
+                                    }
+                                });
+                                let _ = tx.send(UiMsg::ActionDone {
+                                    clear_picker: !headless,
+                                    toast,
+                                });
+                            });
                     }
                     _ => {}
                 }
             } else if let Some(dir_name) = key.strip_prefix("bak:")
                 && action == "primary"
             {
-                match saves::restore_backup_safe(&data_dir, &backups_root.join(dir_name), &backups_root)
-                {
-                    Ok((n, _)) => {
-                        self.sync_saves(app);
-                        self.show_toast(app, &format!("Restored {n} save slots."), None);
-                    }
-                    Err(e) => self.show_toast(app, &format!("Restore failed: {e}"), None),
-                }
+                let bak_path = backups_root.join(dir_name);
+                let tx = self.tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("boxon-save-io".to_owned())
+                    .spawn(move || {
+                        let toast =
+                            match saves::restore_backup_safe(&data_dir, &bak_path, &backups_root) {
+                                Ok((n, _)) => format!("Restored {n} save slots."),
+                                Err(e) => format!("Restore failed: {e}"),
+                            };
+                        let _ = tx.send(UiMsg::SaveOpDone {
+                            sync_saves: true,
+                            open_saves_sheet: false,
+                            toast,
+                        });
+                    });
             }
             return;
         }
@@ -3395,10 +3719,26 @@ impl ControllerState {
                 if self.headless_test_mode {
                     return;
                 }
-                if let Some(path) = desktop::pick_file("Choose file to import", Some(&data_dir)) {
-                    s.set_input_text(SharedString::from(path.display().to_string()));
-                    self.preview_import(app);
+                if app.global::<Mode>().get_shell() == Shell::Leanback {
+                    self.show_toast(
+                        app,
+                        "File picker is unavailable in Leanback mode — enter the path directly.",
+                        None,
+                    );
+                    return;
                 }
+                if self.picker_busy {
+                    return;
+                }
+                self.picker_busy = true;
+                let tx = self.tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("boxon-picker".to_owned())
+                    .spawn(move || {
+                        let picked =
+                            desktop::pick_file("Choose file to import", Some(&data_dir));
+                        let _ = tx.send(UiMsg::ImportFilePicked(picked));
+                    });
             }
             "import.preview" => self.preview_import(app),
             "import.submit" => self.commit_import(app),
@@ -3522,14 +3862,21 @@ impl ControllerState {
             };
             let data_dir = self.core.data_dir();
             let backups_root = data_dir.join("backups");
-            match saves::import_save_safe(&data_dir, &plan, &backups_root, None) {
-                Ok((ver, _)) => {
-                    self.open_sheet(app, SheetKind::Saves);
-                    self.sync_saves(app);
-                    self.show_toast(app, &format!("Imported save (version {ver})."), None);
-                }
-                Err(e) => self.show_toast(app, &format!("Save import failed: {e}"), None),
-            }
+            let tx = self.tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("boxon-save-io".to_owned())
+                .spawn(move || {
+                    let (open_saves_sheet, sync_saves, toast) =
+                        match saves::import_save_safe(&data_dir, &plan, &backups_root, None) {
+                            Ok((ver, _)) => (true, true, format!("Imported save (version {ver}).")),
+                            Err(e) => (false, false, format!("Save import failed: {e}")),
+                        };
+                    let _ = tx.send(UiMsg::SaveOpDone {
+                        sync_saves,
+                        open_saves_sheet,
+                        toast,
+                    });
+                });
         }
     }
 
@@ -3555,6 +3902,10 @@ impl ControllerState {
                 self.refresh_report_preview(app);
             }
             "report.send" => {
+                if self.report_sending {
+                    return;
+                }
+                self.report_sending = true;
                 let notes = s.get_report_text().to_string();
                 let kind = infer_report_kind(&notes);
                 let summary = if notes.trim().is_empty() {
@@ -3569,52 +3920,67 @@ impl ControllerState {
                         .collect()
                 };
                 let attach_requested = s.get_report_attach() && self.is_game_running();
-                let screenshot = if attach_requested && !self.headless_test_mode {
-                    self.report_attach_armed_at.and_then(|ts| {
-                        crate::overlay_worker::capture_live_screenshot_since(
-                            ts,
-                            crate::overlay_worker::SCREENSHOT_WAIT_TIMEOUT,
-                        )
-                    })
-                } else {
-                    None
-                };
+                let armed_at = self.report_attach_armed_at;
+                let headless = self.headless_test_mode;
                 let snap = self.core.snapshot_for_telemetry();
                 let data_dir = self.core.data_dir();
                 let channel = snap.cfg.update_channel.clone();
-                match block_on_http(telemetry::submit_report_pure(
-                    &snap,
-                    &data_dir,
-                    &channel,
-                    kind,
-                    &summary,
-                    &notes,
-                    true,
-                    true,
-                    None,
-                    screenshot.as_deref(),
-                )) {
-                    Ok(Ok(res)) => {
-                        self.clear_report_attach_state(app);
-                        self.close_sheet(app);
-                        let suffix = if attach_requested && screenshot.is_none() {
-                            " (no fresh screenshot was captured)"
+                s.set_report_preview(SharedString::from("Sending problem report..."));
+                self.show_toast(app, "Sending problem report...", None);
+                // INVARIANT (#376): never run `block_on_http` or screenshot waits on the UI thread.
+                let tx = self.tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("boxon-report-send".to_owned())
+                    .spawn(move || {
+                        let screenshot = if attach_requested && !headless {
+                            armed_at.and_then(|ts| {
+                                crate::overlay_worker::capture_live_screenshot_since(
+                                    ts,
+                                    crate::overlay_worker::SCREENSHOT_WAIT_TIMEOUT,
+                                )
+                            })
                         } else {
-                            ""
+                            None
                         };
-                        self.show_toast(
-                            app,
-                            &format!("Report {} sent to intake{suffix}.", res.report_id),
+                        let result = match block_on_http(telemetry::submit_report_pure(
+                            &snap,
+                            &data_dir,
+                            &channel,
+                            kind,
+                            &summary,
+                            &notes,
+                            true,
+                            true,
                             None,
-                        );
-                    }
-                    Ok(Err(e)) | Err(e) => {
-                        s.set_report_preview(SharedString::from(format!("Send failed: {e}")));
-                        self.show_toast(app, &format!("Send failed: {e}"), None);
-                    }
-                }
+                            screenshot.as_deref(),
+                        )) {
+                            Ok(Ok(res)) => Ok(res.report_id),
+                            Ok(Err(e)) | Err(e) => Err(e),
+                        };
+                        let _ = tx.send(UiMsg::ReportSent {
+                            attach_requested,
+                            screenshot_attached: screenshot.is_some(),
+                            result,
+                        });
+                    });
             }
             "report.save-file" => {
+                if !self.headless_test_mode
+                    && app.global::<Mode>().get_shell() == Shell::Leanback
+                {
+                    self.show_toast(
+                        app,
+                        "Folder picker is unavailable in Leanback mode — switch to Desktop shell to export.",
+                        None,
+                    );
+                    return;
+                }
+                if !self.headless_test_mode {
+                    if self.picker_busy {
+                        return;
+                    }
+                    self.picker_busy = true;
+                }
                 let notes = s.get_report_text().to_string();
                 let kind = infer_report_kind(&notes);
                 let summary = if notes.trim().is_empty() {
@@ -3631,25 +3997,31 @@ impl ControllerState {
                 let snap = self.core.snapshot_for_telemetry();
                 let data_dir = self.core.data_dir();
                 let channel = snap.cfg.update_channel.clone();
-                let dest_dir = if self.headless_test_mode {
-                    Some(data_dir.join("reports"))
-                } else {
-                    desktop::pick_folder("Save report bundle into folder", Some(&data_dir))
-                };
-                let Some(dir) = dest_dir else {
-                    return;
-                };
-                // INVARIANT (#339, Rule #1): Local export bundles NEVER include screenshots.
-                match telemetry::export_report_bundle_pure(
-                    &snap, &data_dir, &channel, kind, &summary, &notes, true, true, None, &dir,
-                ) {
-                    Ok(res) => {
-                        s.set_report_attach(false);
-                        self.close_sheet(app);
-                        self.show_toast(app, &format!("Saved report bundle {}.", res.path), None);
-                    }
-                    Err(e) => self.show_toast(app, &format!("Bundle export failed: {e}"), None),
-                }
+                let headless = self.headless_test_mode;
+                let tx = self.tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("boxon-picker".to_owned())
+                    .spawn(move || {
+                        let dest_dir = if headless {
+                            Some(data_dir.join("reports"))
+                        } else {
+                            desktop::pick_folder("Save report bundle into folder", Some(&data_dir))
+                        };
+                        let Some(dir) = dest_dir else {
+                            let _ = tx.send(UiMsg::ActionDone {
+                                clear_picker: !headless,
+                                toast: None,
+                            });
+                            return;
+                        };
+                        // INVARIANT (#339, Rule #1): Local export bundles NEVER include screenshots.
+                        let res = telemetry::export_report_bundle_pure(
+                            &snap, &data_dir, &channel, kind, &summary, &notes, true, true, None,
+                            &dir,
+                        )
+                        .map(|r| r.path);
+                        let _ = tx.send(UiMsg::ReportBundleExported(res));
+                    });
             }
             "report.github" => {
                 let notes = s.get_report_text().to_string();
@@ -3708,7 +4080,6 @@ impl ControllerState {
     }
 
     fn handle_system_dev_or_sheet_button(&mut self, app: &BoxonApp, id: &str) {
-        let s = app.global::<AppState>();
         let leanback = app.global::<Mode>().get_shell() == Shell::Leanback;
         match id {
             "system.controllers" => self.open_sheet(app, SheetKind::Controllers),
@@ -3747,50 +4118,76 @@ impl ControllerState {
                     self.open_sheet(app, SheetKind::StoragePaths);
                     return;
                 }
-                let start = self.core.data_dir();
-                let picked = if self.headless_test_mode {
-                    Some(self.core.config_dir.join("data"))
-                } else {
-                    desktop::pick_folder("Choose saves & data folder", Some(&start))
-                };
-                if let Some(dir) = picked {
-                    let mut cfg = self.core.config();
-                    cfg.data_dir = dir.display().to_string();
-                    if let Err(e) = self.core.save_and_sync_overlay(cfg) {
-                        self.show_toast(app, &format!("Could not save config: {e}"), None);
-                        return;
-                    }
-                    self.sync_system(app);
-                    if s.get_sheet() == SheetKind::StoragePaths {
-                        self.sync_storage_paths_sheet(app);
-                    }
-                    self.show_toast(app, &format!("Saves folder set to {}.", dir.display()), None);
+                if !self.headless_test_mode && leanback {
+                    self.show_toast(
+                        app,
+                        "Folder picker is unavailable in Leanback mode — switch to Desktop shell to change paths.",
+                        None,
+                    );
+                    return;
                 }
+                if self.headless_test_mode {
+                    let dir = self.core.config_dir.join("data");
+                    let _ = self.tx.send(UiMsg::PathPicked {
+                        kind: PathPickKind::Saves,
+                        path: Some(dir),
+                    });
+                    return;
+                }
+                if self.picker_busy {
+                    return;
+                }
+                self.picker_busy = true;
+                let start = self.core.data_dir();
+                let tx = self.tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("boxon-picker".to_owned())
+                    .spawn(move || {
+                        let picked =
+                            desktop::pick_folder("Choose saves & data folder", Some(&start));
+                        let _ = tx.send(UiMsg::PathPicked {
+                            kind: PathPickKind::Saves,
+                            path: picked,
+                        });
+                    });
             }
             "system.cache-folder" | "paths.cache" => {
                 if id == "system.cache-folder" && (self.headless_test_mode || leanback) {
                     self.open_sheet(app, SheetKind::StoragePaths);
                     return;
                 }
-                let start = self.core.cache_dir();
-                let picked = if self.headless_test_mode {
-                    Some(self.core.config_dir.join("cache"))
-                } else {
-                    desktop::pick_folder("Choose shader cache folder", Some(&start))
-                };
-                if let Some(dir) = picked {
-                    let mut cfg = self.core.config();
-                    cfg.cache_dir = dir.display().to_string();
-                    if let Err(e) = self.core.save_and_sync_overlay(cfg) {
-                        self.show_toast(app, &format!("Could not save config: {e}"), None);
-                        return;
-                    }
-                    self.sync_all(app);
-                    if s.get_sheet() == SheetKind::StoragePaths {
-                        self.sync_storage_paths_sheet(app);
-                    }
-                    self.show_toast(app, &format!("Cache folder set to {}.", dir.display()), None);
+                if !self.headless_test_mode && leanback {
+                    self.show_toast(
+                        app,
+                        "Folder picker is unavailable in Leanback mode — switch to Desktop shell to change paths.",
+                        None,
+                    );
+                    return;
                 }
+                if self.headless_test_mode {
+                    let dir = self.core.config_dir.join("cache");
+                    let _ = self.tx.send(UiMsg::PathPicked {
+                        kind: PathPickKind::Cache,
+                        path: Some(dir),
+                    });
+                    return;
+                }
+                if self.picker_busy {
+                    return;
+                }
+                self.picker_busy = true;
+                let start = self.core.cache_dir();
+                let tx = self.tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("boxon-picker".to_owned())
+                    .spawn(move || {
+                        let picked =
+                            desktop::pick_folder("Choose shader cache folder", Some(&start));
+                        let _ = tx.send(UiMsg::PathPicked {
+                            kind: PathPickKind::Cache,
+                            path: picked,
+                        });
+                    });
             }
             "paths.open-data" => {
                 if !self.headless_test_mode {
@@ -3821,48 +4218,74 @@ impl ControllerState {
                     self.open_sheet(app, SheetKind::StoragePaths);
                     return;
                 }
-                let picked = if self.headless_test_mode {
-                    Some(self.core.config_dir.join("runtime"))
-                } else {
-                    desktop::pick_folder("Choose custom runtime directory", None)
-                };
-                if let Some(dir) = picked {
-                    let mut cfg = self.core.config();
-                    cfg.runtime_path = dir.display().to_string();
-                    if let Err(e) = self.core.save_and_sync_overlay(cfg) {
-                        self.show_toast(app, &format!("Could not save config: {e}"), None);
-                        return;
-                    }
-                    self.sync_system(app);
-                    if s.get_sheet() == SheetKind::StoragePaths {
-                        self.sync_storage_paths_sheet(app);
-                    }
-                    self.show_toast(app, "Updated custom runtime path.", None);
+                if !self.headless_test_mode && leanback {
+                    self.show_toast(
+                        app,
+                        "Folder picker is unavailable in Leanback mode — switch to Desktop shell to change paths.",
+                        None,
+                    );
+                    return;
                 }
+                if self.headless_test_mode {
+                    let dir = self.core.config_dir.join("runtime");
+                    let _ = self.tx.send(UiMsg::PathPicked {
+                        kind: PathPickKind::Runtime,
+                        path: Some(dir),
+                    });
+                    return;
+                }
+                if self.picker_busy {
+                    return;
+                }
+                self.picker_busy = true;
+                let tx = self.tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("boxon-picker".to_owned())
+                    .spawn(move || {
+                        let picked =
+                            desktop::pick_folder("Choose custom runtime directory", None);
+                        let _ = tx.send(UiMsg::PathPicked {
+                            kind: PathPickKind::Runtime,
+                            path: picked,
+                        });
+                    });
             }
             "dev.wine-path" | "paths.wine" => {
                 if id == "dev.wine-path" && (self.headless_test_mode || leanback) {
                     self.open_sheet(app, SheetKind::StoragePaths);
                     return;
                 }
-                let picked = if self.headless_test_mode {
-                    Some(self.core.config_dir.join("wine"))
-                } else {
-                    desktop::pick_file("Choose custom wine / proton binary", None)
-                };
-                if let Some(bin) = picked {
-                    let mut cfg = self.core.config();
-                    cfg.wine_path = bin.display().to_string();
-                    if let Err(e) = self.core.save_and_sync_overlay(cfg) {
-                        self.show_toast(app, &format!("Could not save config: {e}"), None);
-                        return;
-                    }
-                    self.sync_system(app);
-                    if s.get_sheet() == SheetKind::StoragePaths {
-                        self.sync_storage_paths_sheet(app);
-                    }
-                    self.show_toast(app, "Updated custom Wine binary.", None);
+                if !self.headless_test_mode && leanback {
+                    self.show_toast(
+                        app,
+                        "File picker is unavailable in Leanback mode — switch to Desktop shell to change paths.",
+                        None,
+                    );
+                    return;
                 }
+                if self.headless_test_mode {
+                    let bin = self.core.config_dir.join("wine");
+                    let _ = self.tx.send(UiMsg::PathPicked {
+                        kind: PathPickKind::Wine,
+                        path: Some(bin),
+                    });
+                    return;
+                }
+                if self.picker_busy {
+                    return;
+                }
+                self.picker_busy = true;
+                let tx = self.tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("boxon-picker".to_owned())
+                    .spawn(move || {
+                        let picked =
+                            desktop::pick_file("Choose custom wine / proton binary", None);
+                        let _ = tx.send(UiMsg::PathPicked {
+                            kind: PathPickKind::Wine,
+                            path: picked,
+                        });
+                    });
             }
             "dev.extra-args" => {
                 let mut cfg = self.core.config();
@@ -3974,36 +4397,43 @@ impl ControllerState {
             && let Some(dir_name) = rest.strip_suffix(".delete")
         {
             let target = self.core.data_dir().join("backups").join(dir_name);
-            if let Err(e) = std::fs::remove_dir_all(&target) {
-                self.show_toast(&app, &format!("Could not delete backup: {e}"), None);
-                return;
-            }
-            self.sync_saves(&app);
-            self.show_toast(&app, "Deleted backup snapshot.", None);
+            let tx = self.tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("boxon-save-io".to_owned())
+                .spawn(move || {
+                    let toast = match std::fs::remove_dir_all(&target) {
+                        Ok(()) => "Deleted backup snapshot.".to_owned(),
+                        Err(e) => format!("Could not delete backup: {e}"),
+                    };
+                    let _ = tx.send(UiMsg::SaveOpDone {
+                        sync_saves: true,
+                        open_saves_sheet: false,
+                        toast,
+                    });
+                });
             return;
         }
         match id {
-            "system.clear-shader-cache" => match self.core.clear_shader_cache() {
-                Ok((files, bytes, _)) => {
-                    self.sync_all(&app);
-                    self.show_toast(
-                        &app,
-                        &format!(
-                            "Cleared {files} shader cache files ({:.1} MB).",
-                            bytes as f64 / (1024.0 * 1024.0)
-                        ),
-                        None,
-                    );
-                }
-                Err(e) => self.show_toast(&app, &format!("Clear cache failed: {e}"), None),
-            },
-            "updates.rollback" => match self.core.rollback_update_sync() {
-                Ok(ver) => {
-                    self.sync_system(&app);
-                    self.show_toast(&app, &format!("Rolled back update {ver}."), None);
-                }
-                Err(e) => self.show_toast(&app, &e, None),
-            },
+            "system.clear-shader-cache" => {
+                let core = Arc::clone(&self.core);
+                let tx = self.tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("boxon-cache-clear".to_owned())
+                    .spawn(move || {
+                        let res = core.clear_shader_cache().map(|(f, b, _)| (f, b));
+                        let _ = tx.send(UiMsg::ShaderCacheCleared(res));
+                    });
+            }
+            "updates.rollback" => {
+                let core = Arc::clone(&self.core);
+                let tx = self.tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("boxon-update-rollback".to_owned())
+                    .spawn(move || {
+                        let res = core.rollback_update_sync();
+                        let _ = tx.send(UiMsg::UpdateRolledBack(res));
+                    });
+            }
             "ov.reset" => {
                 if let Some(title) = self.core.selected_title() {
                     if let Err(e) =
@@ -4726,6 +5156,99 @@ mod tests {
         assert!(
             toast.as_str().contains("Save backup failed: disk full"),
             "queued session fault must surface on GameFinished, got: {toast}"
+        );
+    }
+
+    #[test]
+    fn ui_callbacks_never_block_on_report_http_cache_clear_or_gpu_probe_376() {
+        boxon_ui::overlay_host::install_headless_platform();
+
+        // 1. `AppCore::new_with_dirs_deferred` initializes immediately without running probes.
+        let dir = tempfile::tempdir().unwrap();
+        let t_init = Instant::now();
+        let core = Arc::new(AppCore::new_with_dirs_deferred(dir.path().to_path_buf()));
+        assert!(
+            t_init.elapsed() < Duration::from_millis(250),
+            "deferred AppCore init must not block startup"
+        );
+
+        // 2. Point telemetry endpoint at a stalling local TCP blackhole and verify `report.send`
+        // returns immediately instead of blocking the UI callback on `block_on_http`.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _blackhole = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+        let mut cfg = core.config();
+        cfg.telemetry_endpoint = format!("https://127.0.0.1:{port}/report");
+        cfg.cache_dir = dir.path().join("shader-cache").display().to_string();
+        std::fs::create_dir_all(&cfg.cache_dir).unwrap();
+        std::fs::write(std::path::Path::new(&cfg.cache_dir).join("dummy.bin"), b"cached").unwrap();
+        core.save_and_sync_overlay(cfg).unwrap();
+
+        let app = BoxonApp::new().unwrap();
+        let ctrl = GuiController::attach_headless_for_test(&app, Arc::clone(&core), None);
+
+        let t_send = Instant::now();
+        ctrl.inner.borrow_mut().handle_report_activate(&app, "report.send");
+        assert!(
+            t_send.elapsed() < Duration::from_millis(200),
+            "report.send must return immediately on the UI thread (took {:?})",
+            t_send.elapsed()
+        );
+        assert!(ctrl.inner.borrow().report_sending);
+
+        // 3. `system.clear-shader-cache` runs on a worker thread and reports completion via UiMsg.
+        ctrl.inner.borrow_mut().handle_hold_confirmed("system.clear-shader-cache");
+        let mut cleared = false;
+        for _ in 0..100 {
+            ctrl.inner.borrow_mut().drain_messages();
+            if app
+                .global::<AppState>()
+                .get_toast_message()
+                .as_str()
+                .contains("Cleared 1 shader cache files")
+            {
+                cleared = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cleared, "async shader cache clear must deliver completion toast via UiMsg");
+
+        // 4. `step_system_or_dev` never calls `refresh_hardware` synchronously on the UI thread.
+        let prev_gen = ctrl.inner.borrow().hw_refresh_gen;
+        ctrl.inner
+            .borrow_mut()
+            .step_system_or_dev(&app, "dev.raw-gpu", 1);
+        assert_eq!(ctrl.inner.borrow().hw_refresh_gen, prev_gen);
+    }
+
+    #[test]
+    fn leanback_never_opens_desktop_picker_for_library_or_paths_376() {
+        boxon_ui::overlay_host::install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().unwrap();
+        let ctrl = GuiController::attach_headless_for_test(
+            &app,
+            Arc::clone(&core),
+            Some(Shell::Leanback),
+        );
+        // Temporarily flip `headless_test_mode` off to exercise the real Leanback guard without
+        // spawning zenity/kdialog.
+        ctrl.inner.borrow_mut().headless_test_mode = false;
+        ctrl.inner.borrow_mut().pick_and_set_library_folder(&app);
+        let toast = app.global::<AppState>().get_toast_message();
+        assert!(
+            toast.as_str().contains("unavailable in Leanback"),
+            "Leanback library picker must show toast instead of opening desktop dialog, got: {toast}"
+        );
+        assert!(
+            !ctrl.inner.borrow().picker_busy,
+            "Leanback guard must not mark picker_busy"
         );
     }
 }

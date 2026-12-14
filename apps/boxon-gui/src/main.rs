@@ -128,7 +128,10 @@ fn main() {
 
     updater::cleanup_stale_old_exe();
 
-    let core = Arc::new(backend::AppCore::new());
+    // INVARIANT (#376): register the UI event-loop thread and construct `AppCore` without
+    // blocking on Wine GPU probes or recursive library scans so the window shows immediately.
+    backend::register_ui_event_loop_thread();
+    let core = Arc::new(backend::AppCore::new_deferred());
     let app = match BoxonApp::new() {
         Ok(a) => a,
         Err(err) => {
