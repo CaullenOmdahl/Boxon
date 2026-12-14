@@ -90,7 +90,7 @@ echo "==> stage-release.sh in the container -> $STAGE"
 # INVARIANT (#370): build Windows C++ dxil-probe.exe + dxil-spirv-c-shared.dll on the host so
 # modern Clang 19+ compiles the cargo-xwin MSVC STL headers (PE32+ binaries have no glibc deps).
 echo "==> Windows dxil-probe + dxil-spirv-c-shared.dll (host clang-cl)"
-BOXON_BIN_DIR="$STAGE/windows" XWIN_CACHE_DIR="$CACHE/xwin" "$REPO/tools/build-dxil-probe.sh" --windows
+BOXON_BIN_DIR="$STAGE/windows" "$REPO/tools/build-dxil-probe.sh" --windows
 
 # appimagetool: $APPIMAGETOOL, else PATH, else a pinned release downloaded once into the cache.
 if [[ -z "${APPIMAGETOOL:-}" ]]; then
