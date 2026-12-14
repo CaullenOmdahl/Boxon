@@ -63,8 +63,14 @@ CARGO_TARGET_DIR="$TARGET_ROOT/windows" cargo $TOOLCHAIN_XWIN xwin build --relea
 install -Dm755 "$WIN/translate-dir.exe" "$STAGE/windows/translate-dir.exe"
 install -Dm755 "$WIN/rect-gs.exe" "$STAGE/windows/rect-gs.exe"
 
-echo "==> Windows dxil-probe + dxil-spirv-c-shared.dll (#370)"
-BOXON_BIN_DIR="$STAGE/windows" ./tools/build-dxil-probe.sh --windows
+# INVARIANT (#370): Ubuntu 22.04's apt clang-14 cannot compile C++23 MSVC STL headers in modern
+# cargo-xwin SDKs (STL1000 requires Clang 19+). Windows PE32+ binaries carry no glibc dependency,
+# so `build-linux-portable.sh` sets BOXON_SKIP_WIN_DXIL_PROBE=1 in the container and runs
+# `tools/build-dxil-probe.sh --windows` on the host immediately afterward.
+if [[ "${BOXON_SKIP_WIN_DXIL_PROBE:-0}" != "1" ]]; then
+  echo "==> Windows dxil-probe + dxil-spirv-c-shared.dll (#370)"
+  BOXON_BIN_DIR="$STAGE/windows" ./tools/build-dxil-probe.sh --windows
+fi
 
 echo "==> guest runtime + vkback (build-boxon-vulkan.sh, release profile)"
 BOXON_BIN_DIR="$RUNTIME_BIN" CARGO_TARGET_ROOT="$TARGET_ROOT/runtime" ./tools/build-boxon-vulkan.sh

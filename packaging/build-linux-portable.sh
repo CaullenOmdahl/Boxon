@@ -81,10 +81,16 @@ echo "==> stage-release.sh in the container -> $STAGE"
   -e CARGO_BUILD_JOBS="$JOBS" \
   -e BOXON_GLIBC_FLOOR="$FLOOR" \
   -e BOXON_GLIBC_FLOOR_STRICT=1 \
+  -e BOXON_SKIP_WIN_DXIL_PROBE=1 \
   -e HOME=/tmp/boxon-home \
   -w /src \
   "$IMAGE" \
   bash -c 'mkdir -p "$HOME" && git config --global --add safe.directory /src && exec packaging/stage-release.sh /stage'
+
+# INVARIANT (#370): build Windows C++ dxil-probe.exe + dxil-spirv-c-shared.dll on the host so
+# modern Clang 19+ compiles the cargo-xwin MSVC STL headers (PE32+ binaries have no glibc deps).
+echo "==> Windows dxil-probe + dxil-spirv-c-shared.dll (host clang-cl)"
+BOXON_BIN_DIR="$STAGE/windows" XWIN_CACHE_DIR="$CACHE/xwin" "$REPO/tools/build-dxil-probe.sh" --windows
 
 # appimagetool: $APPIMAGETOOL, else PATH, else a pinned release downloaded once into the cache.
 if [[ -z "${APPIMAGETOOL:-}" ]]; then
