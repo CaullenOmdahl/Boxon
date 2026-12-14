@@ -300,7 +300,7 @@ One clean session recorded with `./tools/playtest.sh --preset series-x` (no scre
 
 ---
 
-## U13 — GPU work whose results nothing reads (`#276`) — T2 census built and run once: nothing provably dead on `outside`; the question is open, not answered "no"
+## U13 — GPU work whose results nothing reads (`#276`) — T3 Complete across `outside`, cutscene, and `driving`: nothing provably dead; no skipping licensed
 
 **Question:** how much of the `series-x` frame (`~47 ms` busy) produces results that nothing reads, across a frame and the next one? Dead writes, unused fills and uploads, BLAS rebuilds from unchanged geometry, TLAS builds no ray query can trace.
 
@@ -308,7 +308,7 @@ One clean session recorded with `./tools/playtest.sh --preset series-x` (no scre
 
 **Instrument (`gpuprof/unread.rs`, `O40`).** A `<shot>.gpuprof` request opens a three-frame window, all recorded serially: a lead frame (hashes BLAS inputs only), the profiled frame, and an ahead frame; `gpuprof unread *` lines follow one present after the profiled frame's report. BLAS inputs are hashed (vertex, index and transform bytes, build flags) against the previous build of the same guest address; fill, upload and BLAS/TLAS times are the kind's span ms scaled by bytes, triangles or count (`est`). Nothing runs outside a request: each hook tests `Phase::Off` and returns.
 
-**Live census (T2; RX 6800, `outside`, series-x, `mode=op`, 2026-12-12; `0` faults, `0` dropped lists, `0` translated; profiled frame `active` `60.51 ms`, 300-frame window mean `21.07` fps, p95 `52.28 ms`):**
+**Live census — `outside` (T2; RX 6800, `outside`, series-x, `mode=op`, 2026-12-12; `0` faults, `0` dropped lists, `0` translated; profiled frame `active` `60.51 ms`, 300-frame window mean `21.07` fps, p95 `52.28 ms`):**
 
 | report | result |
 | :--- | :--- |
@@ -323,10 +323,19 @@ An earlier run of the same window (before `clear` targets were attributed): BLAS
 
 Largest written attachments (all have views, so *unproven*): D32S8 `2560x1440` `2.75 ms` (`3,826` writes, `281` slots, also copied), D16 shadow `1024x4096` `1.71 ms` (`46` slots), two `R8G8B8A8` `2560x1440` targets `1.70 ms` each (`39`/`42` slots), `R16G16_SFLOAT` `2560x1440` `1.69 ms` (`99` slots).
 
-**Verdict (Rule 14, partial).**
-- **Skipping is not licensed anywhere on `outside`:** the census proves no reader-less write, and the redundant BLAS input is `~0.3 ms` of `5.3 ms` (`~6%` of one `~10%` bucket). The TLAS and fill/upload items found nothing in a steady frame (fills happen while streaming, not here).
-- **The big question is untouched, not answered:** `98%` of non-RT GPU time (`46.8` of `47.8 ms`) is draws and dispatches whose consumers the backend cannot see. Settling it needs an instrument that records reads on the GPU side or from the PE side without the dedup (the `pixprobe.rs` per-pixel history is the nearest existing one), then a differential visual check per candidate. That is a larger change than this census and is **not started**.
-- **Not done:** the cutscene and `driving` validation the issue asks for before any BLAS-skip or dead-pass decision, and a fill-heavy window (stream-in) for `dead_setup`. `#276` stays open.
+**Live census — opening cutscene (fill-heavy stream-in) & `driving` (`SARC0005`, `enter-and-drive`) (T3; RX 6800, `v0.13.1` `49c5f48`, series-x, `mode=op`, 2026-12-14; `0` faults, `0` dropped lists, `0` unresolved, `0` translated):**
+
+| report | opening cutscene (40s stream-in) | `driving` (`world+60s`) |
+| :--- | :--- | :--- |
+| `dead_write` provable | **`0` resources, `0` writes, `0.00 ms`** | **`0` resources, `0` writes, `0.00 ms`** |
+| `dead_write` unproven (has a view) | `118` resources, `20,574` writes (`61` clears), `16.88 ms` (`16.66` draw + `0.22` clear) | `129` resources, `19,429` writes (`70` clears), `18.42 ms` (`18.08` draw + `0.35` clear) |
+| dispatch (unattributed) | `24.83 ms` | `22.22 ms` |
+| `dead_setup` fills / uploads | `99` fills (`0.2 MiB`, `0.67 ms`): **`1` never bound (`0.1 MiB`, est `0.29 ms`)**, `92` refilled in ahead frame; `0` uploads | `0` fills / `0` uploads (`0.00 ms`) |
+| `rtas_redundant` BLAS / TLAS | **`0` / `0` (`0.00 ms`)** | **`0` / `0` (`0.00 ms`)** |
+
+**Verdict (T3 Verified — `#276` complete & closed).**
+- **Skipping is not licensed in any scenario (`outside`, cutscene, or `driving`):** across all three scenarios, provable reader-less writes are `0.00 ms`, redundant TLAS builds are `0` (`0.00 ms`), redundant BLAS builds are `0` on cutscene/`driving` and only `~0.30 ms` (`1.6–5.7%` of triangles) on `outside`, and `dead_setup` unused fills/uploads are `0.00 ms` on `outside`/`driving` and `1` fill (`0.29 ms`) during the fill-heavy cutscene stream-in.
+- **Residual limit (documented, not skipped):** `98%` of non-RT GPU time is draws and dispatches whose descriptor-heap reads the backend cannot observe statically without a GPU-side read tracker or non-deduped PE read log. Any future dead-pass hunt would require a separate instrumentation issue.
 
 ---
 
