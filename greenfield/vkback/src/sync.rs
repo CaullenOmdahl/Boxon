@@ -685,6 +685,17 @@ pub(crate) fn pre_op_needs_sync_mark(
     }
 }
 
+/// Whether `pre_op` should emit its `gpuprof` op timestamp mark for `class` (`#345`).
+///
+/// INVARIANT (#345): When `class == INDIRECT_CLASS` and `clamp_in_prologue` (`precise || direct`)
+/// is true, the indirect clamp itself runs in `sync: clamp_prologue` and `execute_indirect` emits
+/// no GPU commands on `cb` before `draw_call`/`dispatch_call` stamps its own mark. Omitting the
+/// empty `INDIRECT_CLASS` mark avoids ~6,900 empty `ALL_COMMANDS` timestamp pairs in `gpuprof`.
+#[inline]
+pub(crate) fn pre_op_needs_op_mark(class: &str, clamp_in_prologue: bool) -> bool {
+    !(class == crate::INDIRECT_CLASS && clamp_in_prologue)
+}
+
 impl VulkanBackend {
     /// Whether `pre_op` will emit a barrier, descriptor copy, or exact unaligned-view copy for
     /// `class` (`#336`). Called only when `self.marks_on` is true.
@@ -1520,6 +1531,21 @@ mod tests {
         assert!(pre_op_needs_sync_mark(
             false, "op: draw", false, false, false, false, &SyncScopes::default(), false, true, false, false
         ));
+    }
+
+    #[test]
+    fn pre_op_needs_op_mark_skips_prologue_deferred_indirect_345() {
+        // Deferred indirect clamps (precise or direct mode) emit no GPU commands on `cb` before
+        // `draw_call`/`dispatch_call` stamps its own mark; the clamp itself is stamped in
+        // `sync: clamp_prologue`.
+        assert!(!pre_op_needs_op_mark(crate::INDIRECT_CLASS, true));
+        // Inline-clamp mode (neither precise nor direct) dispatches clamp on `cb` and keeps its mark.
+        assert!(pre_op_needs_op_mark(crate::INDIRECT_CLASS, false));
+        // Normal draw/dispatch/copy/clear ops always emit their op mark.
+        for class in ["op: draw", "op: dispatch", "op: copy", "op: clear"] {
+            assert!(pre_op_needs_op_mark(class, true), "{class} deferred");
+            assert!(pre_op_needs_op_mark(class, false), "{class} inline");
+        }
     }
 
     #[test]

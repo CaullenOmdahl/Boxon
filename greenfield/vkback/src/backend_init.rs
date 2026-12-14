@@ -816,11 +816,16 @@ impl VulkanBackend {
         let cb = if self.sync.precise { self.pre_op_precise(cb, class) } else { self.pre_op_inner(cb); cb };
         // Copies of unaligned views the op reads, after the descriptor writes and barriers above.
         self.exact_copy_due(cb);
-        if self.prof_tags.unread.armed() {
-            // (#276) The op's timestamp is the next mark made.
-            self.unread_op(class, self.marks.len(), clear_att);
+        // INVARIANT (#345): When an indirect clamp is deferred to the clamp prologue (`precise ||
+        // direct`), `execute_indirect` emits no GPU commands on `cb` before `draw_call`/`dispatch_call`
+        // stamps its own mark; omit the empty `INDIRECT_CLASS` `ALL_COMMANDS` timestamp pair.
+        if crate::sync::pre_op_needs_op_mark(class, self.sync.precise || self.sync.direct) {
+            if self.prof_tags.unread.armed() {
+                // (#276) The op's timestamp is the next mark made.
+                self.unread_op(class, self.marks.len(), clear_att);
+            }
+            self.mark(cb, class);
         }
-        self.mark(cb, class);
         self.hot_counts.inc_pre_op();
         cb
     }
