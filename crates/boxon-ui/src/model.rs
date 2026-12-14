@@ -219,6 +219,13 @@ pub fn tune_sections(opts: TuneOptions) -> Vec<SettingSection> {
             &["Console default", "Sharp spatial (RCAS)", "Bilinear"],
             0,
         ),
+        selector(
+            "tune.dynamic-governor",
+            "Dynamic governor",
+            "Automatically adjusts render scale and FSR to hold a target frame rate.",
+            &["Off", "Target 30 FPS", "Target 45 FPS", "Target 60 FPS"],
+            0,
+        ),
         toggle(
             "tune.ray-tracing",
             "Ray tracing",
@@ -629,7 +636,7 @@ fn developer_items() -> Vec<SettingItem> {
     ]
 }
 
-/// The four Quick Menu rows: Preset, Frame rate limit, Menu brightness, Controller vibration.
+/// The five Quick Menu rows: Preset, Frame rate limit, Dynamic governor, Menu brightness, Controller vibration.
 #[must_use]
 pub fn overlay_items() -> Vec<SettingItem> {
     vec![
@@ -656,6 +663,13 @@ pub fn overlay_items() -> Vec<SettingItem> {
                 "Unlimited",
             ],
             5,
+        ),
+        selector(
+            "overlay.dynamic-governor",
+            "Dynamic governor",
+            "Auto-adjusts render scale and FSR to hold target FPS.",
+            &["Off", "Target 30 FPS", "Target 45 FPS", "Target 60 FPS"],
+            0,
         ),
         selector(
             "overlay.menu-brightness",

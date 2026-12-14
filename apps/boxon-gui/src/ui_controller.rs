@@ -48,7 +48,8 @@ use crate::gamepad::{ConnectedPad, HostGamepad, PadButton};
 use crate::gpu::{self, AutoTuneReport, MeasuredGpuProbe, TuneGoal};
 use crate::keys::{self, EditOp as KeyEditOp};
 use crate::overlay_worker::{
-    FPS_LIMIT_LABELS, UI_NITS_LABELS, apply_fps_index, apply_report_tag, apply_ui_nits_index,
+    DYNAMIC_GOVERNOR_LABELS, FPS_LIMIT_LABELS, UI_NITS_LABELS, apply_dynamic_governor_index,
+    apply_fps_index, apply_report_tag, apply_ui_nits_index, dynamic_governor_index,
     fps_index_from_cfg, infer_report_kind, ui_nits_index, wrap_step,
 };
 use crate::presets::{self, PortablePreset, PresetImportPreview, PresetOrigin};
@@ -1230,6 +1231,13 @@ impl ControllerState {
                             idx,
                         );
                     }
+                    "tune.dynamic-governor" => {
+                        set_sel(
+                            item,
+                            &DYNAMIC_GOVERNOR_LABELS,
+                            dynamic_governor_index(&cfg.dynamic_profile),
+                        );
+                    }
                     "tune.ray-tracing" => {
                         item.checked = cfg.rt_enabled;
                         if let Some(text) = find_consequence("rt_enabled") {
@@ -2285,6 +2293,12 @@ impl ControllerState {
                 let next = wrap_step(cur, SCALING_FILTER_VALUES.len(), delta);
                 cfg.scaling_filter = SCALING_FILTER_VALUES[next].to_owned();
                 customizes_locked = true;
+            }
+            "tune.dynamic-governor" => {
+                let cur = dynamic_governor_index(&cfg.dynamic_profile);
+                let next = wrap_step(cur, DYNAMIC_GOVERNOR_LABELS.len(), delta);
+                apply_dynamic_governor_index(&mut cfg, next);
+                customizes_locked = next > 0;
             }
             "tune.ray-tracing" => {
                 cfg.rt_enabled = !cfg.rt_enabled;
@@ -4025,6 +4039,7 @@ mod tests {
         let expected_overlay: BTreeSet<&str> = [
             "overlay.preset",
             "overlay.fps-limit",
+            "overlay.dynamic-governor",
             "overlay.menu-brightness",
             "overlay.vibration",
         ]

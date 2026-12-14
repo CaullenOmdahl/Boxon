@@ -115,6 +115,25 @@ pub(crate) fn apply_ui_nits_index(cfg: &mut GlobalConfig, idx: usize) {
     cfg.ui_nits = UI_NITS_VALUES[idx.min(UI_NITS_VALUES.len() - 1)];
 }
 
+pub(crate) const DYNAMIC_GOVERNOR_LABELS: [&str; 4] =
+    ["Off", "Target 30 FPS", "Target 45 FPS", "Target 60 FPS"];
+pub(crate) const DYNAMIC_GOVERNOR_VALUES: [&str; 4] = ["off", "30", "45", "60"];
+
+/// Maps a stored `dynamic_profile` setting onto its [`DYNAMIC_GOVERNOR_LABELS`] index.
+pub(crate) fn dynamic_governor_index(raw: &str) -> usize {
+    let norm = crate::config::normalize_dynamic_profile(raw);
+    DYNAMIC_GOVERNOR_VALUES
+        .iter()
+        .position(|v| *v == norm)
+        .unwrap_or(0)
+}
+
+/// Applies a [`DYNAMIC_GOVERNOR_LABELS`] index onto `cfg`.
+pub(crate) fn apply_dynamic_governor_index(cfg: &mut GlobalConfig, idx: usize) {
+    cfg.dynamic_profile =
+        DYNAMIC_GOVERNOR_VALUES[idx.min(DYNAMIC_GOVERNOR_VALUES.len() - 1)].to_owned();
+}
+
 /// Prepends a quick-symptom tag prefix (`crash`, `visual`, `perf`, `input`) to report text.
 pub(crate) fn apply_report_tag(existing: &str, tag: &str) -> String {
     let prefix = match tag {
@@ -228,6 +247,13 @@ fn build_overlay_items(core: &AppCore) -> (Vec<SettingItem>, Vec<PortablePreset>
             "Lower limits keep frame times steadier.",
             &FPS_LIMIT_LABELS,
             fps_index_from_cfg(cfg.fps_title_native, cfg.fps_limit),
+        ),
+        selector(
+            "overlay.dynamic-governor",
+            "Dynamic governor",
+            "Auto-adjusts render scale and FSR to hold target FPS.",
+            &DYNAMIC_GOVERNOR_LABELS,
+            dynamic_governor_index(&cfg.dynamic_profile),
         ),
         selector(
             "overlay.menu-brightness",
@@ -389,6 +415,11 @@ fn step_overlay_setting(
             let next = wrap_step(cur, FPS_LIMIT_LABELS.len(), delta);
             apply_fps_index(&mut cfg, next);
         }
+        "overlay.dynamic-governor" => {
+            let cur = dynamic_governor_index(&cfg.dynamic_profile);
+            let next = wrap_step(cur, DYNAMIC_GOVERNOR_LABELS.len(), delta);
+            apply_dynamic_governor_index(&mut cfg, next);
+        }
         "overlay.menu-brightness" => {
             let cur = ui_nits_index(cfg.ui_nits);
             let next = wrap_step(cur, UI_NITS_LABELS.len(), delta);
@@ -516,6 +547,7 @@ fn wire_overlay_callbacks(
                 id_str,
                 "overlay.preset"
                     | "overlay.fps-limit"
+                    | "overlay.dynamic-governor"
                     | "overlay.menu-brightness"
                     | "overlay.vibration"
             ) {
@@ -1035,8 +1067,8 @@ mod tests {
         assert!(meta.w > 0 && meta.h > 0);
         assert!(pixels.iter().any(|&px| px != 0), "rendered overlay pixels must be non-empty");
 
-        // Navigate down past the 4 setting rows + Report + Resume, then right to Hold-to-Quit.
-        for _ in 0..6 {
+        // Navigate down past the 5 setting rows + Report + Resume, then right to Hold-to-Quit.
+        for _ in 0..7 {
             assert!(shm.push_nav(shm_nav::DOWN));
             std::thread::sleep(Duration::from_millis(25));
         }

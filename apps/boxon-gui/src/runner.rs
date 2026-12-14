@@ -1676,6 +1676,14 @@ impl LaunchPlan {
             crate::config::normalize_vrs_mode(&cfg.vrs_mode)
         };
         env.push(("VKB_VRS_MODE".to_owned(), vrs_mode.to_owned()));
+        // INVARIANT (#211): Always push explicit `VKB_DYNAMIC_PROFILE` (`off` | `30` | `45` | `60`);
+        // PortWatch and locked Series S/X profiles force `"off"` (Rules 8 & 10).
+        let dyn_prof = if is_pw || cfg.locked_profile().is_some() {
+            "off"
+        } else {
+            crate::config::normalize_dynamic_profile(&cfg.dynamic_profile)
+        };
+        env.push(("VKB_DYNAMIC_PROFILE".to_owned(), dyn_prof.to_owned()));
         // INVARIANT (#222): always push explicit controller haptics, which `dualsense_output::Haptics`
         // reads once at the first rumble, so a `BOXON_DS_*` left in the user's shell cannot override
         // the launcher; the locked Series profiles carry the console default (medium, dynamic).
@@ -3325,6 +3333,7 @@ INVALID_LINE
             );
             assert_eq!(env_get("BOXON_RENDER_SCALE").as_deref(), Some("0.67"));
             assert_eq!(env_get("VKB_UPSCALER"), None);
+            assert_eq!(env_get("VKB_DYNAMIC_PROFILE").as_deref(), Some("off"));
         }
 
         // Custom still exports an explicit render scale and frame cap.
@@ -3351,6 +3360,29 @@ INVALID_LINE
         assert_eq!(env_get("BOXON_RENDER_SCALE").as_deref(), Some("0.75"));
         assert_eq!(env_get("BOXON_FPS_LIMIT").as_deref(), Some("30"));
         assert_eq!(env_get("BOXON_XDSP").as_deref(), Some("on"));
+        assert_eq!(env_get("VKB_DYNAMIC_PROFILE").as_deref(), Some("off"));
+
+        // #211: Custom exports normalized VKB_DYNAMIC_PROFILE target, while PortWatch forces off.
+        for (dyn_mode, launch_mode, want) in [
+            ("45", "normal", "45"),
+            ("on", "normal", "60"),
+            ("45", "portwatch_rt_on", "off"),
+        ] {
+            let dyn_cfg = crate::config::GlobalConfig {
+                dynamic_profile: dyn_mode.to_owned(),
+                launch_mode: launch_mode.to_owned(),
+                ..custom.clone()
+            };
+            let eff = EffectiveConfig::resolve(&dyn_cfg, None);
+            let plan =
+                LaunchPlan::build_warm_and_run_commands(&rt, Path::new("app.exe"), None, &eff);
+            let got = plan
+                .env
+                .iter()
+                .find(|(k, _)| k == "VKB_DYNAMIC_PROFILE")
+                .map(|(_, v)| v.as_str());
+            assert_eq!(got, Some(want), "{dyn_mode} / {launch_mode}");
+        }
 
         // #219: Custom may bypass the hardware convolution reverb; PortWatch always runs it.
         for (launch_mode, want) in [("normal", "bypass"), ("portwatch_rt_on", "on")] {

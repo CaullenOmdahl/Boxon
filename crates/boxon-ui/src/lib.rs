@@ -684,6 +684,7 @@ mod tests {
             "tune.shaders",
             "tune.render-scale",
             "tune.scaling-filter",
+            "tune.dynamic-governor",
             "tune.ray-tracing",
             "tune.vsync",
             "tune.anisotropic",
@@ -746,7 +747,7 @@ mod tests {
         ] {
             assert!(dev_ids.iter().any(|i| i == id), "developer row {id}");
         }
-        assert_eq!(model::overlay_items().len(), 4);
+        assert_eq!(model::overlay_items().len(), 5);
         // Row ids double as focus node ids, so each model must not repeat one.
         for (name, mut list) in [("tune", tune_ids), ("developer", dev_ids)] {
             let before = list.len();

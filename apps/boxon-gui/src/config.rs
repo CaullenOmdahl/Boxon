@@ -61,6 +61,8 @@ pub struct GlobalConfig {
     pub rt_enabled: bool,
     /// Variable Rate Shading (#214): `native` (the title's own rates) or `off` (forced 1x1). Series profiles lock `native`.
     pub vrs_mode: String,
+    /// Closed-loop Dynamic Profile governor (#211): `off`, `30`, `45`, or `60` (Target FPS). Series profiles lock `off`.
+    pub dynamic_profile: String,
     /// `LOD Dither Fades (Quad Mask)`: the title's 2x2 quad sample masks (`OMSetSampleMaskX`, #215)
     /// apply. On is the console's behaviour and what the locked Series S/X profiles require;
     /// Custom may turn it off. Written to `overlay.conf` and `VKB_QUAD_SAMPLE_FADES`.
@@ -208,6 +210,7 @@ impl Default for GlobalConfig {
             shadow_scale: "native".to_owned(),
             rt_enabled: true,
             vrs_mode: "native".to_owned(),
+            dynamic_profile: "off".to_owned(),
             quad_sample_fades: true,
             trigger_haptics: "medium".to_owned(),
             controller_lightbar: "dynamic".to_owned(),
@@ -260,6 +263,7 @@ impl GlobalConfig {
         self.shell_mode = normalize_shell_mode(&self.shell_mode).to_owned();
         self.update_channel = normalize_update_channel(&self.update_channel).to_owned();
         self.ui_nits = normalize_ui_nits(self.ui_nits);
+        self.dynamic_profile = normalize_dynamic_profile(&self.dynamic_profile).to_owned();
     }
 
     /// Folds the legacy `upscaler` / `present_filter` keys (read into [`Self::legacy_upscaler`] /
@@ -313,6 +317,7 @@ impl GlobalConfig {
         self.legacy_present_filter = None;
         self.rt_enabled = true;
         self.vrs_mode = "native".to_owned();
+        self.dynamic_profile = "off".to_owned();
         self.quad_sample_fades = true;
         self.trigger_haptics = "medium".to_owned();
         self.controller_lightbar = "dynamic".to_owned();
@@ -343,6 +348,9 @@ impl GlobalConfig {
     /// no present sharpening or forced anisotropy, and native mips/shadows. Any
     /// tuning knob moved from those values means the user is in Custom.
     pub fn locked_profile(&self) -> Option<&'static str> {
+        if normalize_dynamic_profile(&self.dynamic_profile) != "off" {
+            return None;
+        }
         locked_profile(
             &self.console_profile,
             self.rt_enabled,
@@ -419,6 +427,8 @@ pub struct EffectiveConfig {
     pub shadow_scale: String,
     pub rt_enabled: bool,
     pub vrs_mode: String,
+    /// Global-only (no per-title override): closed-loop Dynamic Profile governor (#211).
+    pub dynamic_profile: String,
     /// Global-only (no per-title override): the 2x2 quad sample fades (#215).
     pub quad_sample_fades: bool,
     /// Global-only (no per-title override): controller trigger haptics and lightbar (#222).
@@ -483,6 +493,7 @@ impl EffectiveConfig {
             shadow_scale: global.shadow_scale.clone(),
             rt_enabled: global.rt_enabled,
             vrs_mode: normalize_vrs_mode(&global.vrs_mode).to_owned(),
+            dynamic_profile: normalize_dynamic_profile(&global.dynamic_profile).to_owned(),
             quad_sample_fades: global.quad_sample_fades,
             trigger_haptics: normalize_trigger_haptics(&global.trigger_haptics).to_owned(),
             controller_lightbar: normalize_controller_lightbar(&global.controller_lightbar)
@@ -502,6 +513,9 @@ impl EffectiveConfig {
 impl EffectiveConfig {
     /// The locked console profile this configuration represents, or `None` for Custom.
     pub fn locked_profile(&self) -> Option<&'static str> {
+        if normalize_dynamic_profile(&self.dynamic_profile) != "off" {
+            return None;
+        }
         locked_profile(
             &self.console_profile,
             self.rt_enabled,
@@ -546,6 +560,7 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
     out.mip_drop = eff.mip_drop;
     out.streaming_budget_mb = eff.streaming_budget_mb;
     out.vrs_mode = eff.vrs_mode.clone();
+    out.dynamic_profile = eff.dynamic_profile.clone();
     out.trigger_haptics = eff.trigger_haptics.clone();
     out.controller_lightbar = eff.controller_lightbar.clone();
     out.hdr_mode = eff.hdr_mode.clone();
@@ -569,6 +584,8 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
         out.rt_enabled = eff.launch_mode.eq_ignore_ascii_case("portwatch_rt_on");
         // PortWatch measures the console's own shading (#214): VRS stays native.
         out.vrs_mode = "native".to_owned();
+        // INVARIANT (#211): Dynamic Profile governor is force-disabled in PortWatch runs.
+        out.dynamic_profile = "off".to_owned();
         out.quad_sample_fades = true;
         out.trigger_haptics = "medium".to_owned();
         out.controller_lightbar = "dynamic".to_owned();
@@ -676,6 +693,16 @@ pub fn normalize_vrs_mode(raw: &str) -> &'static str {
         "off"
     } else {
         "native"
+    }
+}
+
+/// Returns the canonical closed-loop Dynamic Profile governor mode (`off`, `30`, `45`, `60`).
+pub fn normalize_dynamic_profile(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "30" => "30",
+        "45" => "45",
+        "60" | "on" | "true" | "1" => "60",
+        _ => "off",
     }
 }
 
@@ -1201,6 +1228,15 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
     };
     let hdr_mode = normalize_hdr_mode(&cfg.hdr_mode);
     let hdr_peak_nits = normalize_hdr_peak_nits(cfg.hdr_peak_nits);
+    let dyn_norm = if profile_mode != "custom" {
+        "off"
+    } else {
+        normalize_dynamic_profile(&cfg.dynamic_profile)
+    };
+    let (dynamic_profile, dynamic_target_line) = match dyn_norm {
+        "30" | "45" | "60" => ("on", format!("dynamic_target_fps = {dyn_norm}\n")),
+        _ => ("off", String::new()),
+    };
     let body = format!(
         "# Boxon in-game overlay configuration\n\
          present_mode = {present_mode}\n\
@@ -1221,6 +1257,8 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
          vrs_mode = {vrs_mode}\n\
          quad_sample_fades = {quad_sample_fades}\n\
          present_filter = {present_filter}\n\
+         dynamic_profile = {dynamic_profile}\n\
+         {dynamic_target_line}\
          hdr_mode = {hdr_mode}\n\
          hdr_peak_nits = {hdr_peak_nits}\n"
     );
@@ -2146,5 +2184,41 @@ mod tests {
         assert_eq!(pw_overlay.trigger_haptics, "medium");
         assert_eq!(pw_overlay.controller_lightbar, "dynamic");
         assert!(pw_overlay.xdsp_reverb);
+        assert_eq!(pw_overlay.dynamic_profile, "off");
+    }
+
+    #[test]
+    fn dynamic_profile_normalizes_writes_overlay_conf_and_locks_off_in_series_and_portwatch_211() {
+        assert_eq!(normalize_dynamic_profile("30"), "30");
+        assert_eq!(normalize_dynamic_profile("45"), "45");
+        assert_eq!(normalize_dynamic_profile("on"), "60");
+        assert_eq!(normalize_dynamic_profile("60"), "60");
+        assert_eq!(normalize_dynamic_profile("bogus"), "off");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = GlobalConfig::default();
+        assert!(cfg.apply_locked_profile("series-x"));
+        assert_eq!(cfg.dynamic_profile, "off");
+        assert_eq!(cfg.locked_profile(), Some("series-x"));
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let locked_body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(locked_body.contains("dynamic_profile = off\n"));
+        assert!(!locked_body.contains("dynamic_target_fps"));
+
+        // Turning Dynamic Governor on automatically exits the locked Series X profile.
+        cfg.dynamic_profile = "45".to_owned();
+        assert_eq!(cfg.locked_profile(), None);
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let custom_body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(custom_body.contains("profile_mode = custom\n"));
+        assert!(custom_body.contains("dynamic_profile = on\n"));
+        assert!(custom_body.contains("dynamic_target_fps = 45\n"));
+
+        // PortWatch always forces the governor off.
+        let mut pw = cfg.clone();
+        pw.launch_mode = "portwatch_rt_on".to_owned();
+        let pw_eff = EffectiveConfig::resolve(&pw, None);
+        let pw_ov = effective_overlay_config(&pw, &pw_eff);
+        assert_eq!(pw_ov.dynamic_profile, "off");
     }
 }

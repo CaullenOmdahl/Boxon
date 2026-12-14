@@ -32,8 +32,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{
     GlobalConfig, LOCKED_RENDER_SCALE, canonical_profile_summary, normalize_controller_lightbar,
-    normalize_hdr_mode, normalize_hdr_peak_nits, normalize_rumble_gain, normalize_scaling_filter,
-    normalize_trigger_haptics, normalize_vrs_mode, write_text_atomic,
+    normalize_dynamic_profile, normalize_hdr_mode, normalize_hdr_peak_nits, normalize_rumble_gain,
+    normalize_scaling_filter, normalize_trigger_haptics, normalize_vrs_mode, write_text_atomic,
 };
 
 /// File schema version this build reads and writes.
@@ -110,6 +110,7 @@ pub struct PortablePreset {
     pub shadow_scale: String,
     pub rt_enabled: bool,
     pub vrs_mode: String,
+    pub dynamic_profile: String,
     pub quad_sample_fades: bool,
     pub hdr_mode: String,
     pub hdr_peak_nits: u32,
@@ -158,6 +159,7 @@ impl PortablePreset {
             shadow_scale: cfg.shadow_scale.clone(),
             rt_enabled: cfg.rt_enabled,
             vrs_mode: cfg.vrs_mode.clone(),
+            dynamic_profile: cfg.dynamic_profile.clone(),
             quad_sample_fades: cfg.quad_sample_fades,
             hdr_mode: cfg.hdr_mode.clone(),
             hdr_peak_nits: cfg.hdr_peak_nits,
@@ -221,6 +223,7 @@ impl PortablePreset {
         }
         .to_owned();
         self.vrs_mode = normalize_vrs_mode(&self.vrs_mode).to_owned();
+        self.dynamic_profile = normalize_dynamic_profile(&self.dynamic_profile).to_owned();
         self.hdr_mode = normalize_hdr_mode(&self.hdr_mode).to_owned();
         self.hdr_peak_nits = normalize_hdr_peak_nits(self.hdr_peak_nits);
         self.trigger_haptics = normalize_trigger_haptics(&self.trigger_haptics).to_owned();
@@ -317,6 +320,15 @@ impl PortablePreset {
                 "vrs_mode",
                 "Variable rate shading",
                 title_case(&self.vrs_mode),
+            ),
+            (
+                "dynamic_profile",
+                "Dynamic governor",
+                if self.dynamic_profile == "off" {
+                    "Off".to_owned()
+                } else {
+                    format!("Target {} FPS", self.dynamic_profile)
+                },
             ),
             (
                 "quad_sample_fades",
@@ -422,6 +434,9 @@ fn describe(p: &PortablePreset) -> String {
         "spatial" => parts.push("RCAS".to_owned()),
         "blit" => parts.push("Bilinear".to_owned()),
         _ => {}
+    }
+    if p.dynamic_profile != "off" {
+        parts.push(format!("Dynamic {} FPS", p.dynamic_profile));
     }
     parts.join(" · ")
 }
@@ -650,6 +665,7 @@ pub fn apply_preset(cfg: &mut GlobalConfig, preset: &PortablePreset) {
     cfg.shadow_scale = p.shadow_scale;
     cfg.rt_enabled = p.rt_enabled;
     cfg.vrs_mode = p.vrs_mode;
+    cfg.dynamic_profile = p.dynamic_profile;
     cfg.quad_sample_fades = p.quad_sample_fades;
     cfg.hdr_mode = p.hdr_mode;
     cfg.hdr_peak_nits = p.hdr_peak_nits;
@@ -679,6 +695,7 @@ fn same_tuning(a: &PortablePreset, b: &PortablePreset) -> bool {
         && a.shadow_scale == b.shadow_scale
         && a.rt_enabled == b.rt_enabled
         && a.vrs_mode == b.vrs_mode
+        && a.dynamic_profile == b.dynamic_profile
         && a.quad_sample_fades == b.quad_sample_fades
         && a.hdr_mode == b.hdr_mode
         && a.hdr_peak_nits == b.hdr_peak_nits
