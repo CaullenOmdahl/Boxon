@@ -48,9 +48,9 @@ use crate::gamepad::{ConnectedPad, HostGamepad, PadButton};
 use crate::gpu::{self, AutoTuneReport, MeasuredGpuProbe, TuneGoal};
 use crate::keys::{self, EditOp as KeyEditOp};
 use crate::overlay_worker::{
-    DYNAMIC_GOVERNOR_LABELS, FPS_LIMIT_LABELS, UI_NITS_LABELS, apply_dynamic_governor_index,
-    apply_fps_index, apply_report_tag, apply_ui_nits_index, dynamic_governor_index,
-    fps_index_from_cfg, infer_report_kind, ui_nits_index, wrap_step,
+    DYNAMIC_GOVERNOR_LABELS, FPS_LIMIT_LABELS, UI_NITS_LABELS, apply_fps_index, apply_report_tag,
+    apply_ui_nits_index, dynamic_governor_index, fps_index_from_cfg, infer_report_kind,
+    ui_nits_index, wrap_step,
 };
 use crate::presets::{self, PortablePreset, PresetImportPreview, PresetOrigin};
 use crate::runner::{LaunchStatus, ensure_live_log_dir, live_log_dir};
@@ -1594,6 +1594,11 @@ impl ControllerState {
                             &DYNAMIC_GOVERNOR_LABELS,
                             dynamic_governor_index(&cfg.dynamic_profile),
                         );
+                        // INVARIANT (#398, Rule 15): Disable until #211 wires a live runtime governor.
+                        item.disabled = true;
+                        item.disabled_reason = SharedString::from(
+                            "Unavailable — dynamic governor is not wired to runtime yet (#211).",
+                        );
                     }
                     "tune.ray-tracing" => {
                         item.checked = cfg.rt_enabled;
@@ -2699,10 +2704,8 @@ impl ControllerState {
                 customizes_locked = true;
             }
             "tune.dynamic-governor" => {
-                let cur = dynamic_governor_index(&cfg.dynamic_profile);
-                let next = wrap_step(cur, DYNAMIC_GOVERNOR_LABELS.len(), delta);
-                apply_dynamic_governor_index(&mut cfg, next);
-                customizes_locked = next > 0;
+                // Disabled until #211 wires a live runtime governor (#398, Rule 15).
+                return false;
             }
             "tune.ray-tracing" => {
                 cfg.rt_enabled = !cfg.rt_enabled;
@@ -4641,8 +4644,15 @@ mod tests {
                         let before = core.config();
                         app_state.invoke_step(SharedString::from(id), 1);
                         let after = core.config();
-                        // graphics-card with empty detected GPU list is legitimately a no-op; all others mutate config.
-                        if id != "system.graphics-card" {
+                        // graphics-card with empty detected GPU list is legitimately a no-op;
+                        // tune.dynamic-governor is explicitly disabled until #211 wires runtime (#398).
+                        if id == "tune.dynamic-governor" {
+                            assert!(
+                                item.disabled && !item.disabled_reason.is_empty(),
+                                "unwired tune.dynamic-governor must be disabled with a reason (#398)"
+                            );
+                            assert_eq!(before, after);
+                        } else if id != "system.graphics-card" {
                             assert_ne!(
                                 before, after,
                                 "interactive selector/toggle {id} did not persist any GlobalConfig change"

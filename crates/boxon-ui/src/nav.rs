@@ -193,6 +193,9 @@ pub struct NavEngine {
     /// Focus was chosen by the engine (top-left node), not by the user: it keeps tracking the
     /// top-left node while the layout settles and is never restored across rebuilds.
     auto_focus: bool,
+    /// Whether this surface has top-level route tabs (`Library`/`Tune`/`System`); `false` for the
+    /// single-column in-game Quick Menu so `LB`/`RB` tab hints are suppressed (#398).
+    has_tabs: bool,
     hold: HoldState,
 }
 
@@ -214,8 +217,14 @@ impl NavEngine {
             memory: HashMap::new(),
             restore: None,
             auto_focus: false,
+            has_tabs: true,
             hold: HoldState::default(),
         }
+    }
+
+    /// Configures whether top-level route tab hints (`LB`/`RB`) are shown (#398).
+    pub fn set_has_tabs(&mut self, has_tabs: bool) {
+        self.has_tabs = has_tabs;
     }
 
     /// Currently focused node id.
@@ -542,8 +551,10 @@ impl NavEngine {
             .map(|n| n.actions.clone())
             .unwrap_or_default();
         if self.sheet == SheetKind::None {
-            out.push(hint(GlyphKind::Lb, "Previous tab"));
-            out.push(hint(GlyphKind::Rb, "Next tab"));
+            if self.has_tabs {
+                out.push(hint(GlyphKind::Lb, "Previous tab"));
+                out.push(hint(GlyphKind::Rb, "Next tab"));
+            }
         } else {
             out.push(hint(GlyphKind::B, "Close"));
         }

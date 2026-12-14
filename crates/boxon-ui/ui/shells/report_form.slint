@@ -13,6 +13,7 @@ export component ReportForm inherits Scroller {
     in property <bool> attach: false;
     in property <bool> attach-disabled: false;
     in property <string> attach-disabled-reason;
+    in property <bool> text-editable: true;
     in property <string> preview;
     in property <string> prefix: "report";
     callback attach-toggled();
@@ -68,12 +69,18 @@ export component ReportForm inherits Scroller {
             }
         }
 
-        TextField {
+        if root.text-editable: TextField {
             node-id: root.prefix + ".text";
             placeholder: "Describe the problem in your own words";
             multiline: true;
             active: root.active;
             text <=> root.text;
+        }
+        if !root.text-editable: Text {
+            text: "Use quick tags above. Add extra details later from the launcher if needed.";
+            color: Surface.muted;
+            font-size: Scale.t-label;
+            wrap: word-wrap;
         }
 
         SettingRow {

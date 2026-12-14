@@ -184,6 +184,7 @@ export component OverlayWindow inherits Window {
                 vertical-stretch: 1;
                 prefix: "overlay.report";
                 active: OverlayState.report-open;
+                text-editable: false;
                 text <=> OverlayState.report-text;
                 attach: OverlayState.report-attach;
                 preview: OverlayState.report-preview;
