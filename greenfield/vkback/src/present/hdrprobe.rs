@@ -158,6 +158,7 @@ mod tests {
             pci: None,
             uuid: [n; 16],
             local_heap: 16 << 30,
+            effective_budget: 16 << 30,
             caps,
         }
     }

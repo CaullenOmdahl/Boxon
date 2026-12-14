@@ -390,18 +390,31 @@ pub(crate) fn parse_gpu_json_minimal(raw: &str) -> Vec<DetectedGpu> {
         if usable && !warnings.is_empty() {
             detail += &format!("{WARNING_MARK}{}", warnings.join("; "));
         }
-        let vram_mb = chunk
-            .split_once("\"local_heap_bytes\"")
-            .and_then(|(_, rest)| {
-                let digits: String = rest
-                    .trim_start_matches([':', ' '])
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect();
-                digits.parse::<u64>().ok()
-            })
-            .map(|bytes| bytes >> 20)
-            .filter(|mb| *mb > 0);
+        let parse_bytes_mb = |key: &str| {
+            chunk
+                .split_once(key)
+                .and_then(|(_, rest)| {
+                    let digits: String = rest
+                        .trim_start_matches([':', ' '])
+                        .chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect();
+                    digits.parse::<u64>().ok()
+                })
+                .map(|bytes| bytes >> 20)
+                .filter(|mb| *mb > 0)
+        };
+        let local_mb = parse_bytes_mb("\"local_heap_bytes\"");
+        let effective_mb = parse_bytes_mb("\"effective_budget_bytes\"");
+        // INVARIANT (#362): on integrated UMA APUs, prefer `effective_budget_bytes` (carve-out +
+        // unified GTT pool from `umem::gpusel::effective_gpu_budget`) so high-RAM APUs are not
+        // misclassified as low-VRAM cards by a small BIOS carve-out; discrete GPUs always use
+        // `local_heap_bytes`.
+        let vram_mb = if kind.eq_ignore_ascii_case("integrated") {
+            effective_mb.or(local_mb)
+        } else {
+            local_mb
+        };
         out.push(DetectedGpu {
             name: name.clone(),
             kind,
@@ -2881,6 +2894,24 @@ mod tests {
         assert_eq!(parsed[1].vram_mb, None, "0 bytes is unknown");
         let old = parse_gpu_json_minimal(r#"{"devices":[{"name":"A","type":"Discrete","pci":"x","able":true}]}"#);
         assert_eq!(old[0].vram_mb, None, "older enumerators do not say");
+    }
+
+    #[test]
+    fn uma_apu_uses_effective_budget_bytes_over_small_carveout_362() {
+        let parsed = parse_gpu_json_minimal(
+            r#"{"devices":[{"name":"AMD Radeon 8060S","type":"integrated","pci":"0000:c5:00.0","local_heap_bytes":536870912,"effective_budget_bytes":51539607552,"able":true},{"name":"Discrete Card","type":"discrete","pci":"0000:0b:00.0","local_heap_bytes":8589934592,"effective_budget_bytes":34359738368,"able":true}]}"#,
+        );
+        assert_eq!(parsed.len(), 2);
+        // Integrated UMA APU reads the 48 GiB unified pool instead of the 512 MiB BIOS carve-out.
+        assert_eq!(parsed[0].vram_mb, Some(49152));
+        // Discrete GPU stays strictly on `local_heap_bytes` (8 GiB).
+        assert_eq!(parsed[1].vram_mb, Some(8192));
+
+        // Older enumerator without `effective_budget_bytes` falls back cleanly to `local_heap_bytes`.
+        let legacy_apu = parse_gpu_json_minimal(
+            r#"{"devices":[{"name":"Old APU","type":"integrated","pci":"0000:04:00.0","local_heap_bytes":4294967296,"able":true}]}"#,
+        );
+        assert_eq!(legacy_apu[0].vram_mb, Some(4096));
     }
 
     #[test]

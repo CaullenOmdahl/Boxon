@@ -109,8 +109,8 @@ gpu chosen  : AMD Radeon RX 6800 (RADV NAVI21) (discrete, 0000:0b:00.0): named b
 {"selector": "0b:00.0", "selector_parsed": "pci:0000:0b:00.0", "selector_unmatched": false,
  "devices": [{"name": "...", "type": "discrete", "vendor_id": "1002", "device_id": "73bf",
               "driver": "radv", "pci": "0000:0b:00.0", "uuid": "...", "local_heap_bytes": 17163091968,
-              "select_with": "pci:0000:0b:00.0", "able": true, "missing": [], "rebar": true,
-              "warnings": [], "vrs": true}],
+              "effective_budget_bytes": 17163091968, "select_with": "pci:0000:0b:00.0", "able": true,
+              "missing": [], "rebar": true, "warnings": [], "vrs": true}],
  "chosen": 0, "reason": "...", "error": null, "notes": []}
 ```
 
