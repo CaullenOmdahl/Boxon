@@ -247,7 +247,7 @@ impl VulkanBackend {
             if *n == 0 {
                 self.res.shown.1.remove(&raw);
                 if let Some((views, kept_img)) = self.res.kept_shown.remove(&raw) {
-                    self.res.retired.push((self.sync.serial + 1, views, Some(kept_img)));
+                    let ep = self.retire_epoch(); self.res.retired.push((ep, views, Some(kept_img)));
                 }
             }
         }
@@ -279,7 +279,7 @@ impl VulkanBackend {
         if self.desc.read_hooks.remove(index) {
             self.desc.twin_slots.remove(&index);
             self.texback_slot(index, None);
-            self.desc.exact.detach(index, self.sync.serial + 1);
+            let ep = self.retire_epoch(); self.desc.exact.detach(index, ep);
         }
         self.stride_zeros_owed();
         if self.desc.buffer_slots.remove(index) {
@@ -358,7 +358,7 @@ impl VulkanBackend {
         if self.desc.read_hooks.remove(index) {
             self.desc.twin_slots.remove(&index);
             if !self.desc.exact.is_empty() {
-                self.desc.exact.detach(index, self.sync.serial + 1);
+                let ep = self.retire_epoch(); self.desc.exact.detach(index, ep);
             }
         }
         let zero_stride = self.desc.stride_owed == Some(index) && self.desc.strides.is_some();

@@ -232,7 +232,7 @@ impl VulkanBackend {
             .ok()?;
         let handle = buf.buf;
         if let Some(old) = self.desc.twin_buf.replace(buf) {
-            self.sync.inflight_temps.push((self.sync.serial + 1, vec![old]));
+            let ep = self.retire_epoch(); self.sync.inflight_temps.push((ep, vec![old]));
         }
         Some(handle)
     }

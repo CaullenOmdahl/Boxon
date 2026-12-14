@@ -818,7 +818,8 @@ impl Backend for VulkanBackend {
         self.vk.ledger.submitted(&cbs, self.sync.serial);
         self.sync.inflight.push((self.sync.serial, cbs));
         if let Some((_, temps)) = setup {
-            self.sync.inflight_temps.push((self.sync.serial, temps));
+            self.sync.inflight_temps.push((crate::state::TimelineEpoch::gfx_only(self.sync.serial), temps));
+            self.record_setup_gfx_serial(self.sync.serial);
         }
         self.submits += 1;
         if !self.sync.batch || crate::envc!("VKB_PEEK").is_ok() {

@@ -422,7 +422,8 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         }));
         let dev = live.be.d.dev.clone();
         let timeline = live.be.timeline();
-        std::thread::Builder::new().name("vkback-fences".into()).spawn(move || watcher(dev, timeline)).ok();
+        let compute_timeline = live.be.compute_timeline();
+        std::thread::Builder::new().name("vkback-fences".into()).spawn(move || watcher(dev, timeline, compute_timeline)).ok();
         log_line("vkback live: the title's fences are answered from the timeline");
     }
     log_line(&format!("vkback live: renderer up on {} (events from the title follow)", live.be.d.name));
@@ -844,15 +845,47 @@ static GPU_BUSY_US: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct Fences {
-    /// Submits not seen done yet: (serial, when).
+    /// Submits not seen done yet on the graphics timeline: (serial, when).
     submits: std::collections::VecDeque<(u64, std::time::Instant)>,
-    /// Queue signals not reached yet: (serial, fence, value), in order.
+    /// Queue signals not reached yet on the graphics timeline: (serial, fence, value), in order.
     signals: std::collections::VecDeque<(u64, u64, u64)>,
+    /// Submits not seen done yet on the title compute timeline (`#264`): (serial, when).
+    compute_submits: std::collections::VecDeque<(u64, std::time::Instant)>,
+    /// Queue signals not reached yet on the title compute timeline (`#264`): (serial, fence, value).
+    compute_signals: std::collections::VecDeque<(u64, u64, u64)>,
     /// Reached, not yet handed to the title's side: (fence, value).
     ready: Vec<(u64, u64)>,
     /// Timestamps to write once the timeline reaches their serial (vkback `stamps`).
     stamps: std::collections::VecDeque<(u64, (u64, u8, u32, u64))>,
     done: u64,
+    compute_done: u64,
+}
+
+impl Fences {
+    /// Moves completed stamps and graphics/compute fence signals into `self.ready` (`#264`).
+    fn drain_completed(&mut self) -> usize {
+        let mut reached = 0usize;
+        let done = self.done;
+        while self.stamps.front().is_some_and(|s| s.0 <= done) {
+            let (_, (address, kind, count, stride)) = self.stamps.pop_front().unwrap();
+            let tag = if kind == 2 { DONE_STAMP_SYSTEM } else { DONE_STAMP_GPU };
+            for i in 0..u64::from(count) {
+                self.ready.push((tag, address + i * stride));
+            }
+        }
+        while self.signals.front().is_some_and(|s| s.0 <= done) {
+            let (_, fence, value) = self.signals.pop_front().unwrap();
+            reached += 1;
+            self.ready.push((fence, value));
+        }
+        let cdone = self.compute_done;
+        while self.compute_signals.front().is_some_and(|s| s.0 <= cdone) {
+            let (_, fence, value) = self.compute_signals.pop_front().unwrap();
+            reached += 1;
+            self.ready.push((fence, value));
+        }
+        reached
+    }
 }
 
 fn fence_state() -> &'static (Mutex<Fences>, std::sync::Condvar) {
@@ -860,43 +893,50 @@ fn fence_state() -> &'static (Mutex<Fences>, std::sync::Condvar) {
     S.get_or_init(Default::default)
 }
 
-/// Waits for each submit's serial on the timeline; moves the signals it reaches to `ready`.
-fn watcher(dev: ash::Device, timeline: vk::Semaphore) {
+/// Waits for each submit's serial on the graphics and title-compute timelines (`#264`); moves the
+/// signals it reaches to `ready`.
+fn watcher(dev: ash::Device, timeline: vk::Semaphore, compute_timeline: vk::Semaphore) {
     let (m, cv) = fence_state();
     let mut last_done = std::time::Instant::now();
     loop {
-        let next = {
+        let (next_gfx, next_comp) = {
             let mut f = m.lock().unwrap_or_else(|p| p.into_inner());
             loop {
-                let done = f.done;
-                // Timestamps of completed work first, then the fences behind it: the PE side writes
-                // them (as the D3D12 path does when a list has run, with its clocks) before it moves
-                // the fences that follow in `ready`. A stamp is the pair (DONE_STAMP_GPU or
-                // DONE_STAMP_SYSTEM, address).
-                while f.stamps.front().is_some_and(|s| s.0 <= done) {
-                    let (_, (address, kind, count, stride)) = f.stamps.pop_front().unwrap();
-                    let tag = if kind == 2 { DONE_STAMP_SYSTEM } else { DONE_STAMP_GPU };
-                    for i in 0..u64::from(count) {
-                        f.ready.push((tag, address + i * stride));
-                    }
-                }
-                while f.signals.front().is_some_and(|s| s.0 <= done) {
-                    let (_, fence, value) = f.signals.pop_front().unwrap();
-                    REACHED.fetch_add(1, Relaxed);
-                    f.ready.push((fence, value));
+                let reached = f.drain_completed();
+                if reached > 0 {
+                    REACHED.fetch_add(reached as u64, Relaxed);
                 }
                 if !f.ready.is_empty() {
                     cv.notify_all();
                 }
-                if let Some(&(s, _)) = f.submits.front() {
-                    break s;
+                let ng = f.submits.front().map(|&(s, _)| s);
+                let nc = f.compute_submits.front().map(|&(s, _)| s);
+                if ng.is_some() || nc.is_some() {
+                    break (ng, nc);
                 }
                 f = cv.wait_timeout(f, std::time::Duration::from_millis(5)).unwrap_or_else(|p| p.into_inner()).0;
             }
         };
-        let sems = [timeline];
-        let vals = [next];
-        let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
+        let mut sems = [vk::Semaphore::null(); 2];
+        let mut vals = [0u64; 2];
+        let mut nsems = 0usize;
+        if let Some(s) = next_gfx {
+            sems[nsems] = timeline;
+            vals[nsems] = s;
+            nsems += 1;
+        }
+        if let Some(s) = next_comp {
+            if compute_timeline != vk::Semaphore::null() {
+                sems[nsems] = compute_timeline;
+                vals[nsems] = s;
+                nsems += 1;
+            }
+        }
+        let flags = if nsems > 1 { vk::SemaphoreWaitFlags::ANY } else { vk::SemaphoreWaitFlags::empty() };
+        let info = vk::SemaphoreWaitInfo::default()
+            .flags(flags)
+            .semaphores(&sems[..nsems])
+            .values(&vals[..nsems]);
         match unsafe { dev.wait_semaphores(&info, 50_000_000) } {
             Ok(()) => {}
             Err(vk::Result::TIMEOUT) => continue,
@@ -904,16 +944,30 @@ fn watcher(dev: ash::Device, timeline: vk::Semaphore) {
                 log_line(&format!("vkback live: timeline wait failed ({e}); fences are answered at once from now on"));
                 let mut f = m.lock().unwrap_or_else(|p| p.into_inner());
                 f.done = u64::MAX;
+                f.compute_done = u64::MAX;
                 f.submits.clear();
+                f.compute_submits.clear();
                 continue;
             }
         }
         let now = std::time::Instant::now();
-        let reached = unsafe { dev.get_semaphore_counter_value(timeline) }.unwrap_or(next).max(next);
-        vkback::lat::ev("reached", reached, next);
+        let reached_gfx = if let Some(ng) = next_gfx {
+            let r = unsafe { dev.get_semaphore_counter_value(timeline) }.unwrap_or(0);
+            if r >= ng {
+                vkback::lat::ev("reached", r, ng);
+            }
+            r
+        } else {
+            0
+        };
+        let reached_comp = if next_comp.is_some() && compute_timeline != vk::Semaphore::null() {
+            unsafe { dev.get_semaphore_counter_value(compute_timeline) }.unwrap_or(0)
+        } else {
+            0
+        };
         let mut f = m.lock().unwrap_or_else(|p| p.into_inner());
         while let Some(&(s, at)) = f.submits.front() {
-            if s > reached {
+            if s > reached_gfx {
                 break;
             }
             f.submits.pop_front();
@@ -921,7 +975,17 @@ fn watcher(dev: ash::Device, timeline: vk::Semaphore) {
             GPU_BUSY_US.fetch_add(now.saturating_duration_since(from).as_micros() as u64, Relaxed);
             last_done = now;
         }
-        f.done = f.done.max(reached);
+        while let Some(&(s, at)) = f.compute_submits.front() {
+            if s > reached_comp {
+                break;
+            }
+            f.compute_submits.pop_front();
+            let from = at.max(last_done);
+            GPU_BUSY_US.fetch_add(now.saturating_duration_since(from).as_micros() as u64, Relaxed);
+            last_done = now;
+        }
+        f.done = f.done.max(reached_gfx);
+        f.compute_done = f.compute_done.max(reached_comp);
         cv.notify_all();
     }
 }
@@ -1022,5 +1086,27 @@ mod tests {
         assert_eq!(umem_migrate((&raw mut resume_call).cast()), 0);
         worker.join().unwrap();
         assert_eq!(MIGRATE_WANTED.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn fences_drain_completed_tracks_gfx_and_compute_independently_264() {
+        let mut f = Fences::default();
+        f.signals.push_back((5, 0x100, 1));
+        f.compute_signals.push_back((3, 0x200, 7));
+        assert_eq!(f.drain_completed(), 0);
+        assert!(f.ready.is_empty());
+
+        // Compute completes before graphics: compute fence releases immediately while graphics stays queued.
+        f.compute_done = 3;
+        assert_eq!(f.drain_completed(), 1);
+        assert_eq!(f.ready, vec![(0x200, 7)]);
+        assert_eq!(f.signals.len(), 1);
+        assert!(f.compute_signals.is_empty());
+
+        // Graphics completes next: graphics fence releases.
+        f.done = 5;
+        assert_eq!(f.drain_completed(), 1);
+        assert_eq!(f.ready, vec![(0x200, 7), (0x100, 1)]);
+        assert!(f.signals.is_empty());
     }
 }

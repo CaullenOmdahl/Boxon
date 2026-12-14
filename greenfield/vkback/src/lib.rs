@@ -323,6 +323,8 @@ pub struct VulkanBackend {
     host: HostIndex,
     host_path: PathBuf,
     timeline: vk::Semaphore,
+    /// Dedicated timeline semaphore for title `kind == 2` async-compute submissions (`#264`).
+    compute_timeline: vk::Semaphore,
     pub tm: Option<tmem::TitleMemory>,
     /// Bindless descriptor buffers, heaps, slot bitsets, `ViewBlobCache`, twins, and `exact` copies (`#188`).
     pub desc: state::DescriptorState,

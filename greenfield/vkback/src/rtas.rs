@@ -281,7 +281,7 @@ pub struct RtasPool {
     guest_tlas: HashMap<u64, u64>,
     desc_layout: Option<(u64, u64, u32)>,
     slot_tlas: HashMap<u32, gpu_build::BuiltAs>,
-    retired: Vec<(u64, vk::AccelerationStructureKHR, vk::Buffer, vk::DeviceMemory)>,
+    retired: Vec<(crate::state::TimelineEpoch, vk::AccelerationStructureKHR, vk::Buffer, vk::DeviceMemory)>,
     pub(crate) live: live_build::LiveRtasState,
     pub scratch_min_alignment: u64,
     pub stats: RtasStats,
@@ -555,7 +555,7 @@ impl RtasPool {
         let mut evicted = Vec::with_capacity(stale_keys.len());
         for k in stale_keys {
             if let Some(entry) = self.immutable_blas.remove(&k) {
-                self.retired.push((retire_timeline, entry.accel, entry.buffer, entry.memory));
+                self.retired.push((crate::state::TimelineEpoch::gfx_only(retire_timeline), entry.accel, entry.buffer, entry.memory));
                 self.stats.blas_evictions += 1;
                 evicted.push(entry);
             }
@@ -563,8 +563,7 @@ impl RtasPool {
         evicted
     }
 
-    /// Queues an ad-hoc/per-frame acceleration structure (e.g. superseded TLAS or dynamic BLAS)
-    /// for destruction once `completed_timeline >= retire_timeline`.
+    /// Queues an ad-hoc/per-frame acceleration structure for destruction once `completed.gfx >= retire_timeline`.
     pub fn queue_retire(
         &mut self,
         retire_timeline: u64,
@@ -572,22 +571,34 @@ impl RtasPool {
         buffer: vk::Buffer,
         memory: vk::DeviceMemory,
     ) {
-        self.retired.push((retire_timeline, accel, buffer, memory));
+        self.queue_retire_epoch(crate::state::TimelineEpoch::gfx_only(retire_timeline), accel, buffer, memory);
     }
 
-    /// Destroys all retired acceleration structures whose timeline value has completed.
+    /// Queues an ad-hoc/per-frame acceleration structure (e.g. superseded TLAS or dynamic BLAS)
+    /// for destruction once `completed` reaches `retire_epoch` (`#264`).
+    pub(crate) fn queue_retire_epoch(
+        &mut self,
+        retire_epoch: crate::state::TimelineEpoch,
+        accel: vk::AccelerationStructureKHR,
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+    ) {
+        self.retired.push((retire_epoch, accel, buffer, memory));
+    }
+
+    /// Destroys all retired acceleration structures whose `(gfx, comp)` timeline epoch has completed.
     ///
     /// # Safety
-    /// Caller must ensure `completed_timeline` has genuinely completed on the GPU queue owning `dev`.
-    pub unsafe fn destroy_retired(
+    /// Caller must ensure both timelines in `completed` have genuinely completed on the GPU.
+    pub(crate) unsafe fn destroy_retired(
         &mut self,
         dev: &ash::Device,
         accel_fn: &ash::khr::acceleration_structure::Device,
-        completed_timeline: u64,
+        completed: crate::state::TimelineEpoch,
     ) {
         let mut remaining = Vec::new();
         for item in self.retired.drain(..) {
-            if item.0 <= completed_timeline {
+            if item.0.is_reached(completed) {
                 unsafe {
                     if item.1 != vk::AccelerationStructureKHR::null() {
                         accel_fn.destroy_acceleration_structure(item.1, None);
@@ -632,7 +643,7 @@ impl RtasPool {
             }
         }
         unsafe { self.live.destroy_all(dev, accel_fn) };
-        unsafe { self.destroy_retired(dev, accel_fn, u64::MAX) };
+        unsafe { self.destroy_retired(dev, accel_fn, crate::state::TimelineEpoch::MAX) };
     }
 }
 
@@ -686,7 +697,7 @@ mod tests {
         assert_eq!(evicted[0].device_address, 0x1110);
         assert_eq!(pool.cached_blas_count(), 1);
         assert_eq!(pool.retired.len(), 1);
-        assert_eq!(pool.retired[0].0, 42);
+        assert_eq!(pool.retired[0].0, crate::state::TimelineEpoch::gfx_only(42));
         assert_eq!(pool.stats.blas_evictions, 1);
     }
 

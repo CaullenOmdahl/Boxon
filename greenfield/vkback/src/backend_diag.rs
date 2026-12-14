@@ -435,6 +435,11 @@ impl VulkanBackend {
         self.timeline
     }
 
+    /// Live standalone: the timeline semaphore title `kind == 2` compute submits signal (`#264`).
+    pub fn compute_timeline(&self) -> vk::Semaphore {
+        self.compute_timeline
+    }
+
     /// Live: boxon-gpu-vk's decisions for pipeline `id` (`Call::PipelineBuilder`).
     pub fn set_builder(&mut self, id: u64, builder: bool) {
         if builder {
@@ -583,9 +588,12 @@ impl Drop for VulkanBackend {
             }
             self.d.free_buf(std::mem::replace(&mut self.desc.dbuf0, Buf { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut(), size: 0, addr: 0 }));
             if let Some(m) = &self.d.keep {
-                m.set_reader_timeline(vk::Semaphore::null()); m.set_async_reader_timeline(vk::Semaphore::null());
+                m.set_reader_timeline(vk::Semaphore::null());
+                m.set_async_reader_timeline(vk::Semaphore::null());
+                m.set_compute_reader_timeline(vk::Semaphore::null());
             }
             self.d.dev.destroy_semaphore(self.timeline, None);
+            self.d.dev.destroy_semaphore(self.compute_timeline, None);
             self.d.dev.destroy_pipeline(self.pipes.clamp.0, None);
             self.d.dev.destroy_pipeline_layout(self.pipes.clamp.1, None);
             for p in [self.res.runs.rows_pipe, self.res.runs.rows_multi_pipe] {

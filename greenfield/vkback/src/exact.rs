@@ -82,8 +82,8 @@ pub(crate) struct Homes {
     homes: HashMap<Key, Home>,
     slots: HashMap<u32, Key>,
     due: Vec<Key>,
-    /// Homes let go: (serial the timeline must pass, offset, span).
-    later: Vec<(u64, u64, u64)>,
+    /// Homes let go: (dual-timeline retirement epoch, offset, span) (`#264`).
+    later: Vec<(crate::state::TimelineEpoch, u64, u64)>,
 }
 
 impl Homes {
@@ -91,11 +91,11 @@ impl Homes {
     /// large, or no room). What the slot showed before is let go (`detach`).
     #[cfg(test)]
     pub(crate) fn attach(&mut self, index: u32, key: Key, serial: u64) -> Option<u64> {
-        self.attach_with_cap(index, key, serial, SIZE)
+        self.attach_with_cap(index, key, crate::state::TimelineEpoch::gfx_only(serial), SIZE)
     }
 
-    pub(crate) fn attach_with_cap(&mut self, index: u32, key: Key, serial: u64, cap: u64) -> Option<u64> {
-        self.detach(index, serial);
+    pub(crate) fn attach_with_cap(&mut self, index: u32, key: Key, epoch: crate::state::TimelineEpoch, cap: u64) -> Option<u64> {
+        self.detach(index, epoch);
         if !self.started {
             self.started = true;
             self.cap = cap.max(1);
@@ -116,9 +116,9 @@ impl Homes {
         Some(off)
     }
 
-    /// Slot `index` shows no home any more; a home no slot shows goes back once the timeline passes
-    /// `serial` (the batch that may still read it).
-    pub(crate) fn detach(&mut self, index: u32, serial: u64) {
+    /// Slot `index` shows no home any more; a home no slot shows goes back once both timelines
+    /// pass `epoch` (the batches that may still read it, `#264`).
+    pub(crate) fn detach(&mut self, index: u32, epoch: crate::state::TimelineEpoch) {
         let Some(key) = self.slots.remove(&index) else { return };
         let Some(h) = self.homes.get_mut(&key) else { return };
         h.refs -= 1;
@@ -126,7 +126,7 @@ impl Homes {
             let off = h.off;
             self.homes.remove(&key);
             self.due.retain(|k| *k != key);
-            self.later.push((serial, off, key.span()));
+            self.later.push((epoch, off, key.span()));
         }
     }
 
@@ -190,13 +190,13 @@ impl Homes {
         }
     }
 
-    /// The timeline passed `done`: homes let go before it are free again.
-    pub(crate) fn retire(&mut self, done: u64) {
-        if !self.later.iter().any(|l| l.0 <= done) {
+    /// Both timelines passed `done`: homes let go before it are free again (`#264`).
+    pub(crate) fn retire(&mut self, done: crate::state::TimelineEpoch) {
+        if !self.later.iter().any(|l| l.0.is_reached(done)) {
             return;
         }
         // In place, so `later` keeps its capacity (as `VulkanBackend::retire`'s list).
-        let passed: Vec<_> = self.later.extract_if(.., |l| l.0 <= done).collect();
+        let passed: Vec<_> = self.later.extract_if(.., |l| l.0.is_reached(done)).collect();
         for (_, off, span) in passed {
             crate::arena::give(&mut self.free, off, span);
         }
@@ -337,7 +337,8 @@ impl VulkanBackend {
                 }
             }
         }
-        let Some(off) = self.desc.exact.attach_with_cap(index, key, self.sync.serial + 1, pool_cap) else {
+        let ep = self.retire_epoch();
+        let Some(off) = self.desc.exact.attach_with_cap(index, key, ep, pool_cap) else {
             self.fail("buffer view not on 4 bytes without room for a copy (null)", || format!("{:#x} len {}", key.addr, key.len));
             return;
         };
@@ -493,8 +494,8 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(b % 256, 0);
         // Slot 1 lets go; slot 2 still shows it.
-        h.detach(1, 5);
-        h.retire(10);
+        h.detach(1, crate::state::TimelineEpoch::gfx_only(5));
+        h.retire(crate::state::TimelineEpoch::gfx_only(10));
         assert_eq!(h.attach(4, key(0x14fd1dd2, 294_914), 10), Some(a));
     }
 
@@ -507,10 +508,28 @@ mod tests {
         let _ = h.attach(4, key(0xe, MOST - 1024), 1).unwrap();
         // Full: slot 1 shows another view, its old home waits for serial 7.
         assert_eq!(h.attach(1, key(0x12, MOST), 7), None);
-        h.retire(6);
+        h.retire(crate::state::TimelineEpoch::gfx_only(6));
         assert_eq!(h.attach(5, key(0x16, MOST), 6), None);
-        h.retire(7);
+        h.retire(crate::state::TimelineEpoch::gfx_only(7));
         assert_eq!(h.attach(5, key(0x16, MOST), 7), Some(a));
+    }
+
+    #[test]
+    fn a_home_let_go_waits_for_both_gfx_and_compute_timelines_264() {
+        use crate::state::TimelineEpoch;
+        let mut h = Homes::default();
+        let a = h.attach_with_cap(1, key(0x2, MOST), TimelineEpoch::new(1, 0), SIZE).unwrap();
+        let _ = h.attach_with_cap(2, key(0x6, MOST), TimelineEpoch::new(1, 0), SIZE).unwrap();
+        let _ = h.attach_with_cap(3, key(0xa, MOST), TimelineEpoch::new(1, 0), SIZE).unwrap();
+        let _ = h.attach_with_cap(4, key(0xe, MOST - 1024), TimelineEpoch::new(1, 0), SIZE).unwrap();
+        // Detach slot 1 at (gfx=7, comp=3): must stay reserved until BOTH timelines reach it.
+        h.detach(1, TimelineEpoch::new(7, 3));
+        h.retire(TimelineEpoch::new(7, 2));
+        assert_eq!(h.attach_with_cap(5, key(0x16, MOST), TimelineEpoch::new(7, 2), SIZE), None);
+        h.retire(TimelineEpoch::new(6, 3));
+        assert_eq!(h.attach_with_cap(5, key(0x16, MOST), TimelineEpoch::new(6, 3), SIZE), None);
+        h.retire(TimelineEpoch::new(7, 3));
+        assert_eq!(h.attach_with_cap(5, key(0x16, MOST), TimelineEpoch::new(7, 3), SIZE), Some(a));
     }
 
     #[test]
@@ -529,8 +548,8 @@ mod tests {
         h.read(2);
         assert_eq!(h.take_due(8), vec![(key(0x2, 100), a)]);
         h.read(1);
-        h.detach(1, 2);
-        h.detach(2, 2);
+        h.detach(1, crate::state::TimelineEpoch::gfx_only(2));
+        h.detach(2, crate::state::TimelineEpoch::gfx_only(2));
         assert!(h.take_due(9).is_empty());
         assert!(h.is_empty());
     }

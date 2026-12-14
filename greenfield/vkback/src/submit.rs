@@ -131,8 +131,60 @@ impl VulkanBackend {
     /// value (`umem::Memory::reader_reserve`): recorded work that reaches a chunk's own memory
     /// (linear textures in place, the t255 copies) may still sit on the submission thread when the
     /// chunk's unbinding flush runs (umem binds.rs, devlost-3).
-    // INVARIANT (#264): one timeline, one queue: serials complete in order, and retirement, the
-    // arena and umem rely on it. Title work on a second queue needs a timeline of its own.
+    /// Compute timeline serial required before retiring resources that may be read by in-flight
+    /// title `kind == 2` compute submissions (`#264`). Returns `0` when `VKB_COMPUTE_QUEUE=0` or
+    /// no compute work has been recorded/submitted so retirement never blocks on an idle queue.
+    #[inline]
+    pub(crate) fn compute_retire_serial(&self) -> u64 {
+        if self.sync.compute_recording {
+            self.sync.compute_serial + 1
+        } else {
+            self.sync.compute_serial
+        }
+    }
+
+    /// Dual-timeline `(gfx, comp)` retirement epoch for resources detached during recording (`#264`).
+    #[inline]
+    pub(crate) fn retire_epoch(&self) -> crate::state::TimelineEpoch {
+        crate::state::TimelineEpoch::new(self.sync.serial + 1, self.compute_retire_serial())
+    }
+
+    /// Advances the title compute-queue timeline serial and notifies `SrvShadowCache` + `umem` (`#264`).
+    #[allow(dead_code)] // Wired to kind == 2 submission routing in #264 Phase 3.
+    pub(crate) fn bump_compute_serial(&mut self) {
+        self.sync.compute_serial += 1;
+        if let Some(sh) = &self.srvshadow {
+            sh.set_compute_serial(self.sync.compute_serial);
+        }
+        if let Some(m) = &self.d.keep {
+            m.compute_reader_reserve(self.sync.compute_serial + 1);
+        }
+    }
+
+    /// Records that graphics serial `gfx_serial` carries `take_setup()` work (image transitions,
+    /// fills, uploads, GPU-ordered descriptors) that subsequent title compute submissions must
+    /// wait on before reading (`#264`, `O5`).
+    #[inline]
+    pub(crate) fn record_setup_gfx_serial(&mut self, gfx_serial: u64) {
+        self.sync.last_setup_gfx_serial = self.sync.last_setup_gfx_serial.max(gfx_serial);
+    }
+
+    /// Returns `(self.timeline, gfx_serial)` if graphics setup work has been submitted since the
+    /// last compute submission synchronized with it (`#264`).
+    #[allow(dead_code)] // Consumed by kind == 2 compute submission routing in #264 Phase 3.
+    pub(crate) fn compute_setup_wait(&self) -> Option<(vk::Semaphore, u64)> {
+        (self.sync.last_setup_gfx_serial > self.sync.compute_synced_setup_gfx)
+            .then_some((self.timeline, self.sync.last_setup_gfx_serial))
+    }
+
+    /// Marks graphics setup work up through `gfx_serial` as synchronized on the compute queue (`#264`).
+    #[allow(dead_code)] // Consumed by kind == 2 compute submission routing in #264 Phase 3.
+    pub(crate) fn mark_compute_synced_setup(&mut self, gfx_serial: u64) {
+        self.sync.compute_synced_setup_gfx = self.sync.compute_synced_setup_gfx.max(gfx_serial);
+    }
+
+    // INVARIANT (#264): primary graphics timeline advances in order; title compute submissions use
+    // `bump_compute_serial` on `self.compute_timeline`, and shared retirement uses `TimelineEpoch`.
     pub(crate) fn bump_serial(&mut self) {
         self.sync.serial += 1;
         self.res.arena.set_serial(self.sync.serial);
@@ -169,7 +221,10 @@ impl VulkanBackend {
             self.pf("rec:  setup flush: flush_held (to the submission thread)", t0);
             self.vk.ledger.submitted(&cbs, self.sync.serial);
             self.sync.inflight.push((self.sync.serial, cbs));
-            self.sync.inflight_temps.push((self.sync.serial, temps));
+            self.sync.inflight_temps.push((crate::state::TimelineEpoch::gfx_only(self.sync.serial), temps));
+            // INVARIANT (#264): setup work runs on the graphics queue; record its serial so any
+            // subsequent title compute submission waits on `(self.timeline, last_setup_gfx_serial)`.
+            self.record_setup_gfx_serial(self.sync.serial);
             return;
         }
         let t0 = crate::tick::Tick::now();
@@ -190,12 +245,16 @@ impl VulkanBackend {
         }
         self.vk.ledger.submitted(&cbs, self.sync.serial);
         self.sync.inflight.push((self.sync.serial, cbs));
-        self.sync.inflight_temps.push((self.sync.serial, temps));
+        self.sync.inflight_temps.push((crate::state::TimelineEpoch::gfx_only(self.sync.serial), temps));
+        self.record_setup_gfx_serial(self.sync.serial);
     }
 
     /// Notes what the command-buffer ledger refused or found out of order (`cbpool.rs`, rule 5).
     pub(crate) fn cb_notes(&mut self) {
         for (kind, detail) in self.vk.ledger.take_bad() {
+            self.note(kind, || detail);
+        }
+        for (kind, detail) in self.vk.compute_ledger.take_bad() {
             self.note(kind, || detail);
         }
         for (kind, n, first) in crate::desccheck::take_notes() {
@@ -435,6 +494,40 @@ impl VulkanBackend {
             }
         }
     }
+
+    /// Waits for every submitted batch across graphics, title-compute, and async-fill timelines (`#264`).
+    pub(crate) fn wait_gpu(&mut self) {
+        if self.sync.serial == 0 && self.sync.compute_serial == 0 && self.sync.async_serial == 0 {
+            return;
+        }
+        let t0 = crate::tick::Tick::now();
+        self.wait_gpu_inner();
+        self.pf("wait: wait_gpu (timeline)", t0);
+    }
+
+    fn wait_gpu_inner(&mut self) {
+        self.flush_held();
+        self.drain_submits();
+        if self.sync.serial > 0 {
+            let (sems, vals) = ([self.timeline], [self.sync.serial]);
+            let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
+            if unsafe { self.d.dev.wait_semaphores(&info, u64::MAX) }.is_err() {
+                self.lost = true;
+            }
+        }
+        if self.sync.compute_serial > 0 {
+            let (sems, vals) = ([self.compute_timeline], [self.sync.compute_serial]);
+            let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
+            if unsafe { self.d.dev.wait_semaphores(&info, u64::MAX) }.is_err() {
+                self.lost = true;
+            }
+        }
+        if self.d.async_pool.is_some() && self.sync.async_serial > 0 {
+            let (s, v) = ([self.d.async_timeline], [self.sync.async_serial]);
+            unsafe { self.d.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), u64::MAX) }.ok();
+        }
+        self.retire();
+    }
 }
 
 /// Best-effort priority boost for time-critical submit/renderer worker threads (`MMCSS "Pro Audio"`
@@ -505,5 +598,20 @@ mod tests {
             let flattened: Vec<usize> = chunks.into_iter().flatten().copied().collect();
             assert_eq!(flattened, fills);
         }
+    }
+
+    #[test]
+    fn timeline_epoch_requires_both_gfx_and_compute_completion_264() {
+        use crate::state::TimelineEpoch;
+        // Graphics-only epoch (VKB_COMPUTE_QUEUE=0 / idle compute) reduces to gfx <= done.gfx.
+        let gfx_only = TimelineEpoch::gfx_only(5);
+        assert!(!gfx_only.is_reached(TimelineEpoch::new(4, 0)));
+        assert!(gfx_only.is_reached(TimelineEpoch::new(5, 0)));
+        // Dual-timeline epoch stays live until both graphics and compute reach their serials.
+        let dual = TimelineEpoch::new(5, 3);
+        assert!(!dual.is_reached(TimelineEpoch::new(5, 2)));
+        assert!(!dual.is_reached(TimelineEpoch::new(4, 3)));
+        assert!(dual.is_reached(TimelineEpoch::new(5, 3)));
+        assert!(dual.is_reached(TimelineEpoch::new(8, 4)));
     }
 }

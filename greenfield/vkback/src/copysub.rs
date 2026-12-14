@@ -148,7 +148,7 @@ impl VulkanBackend {
             }
         }
         self.note("depth-colour copy through a buffer", || format!("{:?} -> {:?} {}x{}x{}", region.src_subresource.aspect_mask, region.dst_subresource.aspect_mask, e.width, e.height, e.depth));
-        self.sync.inflight_temps.push((self.sync.serial + 1, vec![buf]));
+        let ep = self.retire_epoch(); self.sync.inflight_temps.push((ep, vec![buf]));
     }
 }
 
