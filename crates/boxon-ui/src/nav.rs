@@ -69,6 +69,8 @@ pub struct FocusNode {
     pub is_selector: bool,
     /// Confirm starts a 600 ms hold instead of activating immediately.
     pub hold: bool,
+    /// Confirm focuses the underlying `TextInput` for text entry (#375).
+    pub is_field: bool,
     /// Focusable (so its disabled reason can be read) but never activates.
     pub disabled: bool,
 }
@@ -101,6 +103,7 @@ impl FocusNode {
             actions,
             is_selector: kind == NodeKind::Selector,
             hold: kind == NodeKind::Hold,
+            is_field: kind == NodeKind::Field,
             disabled: kind == NodeKind::Disabled,
         }
     }

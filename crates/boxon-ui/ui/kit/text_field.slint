@@ -36,6 +36,15 @@ export component TextField inherits Rectangle {
         font-size: Scale.t-body;
     }
 
+    // INVARIANT (#375): Nav Confirm on a `NodeKind.field` bumps `Focus.edit-seq` with
+    // `Focus.edit-target == root.node-id` so keyboard/gamepad users can enter and edit text.
+    property <int> edit-seq: Focus.edit-seq;
+    changed edit-seq => {
+        if (root.active && Focus.edit-target == root.node-id) {
+            input.focus();
+        }
+    }
+
     input := TextInput {
         x: Scale.u * 3;
         y: Scale.u * 2;
@@ -50,7 +59,17 @@ export component TextField inherits Rectangle {
         changed has-focus => {
             if (self.has-focus) {
                 Focus.current = root.node-id;
-                Focus.pointer-focus(root.node-id);
+                Focus.editing-field = root.node-id;
+                if (Focus.edit-target != root.node-id) {
+                    Focus.pointer-focus(root.node-id);
+                }
+            } else {
+                if (Focus.editing-field == root.node-id) {
+                    Focus.editing-field = "";
+                }
+                if (Focus.edit-target == root.node-id) {
+                    Focus.edit-target = "";
+                }
             }
         }
     }

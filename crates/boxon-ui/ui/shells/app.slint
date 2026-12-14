@@ -27,10 +27,23 @@ export component BoxonApp inherits Window {
     preferred-width: 960px;
     preferred-height: 600px;
     background: Surface.ground;
+    // INVARIANT (#375): Forward initial window focus to the root FocusScope so the first key
+    // press after launch reaches `AppState.key-pressed` without requiring Tab or a pointer click.
+    forward-focus: keys;
+
+    public function refocus() {
+        keys.focus();
+    }
 
     property <bool> sheet-closed: AppState.sheet == SheetKind.none;
+    property <SheetKind> active-sheet: AppState.sheet;
+    changed active-sheet => {
+        Focus.editing-field = "";
+        Focus.edit-target = "";
+        keys.focus();
+    }
 
-    FocusScope {
+    keys := FocusScope {
         width: 100%;
         height: 100%;
 
