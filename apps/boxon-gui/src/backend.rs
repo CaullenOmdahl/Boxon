@@ -63,6 +63,9 @@ pub struct BootstrapPayload {
     pub launch_status: LaunchStatusDto,
     pub warm_progress: WarmProgress,
     pub resolved_cache_dir: String,
+    /// Per-user diagnostic log directory (`live_log_dir()`, e.g. `$XDG_RUNTIME_DIR/boxon` or
+    /// `/tmp/boxon-<uid>`), surfaced in the UI so labels never hardcode `/tmp/vkback-live` (#321).
+    pub live_log_dir: String,
     pub os_arch: String,
 }
 
@@ -267,6 +270,7 @@ pub fn get_bootstrap(state: State<'_, AppState>) -> BootstrapPayload {
         .unwrap_or_else(|e| e.into_inner())
         .snapshot();
     let resolved_cache_dir = resolve_cache_dir(&cfg.cache_dir).display().to_string();
+    let live_log_dir = live_log_dir().display().to_string();
     BootstrapPayload {
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
         config: cfg,
@@ -275,6 +279,7 @@ pub fn get_bootstrap(state: State<'_, AppState>) -> BootstrapPayload {
         launch_status: LaunchStatusDto::from(&launch),
         warm_progress: warm,
         resolved_cache_dir,
+        live_log_dir,
         os_arch: format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
     }
 }
