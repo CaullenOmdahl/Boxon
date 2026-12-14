@@ -14,7 +14,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use boxon_formats::overlay_shm::{DEFAULT_UI_NITS, OverlayShm, nav as shm_nav};
+use boxon_formats::overlay_shm::{DEFAULT_UI_NITS, OverlayFrameMeta, OverlayRead, OverlayShm, nav as shm_nav};
 
 /// Premultiplied RGBA8 external overlay panel geometry and HDR/dimming metadata.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -135,8 +135,166 @@ fn read_panel_from(s: &OverlayShm, dst: &mut Vec<u32>) -> Option<OverlayPanel> {
 }
 
 /// Reads the latest consistent premultiplied RGBA8 overlay panel into `dst` without blocking.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn read_panel(dst: &mut Vec<u32>) -> Option<OverlayPanel> {
     read_panel_from(shm()?, dst)
+}
+
+/// Presenter-owned cache of the last consistent external overlay panel (#395).
+///
+/// Retains the last consistent frame across `OverlayRead::Busy` (in-progress SHM writes during
+/// animations), avoids SHM pixel copies on `OverlayRead::Unchanged`, and invalidates stale frames
+/// across `open_epoch` transitions on reopen.
+pub struct PanelCache {
+    cached: Option<OverlayPanel>,
+    cached_seq: u32,
+    cached_epoch: u32,
+    cached_extent: (u32, u32),
+    pixels: Vec<u32>,
+    staging: Vec<u32>,
+}
+
+impl Default for PanelCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PanelCache {
+    pub const fn new() -> Self {
+        Self {
+            cached: None,
+            cached_seq: 0,
+            cached_epoch: 0,
+            cached_extent: (0, 0),
+            pixels: Vec::new(),
+            staging: Vec::new(),
+        }
+    }
+
+    /// Clears the cached panel when the overlay closes, retaining backing `Vec` allocations.
+    pub fn reset(&mut self) {
+        self.cached = None;
+        self.cached_seq = 0;
+        self.pixels.clear();
+    }
+
+    /// Returns the cropped pixel slice corresponding to the last `Some` returned by [`Self::poll`].
+    pub fn cached_pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    /// Polls the active SHM for the current swapchain extent `(ew, eh)`.
+    ///
+    /// Returns `(panel, cropped_pixels, seq)` where `seq` uniquely identifies the pixel contents
+    /// for `(ew, eh)` so the presenter can also skip redundant GPU buffer uploads.
+    pub fn poll(&mut self, ew: u32, eh: u32) -> Option<(OverlayPanel, &[u32], u32)> {
+        self.poll_from(shm()?, ew, eh)
+    }
+
+    fn poll_from(
+        &mut self,
+        s: &OverlayShm,
+        ew: u32,
+        eh: u32,
+    ) -> Option<(OverlayPanel, &[u32], u32)> {
+        let cur_epoch = s.open_epoch();
+        if self.cached_epoch != cur_epoch {
+            self.reset();
+            self.cached_epoch = cur_epoch;
+        }
+        let query_seq = if self.cached.is_some() && self.cached_extent == (ew, eh) {
+            self.cached_seq
+        } else {
+            0
+        };
+        let read = s.read_frame_if_changed(query_seq, &mut self.staging);
+        self.apply_read(read, ew, eh)
+    }
+
+    fn apply_read(
+        &mut self,
+        read: OverlayRead,
+        ew: u32,
+        eh: u32,
+    ) -> Option<(OverlayPanel, &[u32], u32)> {
+        match read {
+            OverlayRead::Updated(meta) => {
+                if let Some(panel) = crop_meta_into(meta, ew, eh, &self.staging, &mut self.pixels) {
+                    self.cached = Some(panel);
+                    self.cached_seq = meta.seq;
+                    self.cached_extent = (ew, eh);
+                    Some((panel, &self.pixels, self.cached_seq))
+                } else {
+                    self.reset();
+                    None
+                }
+            }
+            // INVARIANT (#395): Retain the last consistent frame on `Busy` (concurrent SHM write)
+            // and `Unchanged` (identical `frame_seq`) so animations never blink off and steady
+            // frames incur zero SHM pixel copies.
+            OverlayRead::Unchanged | OverlayRead::Busy => {
+                self.cached
+                    .map(|p| (p, self.pixels.as_slice(), self.cached_seq))
+            }
+            OverlayRead::Empty => {
+                self.reset();
+                None
+            }
+        }
+    }
+}
+
+fn crop_meta_into(
+    meta: OverlayFrameMeta,
+    ew: u32,
+    eh: u32,
+    src: &[u32],
+    dst: &mut Vec<u32>,
+) -> Option<OverlayPanel> {
+    if meta.w == 0 || meta.h == 0 || ew == 0 || eh == 0 {
+        return None;
+    }
+    let x = meta.x.min(ew - 1);
+    let y = meta.y.min(eh - 1);
+    let pw = meta.w.min(ew - x);
+    let ph = meta.h.min(eh - y);
+    if pw == 0 || ph == 0 {
+        return None;
+    }
+    let need_src = (meta.w as usize).checked_mul(meta.h as usize)?;
+    if src.len() < need_src {
+        return None;
+    }
+    let out_len = (pw as usize).checked_mul(ph as usize)?;
+    dst.clear();
+    dst.reserve(out_len);
+    if pw == meta.w {
+        dst.extend_from_slice(&src[..out_len]);
+    } else {
+        for row in 0..ph as usize {
+            let row_start = row * meta.w as usize;
+            dst.extend_from_slice(&src[row_start..row_start + pw as usize]);
+        }
+    }
+    let game_dim = if meta.game_dim.is_finite() {
+        meta.game_dim.clamp(0.0, 1.0)
+    } else {
+        0.40
+    };
+    let ui_nits = if meta.ui_nits.is_finite() {
+        meta.ui_nits.clamp(40.0, 1000.0)
+    } else {
+        DEFAULT_UI_NITS
+    };
+    Some(OverlayPanel {
+        x,
+        y,
+        w: pw,
+        h: ph,
+        game_dim,
+        ui_nits,
+    })
 }
 
 fn compositor_params_from(s: &OverlayShm, menu_open: bool) -> (f32, f32) {
@@ -220,6 +378,63 @@ mod tests {
         assert!((panel.game_dim - 0.25).abs() < 1e-6);
         assert!((panel.ui_nits - 250.0).abs() < 1e-6);
         assert_eq!(dst, px);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_cache_retains_last_frame_on_busy_and_skips_copy_on_unchanged_395() {
+        static SEQ: AtomicU32 = AtomicU32::new(100);
+        let dir = std::env::temp_dir().join(format!(
+            "vkback-ext-overlay-cache-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("overlay.shm");
+
+        let host = OverlayShm::create(&path).unwrap();
+        let guest = OverlayShm::open(&path).unwrap();
+        let mut cache = PanelCache::new();
+
+        // First open: frame 1 is read and cached.
+        guest.set_open(true);
+        let px1 = vec![0xFF11_2233u32; 16 * 8];
+        assert!(host.write_frame(20, 10, 16, 8, 0.25, 250.0, &px1));
+        let (p1, out1, seq1) = cache.poll_from(&guest, 1280, 720).expect("initial frame");
+        assert_eq!((p1.x, p1.y, p1.w, p1.h), (20, 10, 16, 8));
+        assert_eq!(out1, px1.as_slice());
+
+        // Unchanged seq must not touch staging buffer (zero copy).
+        cache.staging.fill(0xCAFE_BABE);
+        let (p_same, out_same, seq_same) =
+            cache.poll_from(&guest, 1280, 720).expect("cached unchanged frame");
+        assert_eq!(seq_same, seq1);
+        assert_eq!(p_same, p1);
+        assert_eq!(out_same, px1.as_slice());
+        assert!(cache.staging.iter().all(|&w| w == 0xCAFE_BABE));
+
+        // Concurrent write (OverlayRead::Busy) retains the previous frame instead of returning None.
+        let (p_busy, out_busy, seq_busy) = cache
+            .apply_read(OverlayRead::Busy, 1280, 720)
+            .expect("busy must retain previous frame");
+        assert_eq!(seq_busy, seq1);
+        assert_eq!(p_busy, p1);
+        assert_eq!(out_busy, px1.as_slice());
+
+        // Close + reopen bumps open_epoch: stale frame from prior open must NOT be returned.
+        guest.set_open(false);
+        guest.set_open(true);
+        assert!(cache.poll_from(&guest, 1280, 720).is_none());
+
+        // Fresh frame rendered for the new open epoch is returned.
+        let px2 = vec![0xFF44_5566u32; 8 * 4];
+        assert!(host.write_frame(30, 15, 8, 4, 0.4, 203.0, &px2));
+        let (p2, out2, seq2) = cache.poll_from(&guest, 1280, 720).expect("fresh reopen frame");
+        assert!(seq2 > seq1);
+        assert_eq!((p2.x, p2.y, p2.w, p2.h), (30, 15, 8, 4));
+        assert_eq!(out2, px2.as_slice());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

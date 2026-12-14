@@ -54,6 +54,9 @@ impl Presenter {
                 held: None,
                 held_full: false,
                 panel: None,
+                ext_menu_panel: None,
+                ext_menu_uploaded_seq: 0,
+                ext_menu_uploaded_extent: (0, 0),
                 blend: None,
                 scale: None,
                 hdr_capable: scale_ok,
@@ -95,6 +98,7 @@ impl Presenter {
                 hud_last_extent: (0, 0),
                 hud_cached_rect: None,
                 menu_scratch: Vec::new(),
+                ext_panel_cache: super::ext_overlay::PanelCache::new(),
                 pacer: super::pacer::FramePacer::default(),
                 present_wait_fn: (d.present_wait && crate::envc!("VKB_PRESENT_WAIT").map_or(true, |v| v != "0"))
                     .then(|| ash::khr::present_wait::Device::new(&d.instance, &d.dev)),
@@ -145,6 +149,9 @@ impl Presenter {
                     in_flight: false,
                     pending: None,
                     panel: None,
+                    ext_menu_panel: None,
+                    ext_menu_uploaded_seq: 0,
+                    ext_menu_uploaded_extent: (0, 0),
                     scale: sc,
                     scale_used: false,
                 });
@@ -464,12 +471,20 @@ impl Drop for Presenter {
                     self.dev.destroy_buffer(b.buf, None);
                     self.dev.free_memory(b.mem, None);
                 }
+                if let Some(b) = slot.ext_menu_panel {
+                    self.dev.destroy_buffer(b.buf, None);
+                    self.dev.free_memory(b.mem, None);
+                }
             }
             if self.pool != vk::CommandPool::null() {
                 // Its command buffers with it.
                 self.dev.destroy_command_pool(self.pool, None);
             }
             if let Some(b) = self.panel.take() {
+                self.dev.destroy_buffer(b.buf, None);
+                self.dev.free_memory(b.mem, None);
+            }
+            if let Some(b) = self.ext_menu_panel.take() {
                 self.dev.destroy_buffer(b.buf, None);
                 self.dev.free_memory(b.mem, None);
             }

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU32, Ordering, fence};
 /// Shared-memory header magic (`BXOVSHM1`).
 pub const OVERLAY_SHM_MAGIC: [u8; 8] = *b"BXOVSHM1";
 /// Wire contract version.
-pub const OVERLAY_SHM_VERSION: u32 = 1;
+pub const OVERLAY_SHM_VERSION: u32 = 2;
 /// Navigation ring capacity (must remain a power of two).
 pub const NAV_RING_CAP: usize = 32;
 /// Maximum pixel count held in the overlay buffer (fits a 40%-width sheet at 4K: 1536x2160, up to 1920x2160).
@@ -49,10 +49,15 @@ pub struct OverlayShmHeader {
     pub magic: [u8; 8],
     pub version: u32,
     pub open: AtomicU32,
+    /// Monotonic epoch incremented whenever `open` transitions `true -> false` (#395), so a
+    /// reopened Quick Menu ignores frames left over from the previous open session.
+    pub open_epoch: AtomicU32,
     pub host_width: AtomicU32,
     pub host_height: AtomicU32,
     pub hdr_active: AtomicU32,
     pub frame_seq: AtomicU32,
+    /// `open_epoch` value for which the current pixel buffer was rendered (#395).
+    pub frame_epoch: AtomicU32,
     pub rect_x: AtomicU32,
     pub rect_y: AtomicU32,
     pub rect_w: AtomicU32,
@@ -81,6 +86,20 @@ pub struct OverlayFrameMeta {
     pub game_dim: f32,
     pub ui_nits: f32,
     pub seq: u32,
+}
+
+/// Outcome of a non-blocking seqlock read via [`OverlayShm::read_frame_if_changed`] (#395).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OverlayRead {
+    /// A newer consistent frame for the current `open_epoch` was copied into `dst`.
+    Updated(OverlayFrameMeta),
+    /// The SHM frame matches `last_seq` and `open_epoch`; no pixels were copied.
+    Unchanged,
+    /// A concurrent write is in progress (`frame_seq` is odd or changed mid-read);
+    /// callers should retain their previously cached frame instead of clearing the panel.
+    Busy,
+    /// No frame has been published yet for the current `open_epoch`.
+    Empty,
 }
 
 /// Read-write shared-memory mapping of the overlay header and pixel buffer.
@@ -121,10 +140,12 @@ impl OverlayShm {
             hdr.magic = OVERLAY_SHM_MAGIC;
             hdr.version = OVERLAY_SHM_VERSION;
             hdr.open = AtomicU32::new(0);
+            hdr.open_epoch = AtomicU32::new(0);
             hdr.host_width = AtomicU32::new(1920);
             hdr.host_height = AtomicU32::new(1080);
             hdr.hdr_active = AtomicU32::new(0);
             hdr.frame_seq = AtomicU32::new(0);
+            hdr.frame_epoch = AtomicU32::new(0);
             hdr.rect_x = AtomicU32::new(0);
             hdr.rect_y = AtomicU32::new(0);
             hdr.rect_w = AtomicU32::new(0);
@@ -264,8 +285,23 @@ impl OverlayShm {
     }
 
     /// Sets the overlay open state (`vkback` <-> launcher synchronization).
+    ///
+    /// Transitions from `open = true` to `open = false` advance [`Self::open_epoch`] so a
+    /// subsequent reopen ignores any frame rendered during the previous open session (#395).
     pub fn set_open(&self, open: bool) {
-        self.header().open.store(u32::from(open), Ordering::Release);
+        let next = u32::from(open);
+        let prev = self.header().open.swap(next, Ordering::AcqRel);
+        // INVARIANT (#395): Bump `open_epoch` on close (true -> false) rather than open so
+        // pre-populated snapshots written before `set_open(true)` remain valid while stale
+        // frames from a prior open session are always rejected on reopen.
+        if prev != 0 && next == 0 {
+            self.header().open_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Returns the current open-session epoch (incremented on each `true -> false` close).
+    pub fn open_epoch(&self) -> u32 {
+        self.header().open_epoch.load(Ordering::Acquire)
     }
 
     /// Publishes current host swapchain dimensions and HDR10 status from `vkback`.
@@ -336,7 +372,8 @@ impl OverlayShm {
         out
     }
 
-    /// Writes a new overlay panel bitmap + compositing metadata guarded by `frame_seq`.
+    /// Writes a new overlay panel bitmap + compositing metadata guarded by `frame_seq` for the
+    /// current [`Self::open_epoch`].
     ///
     /// Returns `false` if `(w * h)` exceeds [`MAX_OVERLAY_PIXELS`] or `pixels.len()`.
     #[allow(clippy::too_many_arguments)]
@@ -350,6 +387,24 @@ impl OverlayShm {
         ui_nits: f32,
         pixels: &[u32],
     ) -> bool {
+        let epoch = self.open_epoch();
+        self.write_frame_for_epoch(x, y, w, h, game_dim, ui_nits, pixels, epoch)
+    }
+
+    /// Writes a new overlay panel bitmap tagged with `epoch` (captured before rendering so a
+    /// frame finished after a close cannot leak into the next open session) (#395).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_frame_for_epoch(
+        &self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        game_dim: f32,
+        ui_nits: f32,
+        pixels: &[u32],
+        epoch: u32,
+    ) -> bool {
         let Some(need) = (w as usize).checked_mul(h as usize) else {
             return false;
         };
@@ -362,6 +417,7 @@ impl OverlayShm {
         hdr.frame_seq.store(odd, Ordering::Release);
         fence(Ordering::Release);
 
+        hdr.frame_epoch.store(epoch, Ordering::Relaxed);
         hdr.rect_x.store(x, Ordering::Relaxed);
         hdr.rect_y.store(y, Ordering::Relaxed);
         hdr.rect_w.store(w, Ordering::Relaxed);
@@ -379,15 +435,40 @@ impl OverlayShm {
         true
     }
 
-    /// Reads the current overlay panel into `dst` without blocking.
+    /// Non-blocking seqlock read that distinguishes unchanged, in-progress, and stale-epoch
+    /// frames (#395).
     ///
-    /// Returns `None` if no frame has been written yet or a concurrent write is mid-copy.
-    pub fn read_frame_into(&self, dst: &mut Vec<u32>) -> Option<OverlayFrameMeta> {
+    /// - Returns [`OverlayRead::Unchanged`] without touching `dst` when `last_seq != 0` matches
+    ///   the current consistent `frame_seq` for the active `open_epoch`.
+    /// - Returns [`OverlayRead::Busy`] when a concurrent write is in progress; `dst` may contain
+    ///   partial scratch bytes on `Busy`, so callers retaining a previous frame should pass a
+    ///   staging buffer and swap only on [`OverlayRead::Updated`].
+    /// - Returns [`OverlayRead::Empty`] when no frame exists for the current `open_epoch`.
+    pub fn read_frame_if_changed(&self, last_seq: u32, dst: &mut Vec<u32>) -> OverlayRead {
         let hdr = self.header();
+        let cur_epoch = hdr.open_epoch.load(Ordering::Acquire);
         for _ in 0..4 {
             let seq1 = hdr.frame_seq.load(Ordering::Acquire);
-            if seq1 == 0 || (seq1 & 1) != 0 {
+            if seq1 == 0 {
+                return OverlayRead::Empty;
+            }
+            if (seq1 & 1) != 0 {
                 std::hint::spin_loop();
+                continue;
+            }
+            let frame_epoch = hdr.frame_epoch.load(Ordering::Relaxed);
+            if frame_epoch != cur_epoch {
+                fence(Ordering::Acquire);
+                if hdr.frame_seq.load(Ordering::Acquire) == seq1 {
+                    return OverlayRead::Empty;
+                }
+                continue;
+            }
+            if last_seq != 0 && seq1 == last_seq {
+                fence(Ordering::Acquire);
+                if hdr.frame_seq.load(Ordering::Acquire) == seq1 {
+                    return OverlayRead::Unchanged;
+                }
                 continue;
             }
             let x = hdr.rect_x.load(Ordering::Relaxed);
@@ -396,9 +477,11 @@ impl OverlayShm {
             let h = hdr.rect_h.load(Ordering::Relaxed);
             let game_dim = f32::from_bits(hdr.game_dim_bits.load(Ordering::Relaxed));
             let ui_nits = f32::from_bits(hdr.ui_nits_bits.load(Ordering::Relaxed));
-            let need = (w as usize).checked_mul(h as usize)?;
+            let Some(need) = (w as usize).checked_mul(h as usize) else {
+                return OverlayRead::Empty;
+            };
             if need > MAX_OVERLAY_PIXELS {
-                return None;
+                return OverlayRead::Empty;
             }
             dst.resize(need, 0);
             let src = self.pixel_atoms();
@@ -408,7 +491,7 @@ impl OverlayShm {
             fence(Ordering::Acquire);
             let seq2 = hdr.frame_seq.load(Ordering::Acquire);
             if seq1 == seq2 {
-                return Some(OverlayFrameMeta {
+                return OverlayRead::Updated(OverlayFrameMeta {
                     x,
                     y,
                     w,
@@ -419,7 +502,18 @@ impl OverlayShm {
                 });
             }
         }
-        None
+        OverlayRead::Busy
+    }
+
+    /// Reads the current overlay panel into `dst` without blocking.
+    ///
+    /// Returns `None` if no frame has been written yet for the active open epoch or a concurrent
+    /// write is mid-copy.
+    pub fn read_frame_into(&self, dst: &mut Vec<u32>) -> Option<OverlayFrameMeta> {
+        match self.read_frame_if_changed(0, dst) {
+            OverlayRead::Updated(meta) => Some(meta),
+            OverlayRead::Unchanged | OverlayRead::Busy | OverlayRead::Empty => None,
+        }
     }
 
     /// Returns the latest `(game_dim, ui_nits)` metadata without copying pixel data.
@@ -540,5 +634,68 @@ mod tests {
         let ok_path = dir.path().join("good.shm");
         let host = OverlayShm::create(&ok_path).unwrap();
         assert!(!host.write_frame(0, 0, 4000, 3000, 0.4, 203.0, &[]));
+    }
+
+    #[test]
+    fn read_frame_if_changed_reports_unchanged_busy_and_stale_epoch_395() {
+        let dir = TempDir::new("epoch-busy");
+        let path = dir.path().join("overlay.shm");
+
+        let host = OverlayShm::create(&path).unwrap();
+        let guest = OverlayShm::open(&path).unwrap();
+        let mut scratch = Vec::new();
+
+        // Empty before any frame is written.
+        assert_eq!(guest.read_frame_if_changed(0, &mut scratch), OverlayRead::Empty);
+
+        // First open: frame written and read.
+        guest.set_open(true);
+        let px1 = vec![0xFF01_0203u32; 4 * 4];
+        assert!(host.write_frame(10, 20, 4, 4, 0.4, 203.0, &px1));
+        let meta1 = match guest.read_frame_if_changed(0, &mut scratch) {
+            OverlayRead::Updated(m) => m,
+            other => panic!("expected Updated, got {other:?}"),
+        };
+        assert_eq!(scratch, px1);
+
+        // Unchanged seq must not touch dst (zero copy).
+        scratch.fill(0xDEAD_BEEF);
+        assert_eq!(
+            guest.read_frame_if_changed(meta1.seq, &mut scratch),
+            OverlayRead::Unchanged
+        );
+        assert!(scratch.iter().all(|&w| w == 0xDEAD_BEEF));
+
+        // Simulate a concurrent write in progress (odd frame_seq) -> Busy, not Empty.
+        let prev_seq = host.header().frame_seq.load(Ordering::Acquire);
+        host.header()
+            .frame_seq
+            .store(prev_seq.wrapping_add(1) | 1, Ordering::Release);
+        assert_eq!(
+            guest.read_frame_if_changed(meta1.seq, &mut scratch),
+            OverlayRead::Busy
+        );
+        // Restore even seq.
+        host.header().frame_seq.store(prev_seq, Ordering::Release);
+
+        // Closing advances open_epoch; reopening must ignore the previous open's frame.
+        guest.set_open(false);
+        guest.set_open(true);
+        assert_eq!(guest.open_epoch(), 1);
+        assert_eq!(guest.read_frame_if_changed(0, &mut scratch), OverlayRead::Empty);
+        assert_eq!(
+            guest.read_frame_if_changed(meta1.seq, &mut scratch),
+            OverlayRead::Empty
+        );
+
+        // A frame rendered for the new epoch is accepted.
+        let px2 = vec![0xFFAA_BBCCu32; 4 * 4];
+        assert!(host.write_frame(12, 24, 4, 4, 0.4, 203.0, &px2));
+        let meta2 = match guest.read_frame_if_changed(0, &mut scratch) {
+            OverlayRead::Updated(m) => m,
+            other => panic!("expected Updated for new epoch, got {other:?}"),
+        };
+        assert!(meta2.seq > meta1.seq);
+        assert_eq!(scratch, px2);
     }
 }
