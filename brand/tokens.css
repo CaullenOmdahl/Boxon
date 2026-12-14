@@ -5,6 +5,7 @@
   --ground: #0b0d12;
   --panel: #14171f;
   --well: #0b0d12;
+  --control-fill: #171d29;
   --line: #262c3a;
   --line-control: #5b6579;
   --ink: #f6f8fa;
@@ -21,6 +22,9 @@
   --status-ok: #4ade80;
   --status-fault: #fb7185;
   --focus: #f59e0b;
+  --scrim: #0b0d12b8;
+  --panel-overlay: #14171ff0;
+  --panel-overlay-hdr: #14171ff7;
 }
 
 [data-theme="light"] {
@@ -28,6 +32,7 @@
   --ground: #f3f5f8;
   --panel: #ffffff;
   --well: #eceff4;
+  --control-fill: #ffffff;
   --line: #d5dae3;
   --line-control: #7a8599;
   --ink: #0b0d12;
@@ -42,6 +47,7 @@
   --status-ok: #15803d;
   --status-fault: #be123c;
   --focus: #b45309;
+  --scrim: #0b0d1266;
 }
 
 @media (prefers-color-scheme: light) {
@@ -50,6 +56,7 @@
     --ground: #f3f5f8;
     --panel: #ffffff;
     --well: #eceff4;
+    --control-fill: #ffffff;
     --line: #d5dae3;
     --line-control: #7a8599;
     --ink: #0b0d12;
@@ -64,6 +71,7 @@
     --status-ok: #15803d;
     --status-fault: #be123c;
     --focus: #b45309;
+    --scrim: #0b0d1266;
   }
 }
 
@@ -83,6 +91,24 @@
   --control-height: 44px;
   --bar-height: 28px;
   --band-height: 20px;
+  --focus-width: 2px;
+  --focus-offset: 2px;
+  --progress-height: 4px;
+  --hint-height: 36px;
+  --sheet-width: 420px;
+  --toast-width: 400px;
+  --tile-width: 224px;
+  --tile-height: 88px;
+  --shell-lean-scale: 1.75;
+  --safe-x: 24px;
+  --safe-y: 20px;
+  --safe-x-lean: 96px;
+  --safe-y-lean: 54px;
+  --sheet-share: 40%;
+  --overlay-reference-height: 1080px;
+  --overlay-dim-sdr: 0.40;
+  --overlay-dim-hdr: 0.25;
+  --overlay-ui-nits: 203;
   --font-display: "Barlow Condensed", "Arial Narrow", sans-serif;
   --font-sans: Inter, system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace;
@@ -103,6 +129,8 @@
 .label { font-family: var(--font-sans); font-size: 13px; line-height: 18px; font-weight: 500; }
 
 .caption { font-family: var(--font-sans); font-size: 12px; line-height: 16px; font-weight: 500; }
+
+.control { font-family: var(--font-sans); font-size: 15px; line-height: 20px; font-weight: 600; }
 
 .data { font-family: var(--font-mono); font-size: 13px; line-height: 18px; font-weight: 700; }
 

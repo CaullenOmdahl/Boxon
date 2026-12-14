@@ -49,7 +49,7 @@ def main():
             )
 
     root = []
-    for fam in ("spacing", "radius", "size"):
+    for fam in ("spacing", "radius", "size", "shell", "overlay"):
         for tok in t.get(fam, {}).get("tokens", []):
             root.append(f"  --{tok['name']}: {length(tok['value'])};")
     for key, stack in t["type"]["families"].items():
