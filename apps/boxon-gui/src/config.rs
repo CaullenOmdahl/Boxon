@@ -410,10 +410,32 @@ impl EffectiveConfig {
     }
 }
 
-/// Applies non-persistent per-launch overrides (Diagnostic / PortWatch modes) before writing `overlay.conf`.
+/// Applies per-title overrides (`eff`) and non-persistent per-launch overrides (Diagnostic /
+/// PortWatch modes) before writing `overlay.conf`.
+///
+/// INVARIANT (#320): Every per-title override field resolved into [`EffectiveConfig`] must be
+/// reflected in `overlay.conf` so `overlay.conf` never diverges from `LaunchPlan` env vars, and
+/// PortWatch modes normalize every benchmark-affecting knob deterministically.
 pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) -> GlobalConfig {
     let mut out = global.clone();
     out.backend = default_vulkan_backend();
+    out.console_profile = eff.console_profile.clone();
+    out.render_scale = eff.render_scale;
+    out.render_scale_auto = eff.render_scale_auto;
+    out.fps_limit = eff.fps_limit;
+    out.fps_title_native = eff.fps_title_native;
+    out.cache_dir = eff.cache_dir.clone();
+    out.data_dir = eff.data_dir.clone();
+    out.extra_args = eff.extra_args.clone();
+    out.upscaler = eff.upscaler.clone();
+    out.mip_drop = eff.mip_drop;
+    out.streaming_budget_mb = eff.streaming_budget_mb;
+    out.vrs_mode = eff.vrs_mode.clone();
+    out.trigger_haptics = eff.trigger_haptics.clone();
+    out.controller_lightbar = eff.controller_lightbar.clone();
+    out.present_filter = eff.present_filter.clone();
+    out.hdr_mode = eff.hdr_mode.clone();
+    out.hdr_peak_nits = eff.hdr_peak_nits;
     if eff.launch_mode.eq_ignore_ascii_case("diagnostic") {
         out.mini_hud = "detailed".to_owned();
     } else if eff.launch_mode.eq_ignore_ascii_case("portwatch_rt_on")
@@ -422,6 +444,13 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
         out.console_profile = "series-x".to_owned();
         out.output_resolution = "3840x2160".to_owned();
         out.render_scale = 0.67;
+        out.render_scale_auto = false;
+        out.present_mode = "immediate".to_owned();
+        out.upscaler = if eff.upscaler.eq_ignore_ascii_case("fsr") {
+            "fsr".to_owned()
+        } else {
+            "auto".to_owned()
+        };
         out.sharpen = 0.0;
         out.aniso = "off".to_owned();
         out.mip_drop = 0;
@@ -430,6 +459,10 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
         out.rt_enabled = eff.launch_mode.eq_ignore_ascii_case("portwatch_rt_on");
         // PortWatch measures the console's own shading (#214): VRS stays native.
         out.vrs_mode = "native".to_owned();
+        out.quad_sample_fades = true;
+        out.trigger_haptics = "medium".to_owned();
+        out.controller_lightbar = "dynamic".to_owned();
+        out.xdsp_reverb = true;
         // ... and the console's own present scaling (#216).
         out.present_filter = "scale".to_owned();
         // INVARIANT (#217): PortWatch captures stay deterministic 8-bit sRGB on every host.
@@ -1713,5 +1746,55 @@ mod tests {
         assert!(cfg.auto_check_updates);
         assert!(cfg.skipped_update_version.is_empty());
         assert!(cfg.telemetry_endpoint.is_empty());
+    }
+
+    #[test]
+    fn effective_overlay_config_applies_title_overrides_and_portwatch_locks() {
+        let global = GlobalConfig {
+            console_profile: "series-s".to_owned(),
+            render_scale: 0.67,
+            render_scale_auto: true,
+            fps_limit: 60,
+            fps_title_native: true,
+            present_mode: "fifo".to_owned(),
+            upscaler: "spatial".to_owned(),
+            quad_sample_fades: false,
+            trigger_haptics: "off".to_owned(),
+            controller_lightbar: "off".to_owned(),
+            xdsp_reverb: false,
+            ..GlobalConfig::default()
+        };
+        let ov = TitleOverrideConfig {
+            console_profile: Some("series-x".to_owned()),
+            render_scale: Some(0.85),
+            fps_limit: Some(120),
+            fps_title_native: Some(false),
+            cache_dir: Some("/tmp/title-cache".to_owned()),
+            ..TitleOverrideConfig::default()
+        };
+        let eff = EffectiveConfig::resolve(&global, Some(&ov));
+        let overlay = effective_overlay_config(&global, &eff);
+        assert_eq!(overlay.console_profile, "series-x");
+        assert!((overlay.render_scale - 0.85).abs() < 0.001);
+        assert!(!overlay.render_scale_auto);
+        assert_eq!(overlay.fps_limit, 120);
+        assert!(!overlay.fps_title_native);
+        assert_eq!(overlay.cache_dir, "/tmp/title-cache");
+
+        // PortWatch normalizes every benchmark-affecting knob deterministically.
+        let pw_global = GlobalConfig {
+            launch_mode: "portwatch_rt_on".to_owned(),
+            ..global
+        };
+        let pw_eff = EffectiveConfig::resolve(&pw_global, Some(&ov));
+        let pw_overlay = effective_overlay_config(&pw_global, &pw_eff);
+        assert_eq!(pw_overlay.console_profile, "series-x");
+        assert!(!pw_overlay.render_scale_auto);
+        assert_eq!(pw_overlay.present_mode, "immediate");
+        assert_eq!(pw_overlay.upscaler, "auto");
+        assert!(pw_overlay.quad_sample_fades);
+        assert_eq!(pw_overlay.trigger_haptics, "medium");
+        assert_eq!(pw_overlay.controller_lightbar, "dynamic");
+        assert!(pw_overlay.xdsp_reverb);
     }
 }

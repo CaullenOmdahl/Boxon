@@ -126,16 +126,34 @@ fn graphics_check(gpus: &[DetectedGpu]) -> SetupHealthCheck {
     }
 }
 
+/// Resolves the active GPU selector from `gpus`, honoring a non-empty user `preferred_gpu`
+/// selector or adapter name before falling back to the first usable adapter.
+///
+/// INVARIANT (#320): `detect_hardware` and `auto_tune_system` honor `cfg.gpu_selector` so
+/// multi-GPU hosts inspect and tune against the user-selected adapter rather than always GPU #1.
+pub fn resolve_selected_gpu(gpus: &[DetectedGpu], preferred_gpu: Option<&str>) -> Option<String> {
+    let pref = preferred_gpu.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(pref) = pref
+        && let Some(g) = gpus
+            .iter()
+            .find(|g| g.selector.eq_ignore_ascii_case(pref) || g.name.eq_ignore_ascii_case(pref))
+    {
+        return Some(g.selector.clone());
+    }
+    gpus.iter().find(|g| g.usable).map(|g| g.selector.clone())
+}
+
 /// Detects available graphics adapters and evaluates setup readiness without panicking.
 pub fn detect_hardware(
     runtime_override: Option<&Path>,
     wine_override: Option<&Path>,
     library_root: &Path,
     data_dir: &Path,
+    preferred_gpu: Option<&str>,
 ) -> HardwareReport {
     let runtime_res = RuntimeProbe::find_runtime(runtime_override, wine_override);
     let (gpus, hdr10) = query_gpus(runtime_res.as_ref().ok());
-    let selected_gpu = gpus.iter().find(|g| g.usable).map(|g| g.selector.clone());
+    let selected_gpu = resolve_selected_gpu(&gpus, preferred_gpu);
 
     let mut checks = Vec::new();
     checks.push(graphics_check(&gpus));
@@ -809,6 +827,7 @@ mod tests {
             None,
             &lib,
             &saves,
+            None,
         );
         assert!(!report.gpus.is_empty());
         assert_eq!(report.checks.len(), 4);
@@ -1024,11 +1043,57 @@ mod tests {
     #[test]
     fn runtime_health_hints_no_longer_point_at_the_legacy_toolchain() {
         let dir = tempfile::tempdir().unwrap();
-        let report = detect_hardware(Some(Path::new("/nonexistent/boxon")), None, dir.path(), dir.path());
+        let report = detect_hardware(
+            Some(Path::new("/nonexistent/boxon")),
+            None,
+            dir.path(),
+            dir.path(),
+            None,
+        );
         let rt = report.checks.iter().find(|c| c.id == "runtime").unwrap();
         assert!(!rt.ok);
         let text = format!("{} {}", rt.why, rt.steps.join(" "));
         assert!(!text.contains("build-boxon-vulkan"), "{text}");
         assert!(text.contains("Steam") && text.contains("dxil-probe") && text.contains("rect-gs"), "{text}");
+    }
+
+    #[test]
+    fn resolve_selected_gpu_honors_user_selector_before_first_usable() {
+        let gpus = vec![
+            DetectedGpu {
+                selector: "0000:01:00.0".to_owned(),
+                name: "Integrated GPU".to_owned(),
+                kind: "Integrated".to_owned(),
+                usable: true,
+                detail: String::new(),
+                vrs: None,
+                vram_mb: Some(2048),
+            },
+            DetectedGpu {
+                selector: "0000:0c:00.0".to_owned(),
+                name: "Discrete GPU".to_owned(),
+                kind: "Discrete".to_owned(),
+                usable: true,
+                detail: String::new(),
+                vrs: None,
+                vram_mb: Some(16384),
+            },
+        ];
+        assert_eq!(
+            resolve_selected_gpu(&gpus, None).as_deref(),
+            Some("0000:01:00.0")
+        );
+        assert_eq!(
+            resolve_selected_gpu(&gpus, Some("0000:0c:00.0")).as_deref(),
+            Some("0000:0c:00.0")
+        );
+        assert_eq!(
+            resolve_selected_gpu(&gpus, Some("discrete gpu")).as_deref(),
+            Some("0000:0c:00.0")
+        );
+        assert_eq!(
+            resolve_selected_gpu(&gpus, Some("missing-gpu")).as_deref(),
+            Some("0000:01:00.0")
+        );
     }
 }

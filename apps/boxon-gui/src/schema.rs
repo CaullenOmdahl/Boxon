@@ -60,6 +60,25 @@ impl TitleProfileDocument {
         }
     }
 
+    /// Validates the document schema version and every Tier 3 field value against its spec.
+    ///
+    /// INVARIANT (#320): All profile writes pass through `validate()` so unvalidated UI input can
+    /// never be persisted to TOML.
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != PROFILE_SCHEMA_VERSION {
+            bail!(
+                "unsupported profile schema_version {} (expected {})",
+                self.schema_version,
+                PROFILE_SCHEMA_VERSION
+            );
+        }
+        for field in &self.fields {
+            validate_field_value(&field.spec, &field.value)
+                .with_context(|| format!("invalid value for field {:?}", field.key))?;
+        }
+        Ok(())
+    }
+
     /// Validates and updates a Tier 3 field value by key.
     #[cfg(test)]
     pub fn set_field_value(&mut self, key: &str, raw_value: &str) -> Result<()> {
@@ -73,7 +92,6 @@ impl TitleProfileDocument {
 }
 
 /// Validates a string representation against `kind`.
-#[cfg(test)]
 pub fn validate_field_value(kind: &SchemaFieldKind, raw: &str) -> Result<()> {
     match kind {
         SchemaFieldKind::Bool => {
@@ -124,8 +142,9 @@ pub fn load_profile_doc(path: &Path) -> Result<TitleProfileDocument> {
     Ok(doc)
 }
 
-/// Atomically persists a [`TitleProfileDocument`] to TOML.
+/// Atomically persists a validated [`TitleProfileDocument`] to TOML.
 pub fn save_profile_doc(path: &Path, doc: &TitleProfileDocument) -> Result<()> {
+    doc.validate()?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -189,5 +208,18 @@ mod tests {
         assert_eq!(loaded, doc);
         assert_eq!(loaded.fields[1].value, "0.90");
         assert_eq!(loaded.fields[2].value, "high");
+
+        // INVARIANT (#320): save_profile_doc rejects invalid field values and bad schema_version
+        // before touching disk.
+        let mut bad_doc = doc.clone();
+        bad_doc.fields[1].value = "9.99".to_owned();
+        let bad_path = dir.path().join("bad-profile.toml");
+        assert!(save_profile_doc(&bad_path, &bad_doc).is_err());
+        assert!(!bad_path.exists());
+
+        let mut bad_ver = doc;
+        bad_ver.schema_version = PROFILE_SCHEMA_VERSION + 1;
+        assert!(save_profile_doc(&bad_path, &bad_ver).is_err());
+        assert!(!bad_path.exists());
     }
 }

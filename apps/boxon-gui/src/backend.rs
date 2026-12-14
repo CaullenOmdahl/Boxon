@@ -17,6 +17,7 @@ use crate::desktop::{
 };
 use crate::gpu::{
     AutoTuneReport, HardwareReport, detect_hardware, probe_system_profile, recommend_settings,
+    resolve_selected_gpu,
 };
 use crate::library::{DiscoveryReport, TitleEntry, discover_library};
 use crate::runner::{
@@ -131,6 +132,7 @@ impl AppState {
             (!global_cfg.wine_path.is_empty()).then(|| Path::new(&global_cfg.wine_path)),
             &lib_root,
             &data_path,
+            (!global_cfg.gpu_selector.trim().is_empty()).then_some(global_cfg.gpu_selector.as_str()),
         );
         let report = if global_cfg.library_root.is_empty() {
             DiscoveryReport::default()
@@ -302,6 +304,7 @@ pub async fn save_config(
             (!cfg.wine_path.is_empty()).then(|| Path::new(&cfg.wine_path)),
             Path::new(&cfg.library_root),
             Path::new(&cfg.data_dir),
+            (!cfg.gpu_selector.trim().is_empty()).then_some(cfg.gpu_selector.as_str()),
         )
     })
     .await
@@ -334,19 +337,23 @@ pub async fn auto_tune_system(
     // INVARIANT: Run blocking GPU/runtime probes and config disk writes inside `spawn_blocking`
     // so the GTK UI thread never triggers `"boxon-gui" Is Not Responding`.
     let (resolved_hw, hw_refreshed, report) = tauri::async_runtime::spawn_blocking(move || {
-        let (hw, refreshed) = if hw.gpus.is_empty() {
+        let preferred_gpu =
+            (!cfg.gpu_selector.trim().is_empty()).then_some(cfg.gpu_selector.as_str());
+        let (mut hw, refreshed) = if hw.gpus.is_empty() {
             (
                 detect_hardware(
                     (!cfg.runtime_path.is_empty()).then(|| Path::new(&cfg.runtime_path)),
                     (!cfg.wine_path.is_empty()).then(|| Path::new(&cfg.wine_path)),
                     Path::new(&cfg.library_root),
                     Path::new(&cfg.data_dir),
+                    preferred_gpu,
                 ),
                 true,
             )
         } else {
             (hw, false)
         };
+        hw.selected_gpu = resolve_selected_gpu(&hw.gpus, preferred_gpu);
         let profile = probe_system_profile(&hw, display_hint);
         let report = recommend_settings(&cfg, &profile);
         let config_path = config_dir.join("boxon-gui.toml");
@@ -392,6 +399,7 @@ pub async fn refresh_hardware(state: State<'_, AppState>) -> Result<HardwareRepo
             (!cfg.wine_path.is_empty()).then(|| Path::new(&cfg.wine_path)),
             Path::new(&cfg.library_root),
             Path::new(&cfg.data_dir),
+            (!cfg.gpu_selector.trim().is_empty()).then_some(cfg.gpu_selector.as_str()),
         )
     })
     .await
@@ -548,10 +556,12 @@ pub async fn launch_title(
                     &scan_dir,
                     runtime.vk_store_bin.as_deref(),
                     &eff.backend,
-                    &cfg.aniso,
+                    &overlay_cfg.aniso,
                     overlay_rt,
                     plan_hw_rt(&plan),
                     &cfg.gpu_selector,
+                    &eff.cache_dir,
+                    &plan.env,
                 )
             });
             let already_seeded = pending_stamp
@@ -881,10 +891,12 @@ pub async fn warm_title(
                 &scan_dir,
                 runtime.vk_store_bin.as_deref(),
                 &eff.backend,
-                &cfg.aniso,
+                &overlay_cfg.aniso,
                 overlay_cfg.rt_enabled,
                 plan_hw_rt(&plan),
                 &cfg.gpu_selector,
+                &eff.cache_dir,
+                &plan.env,
             );
             let already_seeded =
                 is_warm_stamp_current(&config_dir_probe, &entry_tid, &expected_stamp);
@@ -1555,6 +1567,14 @@ struct WarmStamp {
     hw_rt: bool,
     #[serde(default)]
     gpu_selector: String,
+    /// INVARIANT (#320): Track cache/store paths so switching `BOXON_CACHE_DIR` or isolating
+    /// `VKB_SHADER_STORE` / `VKB_PIPELINE_CACHE` invalidates any prior warm stamp.
+    #[serde(default)]
+    cache_dir: String,
+    #[serde(default)]
+    shader_store: String,
+    #[serde(default)]
+    pipeline_cache: String,
 }
 
 fn file_mtime_secs(path: &Path) -> u64 {
@@ -1563,6 +1583,40 @@ fn file_mtime_secs(path: &Path) -> u64 {
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs())
+}
+
+fn env_override_value(plan_env: &[(String, String)], key: &str) -> String {
+    plan_env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_default()
+}
+
+/// Resolves the tool mtime for `stem`, honoring an explicit `env_var` override (in `plan_env` or
+/// the process environment) before falling back to a sibling next to `vk_store`.
+fn tool_mtime_secs(
+    vk_store: Option<&Path>,
+    stem: &str,
+    env_var: &str,
+    plan_env: &[(String, String)],
+) -> u64 {
+    let override_path = env_override_value(plan_env, env_var);
+    if !override_path.is_empty() {
+        let p = Path::new(&override_path);
+        if p.is_file() {
+            return file_mtime_secs(p);
+        }
+    }
+    sibling_tool_mtime_secs(vk_store, stem)
 }
 
 fn sibling_tool_mtime_secs(vk_store: Option<&Path>, stem: &str) -> u64 {
@@ -1608,6 +1662,7 @@ fn plan_hw_rt(plan: &LaunchPlan) -> bool {
     plan.env.iter().rev().find(|(k, _)| k == "BOXON_HW_RT").is_some_and(|(_, v)| v == "1")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_warm_stamp(
     scan_dir: &Path,
     vk_store: Option<&Path>,
@@ -1616,13 +1671,17 @@ fn compute_warm_stamp(
     rt_enabled: bool,
     hw_rt: bool,
     gpu_selector: &str,
+    cache_dir: &str,
+    plan_env: &[(String, String)],
 ) -> WarmStamp {
     let mut file_count = 0u64;
     let mut newest_mtime_secs = 0u64;
     walk_dir_stats(scan_dir, 0, &mut file_count, &mut newest_mtime_secs);
     let vk_store_mtime_secs = vk_store.map_or(0, file_mtime_secs);
-    let translate_dir_mtime_secs = sibling_tool_mtime_secs(vk_store, "translate-dir");
-    let dxil_probe_mtime_secs = sibling_tool_mtime_secs(vk_store, "dxil-probe");
+    let translate_dir_mtime_secs =
+        tool_mtime_secs(vk_store, "translate-dir", "VKB_TRANSLATE_DIR", plan_env);
+    let dxil_probe_mtime_secs =
+        tool_mtime_secs(vk_store, "dxil-probe", "VKB_DXIL_PROBE", plan_env);
     WarmStamp {
         scan_dir: scan_dir.display().to_string(),
         file_count,
@@ -1635,6 +1694,9 @@ fn compute_warm_stamp(
         rt_enabled,
         hw_rt,
         gpu_selector: gpu_selector.to_owned(),
+        cache_dir: cache_dir.trim().to_owned(),
+        shader_store: env_override_value(plan_env, "VKB_SHADER_STORE"),
+        pipeline_cache: env_override_value(plan_env, "VKB_PIPELINE_CACHE"),
     }
 }
 
@@ -1741,7 +1803,17 @@ mod tests {
         let vk_store = tmp.path().join("vk-store");
         std::fs::write(&vk_store, b"bin").unwrap();
 
-        let stamp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, false, "auto");
+        let stamp = compute_warm_stamp(
+            &scan_dir,
+            Some(&vk_store),
+            "vulkan",
+            "16x",
+            true,
+            false,
+            "auto",
+            "",
+            &[],
+        );
         assert_eq!(stamp.file_count, 1);
         assert_eq!(
             warm_stamp_path(&cfg_dir, "test-title", true),
@@ -1756,10 +1828,30 @@ mod tests {
         save_warm_stamp(&cfg_dir, "test-title", &stamp).unwrap();
         assert!(is_warm_stamp_current(&cfg_dir, "test-title", &stamp));
 
-        let changed_aniso = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "off", true, false, "auto");
+        let changed_aniso = compute_warm_stamp(
+            &scan_dir,
+            Some(&vk_store),
+            "vulkan",
+            "off",
+            true,
+            false,
+            "auto",
+            "",
+            &[],
+        );
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_aniso));
 
-        let changed_rt = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", false, false, "auto");
+        let changed_rt = compute_warm_stamp(
+            &scan_dir,
+            Some(&vk_store),
+            "vulkan",
+            "16x",
+            false,
+            false,
+            "auto",
+            "",
+            &[],
+        );
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_rt));
         save_warm_stamp(&cfg_dir, "test-title", &changed_rt).unwrap();
         assert!(is_warm_stamp_current(&cfg_dir, "test-title", &changed_rt));
@@ -1768,12 +1860,32 @@ mod tests {
             "RT=0 warm stamp must coexist without invalidating RT=1 warm stamp"
         );
 
-        let changed_gpu = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, false, "radv-1");
+        let changed_gpu = compute_warm_stamp(
+            &scan_dir,
+            Some(&vk_store),
+            "vulkan",
+            "16x",
+            true,
+            false,
+            "radv-1",
+            "",
+            &[],
+        );
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_gpu));
 
         // INVARIANT (v0.9.0 `BOXON_HW_RT` default): the hardware-RT opt-in keys the warm stamp, and a
         // stamp saved before the field existed (warmed with hardware RT on) is never current.
-        let changed_hw = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, true, "auto");
+        let changed_hw = compute_warm_stamp(
+            &scan_dir,
+            Some(&vk_store),
+            "vulkan",
+            "16x",
+            true,
+            true,
+            "auto",
+            "",
+            &[],
+        );
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_hw));
         let legacy = toml::to_string_pretty(&stamp)
             .unwrap()
@@ -1783,8 +1895,57 @@ mod tests {
             .join("\n");
         assert!(toml::from_str::<WarmStamp>(&legacy).is_err(), "legacy stamp must not parse");
 
+        // INVARIANT (#320): switching cache_dir, VKB_SHADER_STORE, or VKB_PIPELINE_CACHE must
+        // invalidate the warm stamp.
+        let changed_cache = compute_warm_stamp(
+            &scan_dir,
+            Some(&vk_store),
+            "vulkan",
+            "16x",
+            true,
+            false,
+            "auto",
+            "/tmp/custom-cache",
+            &[],
+        );
+        assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_cache));
+        let changed_store = compute_warm_stamp(
+            &scan_dir,
+            Some(&vk_store),
+            "vulkan",
+            "16x",
+            true,
+            false,
+            "auto",
+            "",
+            &[("VKB_SHADER_STORE".to_owned(), "/tmp/alt-store.sqlite".to_owned())],
+        );
+        assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_store));
+        let changed_pipe = compute_warm_stamp(
+            &scan_dir,
+            Some(&vk_store),
+            "vulkan",
+            "16x",
+            true,
+            false,
+            "auto",
+            "",
+            &[("VKB_PIPELINE_CACHE".to_owned(), "/tmp/alt-pipe.bin".to_owned())],
+        );
+        assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_pipe));
+
         std::fs::write(scan_dir.join("extra.bin"), b"two").unwrap();
-        let updated = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, false, "auto");
+        let updated = compute_warm_stamp(
+            &scan_dir,
+            Some(&vk_store),
+            "vulkan",
+            "16x",
+            true,
+            false,
+            "auto",
+            "",
+            &[],
+        );
         assert_eq!(updated.file_count, 2);
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &updated));
 
@@ -1831,7 +1992,17 @@ mod tests {
         std::fs::write(&translate_dir, b"td1").unwrap();
         std::fs::write(&dxil_probe, b"dp1").unwrap();
 
-        let stamp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, false, "");
+        let stamp = compute_warm_stamp(
+            &scan_dir,
+            Some(&vk_store),
+            "vulkan",
+            "16x",
+            true,
+            false,
+            "",
+            "",
+            &[],
+        );
         assert_ne!(stamp.translate_dir_mtime_secs, 0);
         assert_ne!(stamp.dxil_probe_mtime_secs, 0);
         save_warm_stamp(&cfg_dir, "test-title", &stamp).unwrap();
@@ -1839,14 +2010,60 @@ mod tests {
 
         let future = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
         std::fs::OpenOptions::new().write(true).open(&translate_dir).unwrap().set_modified(future).unwrap();
-        let updated_td = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, false, "");
+        let updated_td = compute_warm_stamp(
+            &scan_dir,
+            Some(&vk_store),
+            "vulkan",
+            "16x",
+            true,
+            false,
+            "",
+            "",
+            &[],
+        );
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &updated_td));
         save_warm_stamp(&cfg_dir, "test-title", &updated_td).unwrap();
 
         let future2 = future + std::time::Duration::from_secs(10);
         std::fs::OpenOptions::new().write(true).open(&dxil_probe).unwrap().set_modified(future2).unwrap();
-        let updated_dp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, false, "");
+        let updated_dp = compute_warm_stamp(
+            &scan_dir,
+            Some(&vk_store),
+            "vulkan",
+            "16x",
+            true,
+            false,
+            "",
+            "",
+            &[],
+        );
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &updated_dp));
+
+        // Explicit VKB_TRANSLATE_DIR / VKB_DXIL_PROBE overrides take precedence over sibling tools.
+        let alt_td = tmp.path().join("alt-translate-dir");
+        std::fs::write(&alt_td, b"td-alt").unwrap();
+        let future3 = future2 + std::time::Duration::from_secs(15);
+        std::fs::OpenOptions::new().write(true).open(&alt_td).unwrap().set_modified(future3).unwrap();
+        let env_override = vec![(
+            "VKB_TRANSLATE_DIR".to_owned(),
+            alt_td.display().to_string(),
+        )];
+        let override_stamp = compute_warm_stamp(
+            &scan_dir,
+            Some(&vk_store),
+            "vulkan",
+            "16x",
+            true,
+            false,
+            "",
+            "",
+            &env_override,
+        );
+        assert_eq!(override_stamp.translate_dir_mtime_secs, file_mtime_secs(&alt_td));
+        assert_ne!(
+            override_stamp.translate_dir_mtime_secs,
+            updated_dp.translate_dir_mtime_secs
+        );
     }
 
     #[test]
