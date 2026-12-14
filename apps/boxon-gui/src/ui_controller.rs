@@ -1445,7 +1445,6 @@ impl ControllerState {
                             gpu_labels.get(gpu_idx).map(String::as_str).unwrap_or("Automatic"),
                         );
                     }
-                    "system.sounds" => item.checked = cfg.ui_sounds,
                     "system.vibration" => {
                         item.checked = cfg.ui_haptics && cfg.rumble_gain_db > -29.0;
                     }
@@ -2547,7 +2546,6 @@ impl ControllerState {
                 cfg.gpu_selector = choices[next].clone();
                 refresh_hw = true;
             }
-            "system.sounds" => cfg.ui_sounds = !cfg.ui_sounds,
             "system.vibration" => {
                 let next = !(cfg.ui_haptics && cfg.rumble_gain_db > -29.0);
                 cfg.ui_haptics = next;

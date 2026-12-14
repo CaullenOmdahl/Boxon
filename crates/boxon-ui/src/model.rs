@@ -318,12 +318,7 @@ pub fn system_sections(opts: SystemOptions) -> Vec<SettingSection> {
             &["Automatic"],
             0,
         ),
-        toggle(
-            "system.sounds",
-            "Interface sounds",
-            "Short clicks as you move through menus.",
-            true,
-        ),
+        // INVARIANT (#382): do not expose a no-op `system.sounds` toggle (Rule 15).
         toggle(
             "system.vibration",
             "Controller vibration",
