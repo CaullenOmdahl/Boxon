@@ -871,4 +871,70 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn gamepad_nav_startup_with_compact_layout_does_not_oscillate_or_drop_nodes() {
+        assert!(install_headless_platform());
+        let (app, window) = headless_window(BoxonApp::new).expect("instantiate BoxonApp headless");
+        let state = app.global::<AppState>();
+        state.set_hero_title("Sample Title".into());
+        state.set_library_titles(model(vec![LibraryTitle {
+            id: "t1".into(),
+            title: "Sample Title".into(),
+            status: "Ready".into(),
+            selected: true,
+        }]));
+        state.set_tune_sections(model(model::tune_sections(model::TuneOptions::default())));
+        state.set_system_sections(model(model::system_sections(
+            model::SystemOptions::default(),
+        )));
+
+        // Mirror live startup with a connected controller: gamepad/keyboard nav active BEFORE show.
+        let mode = app.global::<Mode>();
+        mode.set_gamepad_nav(true);
+        mode.set_keyboard_nav(true);
+
+        let nav: SharedNav = Rc::new(RefCell::new(NavEngine::new()));
+        let binding = NavBinding::wire(&app, nav.clone());
+        binding.engine().borrow_mut().request_focus("library.primary");
+        binding.invalidate();
+
+        // Start at a compact height where Scroller.height < 2*pad + Focus.height (initial layout
+        // transient on Wayland/winit), then resize to normal 960x600.
+        window.set_size(slint::PhysicalSize::new(960, 100));
+        app.show().expect("show");
+        render_app(&window, 960, 100);
+        binding.pump(&app, Duration::from_millis(16));
+        render_app(&window, 960, 100);
+
+        window.set_size(slint::PhysicalSize::new(960, 600));
+        for _ in 0..3 {
+            binding.pump(&app, Duration::from_millis(16));
+            render_app(&window, 960, 600);
+        }
+
+        // All Library anchors must remain registered after phase-2 epoch resettle.
+        assert!(
+            binding.engine().borrow().node_count() >= 8,
+            "Library anchors must survive compact startup + epoch rebuilds"
+        );
+        assert_eq!(binding.engine().borrow().focused(), Some("library.primary"));
+        assert!(app.global::<Focus>().get_visible());
+
+        // Directional and tab navigation must work cleanly.
+        let moved = binding.input(&app, NavInput::Right);
+        assert!(
+            matches!(moved, NavOutcome::Moved(_)),
+            "Right from library.primary must move focus, got {moved:?}"
+        );
+        assert_eq!(
+            binding.input(&app, NavInput::NextTab),
+            NavOutcome::Route(UiRoute::Tune)
+        );
+        for _ in 0..2 {
+            binding.pump(&app, Duration::from_millis(16));
+            render_app(&window, 960, 600);
+        }
+        assert!(binding.engine().borrow().node("tune.fps-limit").is_some());
+    }
 }

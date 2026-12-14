@@ -22,11 +22,11 @@ export component FocusAnchor inherits Rectangle {
         }
         Focus.report(root.node-id, root.ax, root.ay, root.width, root.height, root.kind, root.active);
         if (root.focused) {
-            Focus.x = root.ax;
-            Focus.y = root.ay;
-            Focus.width = root.width;
-            Focus.height = root.height;
-            Focus.visible = true;
+            if (Focus.x != root.ax) { Focus.x = root.ax; }
+            if (Focus.y != root.ay) { Focus.y = root.ay; }
+            if (Focus.width != root.width) { Focus.width = root.width; }
+            if (Focus.height != root.height) { Focus.height = root.height; }
+            if (!Focus.visible) { Focus.visible = true; }
         }
     }
 

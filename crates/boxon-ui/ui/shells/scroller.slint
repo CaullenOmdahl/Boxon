@@ -14,17 +14,28 @@ export component Scroller inherits Flickable {
     // INVARIANT (#339): Snap content-y immediately with a 0.5px deadband rather than animating
     // content-y, preventing an asymptotic Focus.y <-> content-y feedback loop that keeps Slint
     // animations active indefinitely and stalls the focus Lid.
+    // INVARIANT (#339): Guard `root.height <= Focus.height || root.content-height <= root.height`
+    // and clamp `pad <= (root.height - Focus.height) / 2` so initial layout (when Flickable height
+    // is still smaller than `2 * pad + Focus.height`) cannot ping-pong `content-y` between top
+    // and bottom bounds, trigger `Slint: long changed callback chain detected`, and drop
+    // `FocusAnchor` re-reports after `Focus.epoch` rebuilds.
     function keep-focus-visible() {
-        if (!root.nav) {
+        if (!root.nav || root.height <= Focus.height || root.content-height <= root.height) {
             return;
         }
         let top = root.absolute-position.y;
-        let pad = Scale.u * 6;
+        let pad = Math.min(Scale.u * 6, Math.max(0px, (root.height - Focus.height) / 2));
         let lowest = Math.min(0px, root.height - root.content-height);
         if (Focus.y < top + pad - 0.5px) {
-            root.content-y = Math.min(0px, root.content-y + (top + pad - Focus.y));
+            let next = Math.min(0px, root.content-y + (top + pad - Focus.y));
+            if (Math.abs(next - root.content-y) > 0.5px) {
+                root.content-y = next;
+            }
         } else if (Focus.y + Focus.height > top + root.height - pad + 0.5px) {
-            root.content-y = Math.max(lowest, root.content-y - (Focus.y + Focus.height - (top + root.height - pad)));
+            let next = Math.max(lowest, root.content-y - (Focus.y + Focus.height - (top + root.height - pad)));
+            if (Math.abs(next - root.content-y) > 0.5px) {
+                root.content-y = next;
+            }
         }
     }
 
