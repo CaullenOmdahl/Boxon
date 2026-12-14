@@ -8,6 +8,7 @@ import { FocusAnchor } from "focus_anchor.slint";
 
 export component TextField inherits Rectangle {
     in-out property <string> text;
+    in property <string> label;
     in property <string> placeholder;
     in property <string> node-id;
     in property <bool> multiline: false;
@@ -46,6 +47,9 @@ export component TextField inherits Rectangle {
         width: parent.width - Scale.u * 6;
         height: root.multiline ? parent.height - Scale.u * 5 : self.preferred-height;
         text <=> root.text;
+        accessible-label: root.label != "" ? root.label : root.placeholder;
+        accessible-placeholder-text: root.placeholder;
+        accessible-id: root.node-id;
         color: Surface.ink;
         font-family: Scale.f-ui;
         font-size: Scale.t-body;

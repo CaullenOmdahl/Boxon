@@ -8,9 +8,18 @@ import { Scale } from "../tokens/scale.slint";
 // INVARIANT (#385): arrow hit targets are at least `Scale.hit-min` wide.
 component Arrow inherits TouchArea {
     in property <string> glyph;
+    in property <string> a11y-label;
     in property <bool> enabled-end: true;
     width: Scale.hit-min;
     mouse-cursor: self.enabled ? pointer : default;
+    accessible-role: button;
+    accessible-label: root.a11y-label;
+    accessible-enabled: self.enabled && root.enabled-end;
+    accessible-action-default => {
+        if (self.enabled) {
+            self.clicked();
+        }
+    }
     Rectangle {
         background: parent.has-hover && parent.enabled ? Surface.raised : transparent;
         border-radius: 2px;
@@ -27,11 +36,36 @@ component Arrow inherits TouchArea {
 }
 
 export component Selector inherits Rectangle {
+    in property <string> label;
     in property <string> value-label;
     in property <int> current-index: 0;
     in property <int> count: 3;
     in property <bool> disabled: false;
     callback step(int);
+
+    // INVARIANT (#386): expose spinbox role, current value, bounds, and step actions to AccessKit.
+    accessible-role: spinbox;
+    accessible-label: root.label;
+    accessible-value: root.value-label;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: Math.max(0, root.count - 1);
+    accessible-value-step: 1;
+    accessible-enabled: !root.disabled;
+    accessible-action-decrement => {
+        if (!root.disabled) {
+            root.step(-1);
+        }
+    }
+    accessible-action-increment => {
+        if (!root.disabled) {
+            root.step(1);
+        }
+    }
+    accessible-action-default => {
+        if (!root.disabled) {
+            root.step(1);
+        }
+    }
 
     // One width for every selector, so a column of rows lines up whatever the values say.
     min-width: Scale.u * 56;
@@ -49,6 +83,7 @@ export component Selector inherits Rectangle {
 
         Arrow {
             glyph: "‹";
+            a11y-label: root.label != "" ? "Previous " + root.label : "Previous";
             enabled: !root.disabled;
             enabled-end: root.current-index > 0;
             clicked => { root.step(-1); }
@@ -82,6 +117,7 @@ export component Selector inherits Rectangle {
 
         Arrow {
             glyph: "›";
+            a11y-label: root.label != "" ? "Next " + root.label : "Next";
             enabled: !root.disabled;
             enabled-end: root.current-index + 1 < root.count;
             clicked => { root.step(1); }

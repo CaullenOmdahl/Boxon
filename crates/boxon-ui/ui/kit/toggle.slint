@@ -7,9 +7,22 @@ import { Scale } from "../tokens/scale.slint";
 import { Motion } from "../tokens/motion.slint";
 
 export component Toggle inherits Rectangle {
+    in property <string> label;
     in property <bool> checked: false;
     in property <bool> disabled: false;
     callback toggled();
+
+    // INVARIANT (#386): expose switch role, checked state, and default toggle action to AccessKit.
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-enabled: !root.disabled;
+    accessible-action-default => {
+        if (!root.disabled) {
+            root.toggled();
+        }
+    }
 
     width: Scale.u * 13;
     height: Scale.u * 7;

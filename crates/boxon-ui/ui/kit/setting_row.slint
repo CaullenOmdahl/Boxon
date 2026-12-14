@@ -52,6 +52,15 @@ export component SettingRow inherits Rectangle {
     callback pressed();
     callback held();
 
+    // INVARIANT (#386): every setting row exposes its role, label, description, value, and enabled
+    // state so screen readers announce setting context alongside the nested control.
+    accessible-role: list-item;
+    accessible-label: root.label;
+    accessible-description: root.disabled && root.disabled-reason != "" ? root.disabled-reason : root.consequence;
+    accessible-value: root.kind == SettingKind.toggle ? (root.checked ? "On" : "Off") : root.value-label;
+    accessible-enabled: !root.disabled;
+    accessible-id: root.node-id;
+
     property <bool> focused: root.active && root.node-id != "" && Focus.current == root.node-id;
     property <bool> expanded: root.focused || area.has-hover || root.kind == SettingKind.readout;
     property <bool> focusable: root.kind != SettingKind.readout;
@@ -114,6 +123,7 @@ export component SettingRow inherits Rectangle {
 
             if root.kind == SettingKind.selector: Selector {
                 y: (parent.height - self.height) / 2;
+                label: root.label;
                 value-label: root.value-label;
                 current-index: root.current-index;
                 count: root.count;
@@ -123,6 +133,7 @@ export component SettingRow inherits Rectangle {
 
             if root.kind == SettingKind.toggle: Toggle {
                 y: (parent.height - self.height) / 2;
+                label: root.label;
                 checked: root.checked;
                 disabled: root.disabled;
                 toggled => { root.focus-me(); root.toggled(); }
@@ -145,6 +156,7 @@ export component SettingRow inherits Rectangle {
 
                 if root.kind == SettingKind.button: BoxonButton {
                     label: root.action-label;
+                    a11y-label: root.label + ": " + root.action-label;
                     kind: ButtonKind.secondary;
                     disabled: root.disabled;
                     // The row owns the focus node; the button stays pointer-only.
@@ -157,6 +169,7 @@ export component SettingRow inherits Rectangle {
                     // stays the sole FocusAnchor while `HoldButton` mirrors `Focus.hold-progress`.
                     node-id: root.node-id;
                     label: root.action-label;
+                    a11y-label: root.label + ": Hold to " + root.action-label;
                     disabled: root.disabled;
                     active: false;
                     held => { root.focus-me(); root.held(); }

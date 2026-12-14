@@ -14,6 +14,10 @@ export component Toast inherits Rectangle {
     in property <bool> has-undo: false;
     callback undo();
 
+    accessible-role: text;
+    accessible-label: root.message;
+    accessible-live-region: polite;
+
     width: Scale.u * 100;
     height: Math.max(Scale.u * 14, lay.preferred-height);
     opacity: root.shown ? 1.0 : 0.0;

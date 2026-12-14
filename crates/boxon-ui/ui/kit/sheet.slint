@@ -44,6 +44,8 @@ export component Sheet inherits Rectangle {
         width: root.panel-width;
         height: 100%;
         background: Surface.plate;
+        accessible-role: groupbox;
+        accessible-label: root.title;
 
         // Panel swallows presses so they never reach the scrim.
         TouchArea { }
