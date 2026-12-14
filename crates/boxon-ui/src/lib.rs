@@ -1,6 +1,7 @@
-//! Machined Case Slint UI crate for Boxon (#339).
+//! Slint UI crate for Boxon (#339), moving to the Pit wall design system (#405).
 //!
-//! Owns the shared design tokens (`ui/tokens/`), reusable kit primitives (`ui/kit/`), the data model
+//! Owns the shared design tokens (`ui/tokens/`; `palette.slint` is generated from `brand/tokens.json`
+//! by `brand/gen_tokens_slint.py`, and `surface.slint` maps it to semantic tokens), reusable kit primitives (`ui/kit/`), the data model
 //! (`ui/model/`) and the three surfaces (`ui/shells/`): `BoxonApp` (Desktop and Leanback share one
 //! window driven by `Mode.shell`) and `OverlayWindow` (the in-game Quick Menu). Compiled independently
 //! of `vkback` so UI features never unify into the Vulkan backend crate.
@@ -843,6 +844,23 @@ mod tests {
             }
         }
         assert!(hex_in_palette, "palette.slint defines the colours");
+    }
+
+    /// INVARIANT (#405): `ui/tokens/palette.slint` is generated from `brand/tokens.json`, the single
+    /// source of the Boxon design system. A hand edit or a token change without regeneration fails here.
+    #[test]
+    fn palette_matches_brand_tokens() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let out = std::process::Command::new("python3")
+            .arg(repo.join("brand/gen_tokens_slint.py"))
+            .arg("--check")
+            .output()
+            .expect("python3 runs brand/gen_tokens_slint.py");
+        assert!(
+            out.status.success(),
+            "palette.slint is stale: run `python3 brand/gen_tokens_slint.py` ({})",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
 
     #[test]

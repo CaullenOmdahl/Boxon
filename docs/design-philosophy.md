@@ -1,17 +1,49 @@
-# Boxon Visual & Interaction Design Philosophy — "Machined Case"
+# Boxon Visual & Interaction Design Philosophy — "Pit wall"
 
-Boxon uses one unified visual and interaction language across its Desktop launcher, 10-foot Leanback shell, and in-game Quick Menu (`#339`), built natively in Rust and Slint (`crates/boxon-ui/` + `apps/boxon-gui/`).
+Boxon has one design system for everything it draws: the website and README, the Desktop launcher, the 10-foot Leanback shell and the in-game Quick Menu (`#339`, `#405`). Its look comes from a race engineer's pit wall: dark instrument panels, condensed uppercase headings, monospaced numbers, and one amber signal color.
 
-## 1. Visual Language: Machined Case
+## 1. Visual Language: Pit wall
 
-- **Material & Surface Hierarchy:** Four neutral graphite levels (`ground`, `well`, `plate`, `raised`) plus hairline seams (`edge`). Light mode on Desktop swaps cleanly through semantic surface tokens (`crates/boxon-ui/ui/tokens/surface.slint`) while **Leanback and the In-Game Overlay are always dark** so bright TV/game scenes never blow out.
-- **Cut-Corner Geometry (`NotchedPlate`):** Primary plates and interactive cards chamfer two opposing corners consistently, connecting the physical isometric cube mark directly to every surface without soft chrome gradients or glass blur.
-- **Semantic Color Restraint:**
-  - **Signal Amber** is reserved strictly for the primary action, the focused perimeter, the brand mark accent cube, and active Slider/Lid highlights.
-  - **Silver Steel** marks active toggles, hardware-capability tags, and shader-preparing badges.
-  - **Jade (`ok`) / Coral (`fault`)** indicate ready status and critical/destructive hold confirmations.
-- **One Focus Grammar (`Lid`):** Whether driven by mouse hover, keyboard arrows, or D-pad/left-stick, focus draws an outward steel bracket/seam (`Lid`) around the active element without shifting layout geometry (`crates/boxon-ui/ui/kit/lid.slint`).
-- **Adaptive Monochrome Input Glyphs (`glyph.slint`):** `Mode.gamepad-nav` stays separate from `Mode.keyboard-nav` so gamepad navigation renders controller glyphs while keyboard keys switch cleanly to `Enter` / `Esc` / `Del` keycaps. When `prompt_style = "auto"`, `BoxonApp` and `OverlayWindow` inspect the connected controller family (PlayStation monochrome `✕/○/□/△/L1/R1`, Nintendo positional or labeled `A/B/X/Y/L/R`, or Xbox `A/B/X/Y/LB/RB`).
+**One source.** `brand/tokens.json` holds every color, type style, spacing, size and overlay value.
+- `brand/gen_tokens_css.py` generates `brand/tokens.css` for the web.
+- `brand/gen_tokens_slint.py` generates `crates/boxon-ui/ui/tokens/palette.slint` for the app.
+
+The boxon-ui unit test `palette_matches_brand_tokens` fails when the palette is stale. `surface.slint` maps the generated palette onto the app's semantic `Surface` tokens and picks the theme. Never write a color anywhere else. The browsable reference, with a live preview of every component, is the Boxon design system artifact.
+
+- **Surfaces.**
+  - `ground` is the page.
+  - `panel` is a bordered view: 1px `line`, square corners, no shadows or gradients.
+  - `well` is a recessed track or field.
+  - `control-fill` is the resting fill of a secondary control.
+
+  Desktop has a dark theme (default) and a light theme. **Leanback and the Quick Menu are always dark**, so bright TV and game scenes never blow out.
+- **Color restraint.**
+  - **Signal amber** marks one thing per screen: the primary action. Elsewhere it marks the mark's top face, the target line and the selected filter.
+  - **Scarlet** (`brand-x`) is only ever the X in BOXON.
+  - **Status** colors (`status-ok` green, `status-fault` rose) always come with words, and have separate light-theme values that pass 4.5:1.
+  - Amber is never a warning color.
+- **Type.**
+  - Barlow Condensed 800, uppercase, for titles and panel headers.
+  - Inter for labels and prose.
+  - JetBrains Mono with tabular figures for every value.
+- **One focus grammar.** Mouse, keyboard and controller all focus with the same visible indicator, and focus never shifts layout. Target: a 2px `focus` ring at `focus-offset`.
+- **Corners.** Panels and tiles are square (`radius-0`). Controls round to `radius-control` (4px).
+- **Input glyphs.** The glyphs (`glyph.slint`) are Boxon's own drawn shapes, never a console maker's logo or artwork.
+  - `Mode.gamepad-nav` stays separate from `Mode.keyboard-nav`. Gamepad navigation shows controller glyphs; keyboard navigation shows `Enter` / `Esc` / `Del` keycaps.
+  - With `prompt_style = "auto"`, the glyph family follows the connected controller: PlayStation-style symbols, Nintendo positional or labelled `A/B/X/Y/L/R`, or `A/B/X/Y/LB/RB`.
+- **Motion.** Motion is functional only: a sheet slides and the hold-to-confirm fill grows. Reduced motion removes slides but keeps progress visible.
+
+### Migration status (#405)
+
+| Done in phase 1 | Still Machined Case until phase 2 |
+| --- | --- |
+| Generated palette | Chamfered `NotchedPlate` panels |
+| Brand light-theme status colors | Amber `Lid` focus bar instead of the focus ring |
+| `control-fill` | Amber X in the Spine wordmark |
+| Overlay dim and nits from tokens | Archivo instead of Inter / Barlow Condensed |
+| | 28px hit targets on Desktop instead of `control-height` |
+
+In phase 2 the crate's style test (`machined_case_slint_token_policy_enforced`, with its 2px radius cap and font-file ban) is updated together with the kit.
 
 ## 2. Three Shells, One Contract
 
@@ -27,7 +59,7 @@ Boxon uses one unified visual and interaction language across its Desktop launch
 
 ## 3. Simplicity & Safe Defaults
 
-- **Progressive Disclosure ("5-Year-Old Test"):** Library opens directly on a single featured hero plate (`Prepare shaders`, `Continue`, `Presets`, `Saves`, `Title overrides`) and clean title shelf. Deep options stay behind explicit progressive disclosure (`Tune -> Advanced graphics`, `System -> Developer tools`, and right-edge `AppSheetHost` slide-overs).
+- **Progressive Disclosure ("5-Year-Old Test"):** Library opens directly on a single featured hero panel (`Prepare shaders`, `Continue`, `Presets`, `Saves`, `Title overrides`) and clean title shelf. Deep options stay behind explicit progressive disclosure (`Tune -> Advanced graphics`, `System -> Developer tools`, and right-edge `AppSheetHost` slide-overs).
 - **Measured Auto-Tune:** Replaces arbitrary VRAM heuristics with a short headless Vulkan compute + copy throughput benchmark (`gpu::probe_gpu_throughput`) paired with `Smoothness (60 FPS)` or `Visuals (30 FPS)` goals and per-setting consequence readouts.
 - **Portable Presets (`.boxon-preset.toml`):** Presets separate tuning fields from host-local paths/updates/bindings, validate compatibility warnings and diffs before import, support instant one-click export, and provide undoable delete/revert toasts.
 - **Safe Save Management:** Dated snapshots (`pre-restore`, `pre-import`, `manual`, `overlay`) wrap every destructive save import or restore automatically inside `data/backups/`, with destructive deletes protected by 600 ms hold-to-confirm triggers (`NAV_CONFIRM_RELEASE` cancels mid-hold).

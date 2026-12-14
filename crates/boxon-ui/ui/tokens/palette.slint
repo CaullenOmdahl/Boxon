@@ -1,32 +1,57 @@
-// Canonical Boxon colour palette (#339).
+// Boxon colour palette, GENERATED from brand/tokens.json by brand/gen_tokens_slint.py (#405).
+// Do not edit by hand: change brand/tokens.json and rerun the generator.
 // INVARIANT (#339): This is the ONLY .slint file permitted to contain #hex literals.
 
 export global Palette {
-    // Dark case & plates
-    out property <color> d-ground: #090b10;
-    out property <color> d-well: #0c0f16;
-    out property <color> d-plate: #11151e;
-    out property <color> d-raised: #171d29;
-    out property <color> d-edge: #ffffff0f;
-    out property <color> d-ink: #f4f6fa;
-    out property <color> d-muted: #9aa6ba;
-    out property <color> d-muted-hi: #b4bdcc;
+    out property <color> ground-dark: #0b0d12;
+    out property <color> ground-light: #f3f5f8;
+    out property <color> panel-dark: #14171f;
+    out property <color> panel-light: #ffffff;
+    out property <color> well-dark: #0b0d12;
+    out property <color> well-light: #eceff4;
+    out property <color> control-fill-dark: #171d29;
+    out property <color> control-fill-light: #ffffff;
+    out property <color> line-dark: #262c3a;
+    out property <color> line-light: #d5dae3;
+    out property <color> line-control-dark: #5b6579;
+    out property <color> line-control-light: #7a8599;
+    out property <color> ink-dark: #f6f8fa;
+    out property <color> ink-light: #0b0d12;
+    out property <color> ink-muted-dark: #b8c1d1;
+    out property <color> ink-muted-light: #4a5466;
+    out property <color> signal-dark: #f59e0b;
+    out property <color> signal-light: #f59e0b;
+    out property <color> on-signal-dark: #0b0d12;
+    out property <color> on-signal-light: #0b0d12;
+    out property <color> signal-text-dark: #f59e0b;
+    out property <color> signal-text-light: #b45309;
+    out property <color> brand-x-dark: #ff2400;
+    out property <color> brand-x-light: #e0201b;
+    out property <color> mark-face-left-dark: #b8c1d1;
+    out property <color> mark-face-left-light: #4a5466;
+    out property <color> mark-face-right-dark: #5b6579;
+    out property <color> mark-face-right-light: #0b0d12;
+    out property <color> series-cpu-dark: #60a5fa;
+    out property <color> series-cpu-light: #1d4ed8;
+    out property <color> series-sync-dark: #c084fc;
+    out property <color> series-sync-light: #7e22ce;
+    out property <color> series-gpu-dark: #2dd4bf;
+    out property <color> series-gpu-light: #0f766e;
+    out property <color> status-ok-dark: #4ade80;
+    out property <color> status-ok-light: #15803d;
+    out property <color> status-fault-dark: #fb7185;
+    out property <color> status-fault-light: #be123c;
+    out property <color> focus-dark: #f59e0b;
+    out property <color> focus-light: #b45309;
+    out property <color> scrim-dark: #0b0d12b8;
+    out property <color> scrim-light: #0b0d1266;
+    out property <color> panel-overlay-dark: #14171ff0;
+    out property <color> panel-overlay-light: #14171ff0;
+    out property <color> panel-overlay-hdr-dark: #14171ff7;
+    out property <color> panel-overlay-hdr-light: #14171ff7;
 
-    // Light case & plates (Desktop only)
-    out property <color> l-ground: #f3f5fa;
-    out property <color> l-well: #eaeef5;
-    out property <color> l-plate: #ffffff;
-    out property <color> l-edge: #0f172a17;
-    out property <color> l-ink: #0b0d12;
-    out property <color> l-muted: #526075;
-
-    // Three-face brand grammar (from the official isometric cube mark)
-    out property <color> signal: #f59e0b;
-    out property <color> on-signal: #090b10;
-    out property <color> cube-left: #94a3b8;
-    out property <color> cube-right: #475569;
-
-    // Status colours (amber is never used for warnings)
-    out property <color> ok: #4ade80;
-    out property <color> fault: #fb7185;
+    // In-game Quick Menu compositing (read by the present pass through Surface).
+    out property <float> overlay-dim-sdr: 0.4;
+    out property <float> overlay-dim-hdr: 0.25;
+    out property <float> overlay-ui-nits: 203.0;
 }

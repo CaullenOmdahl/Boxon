@@ -83,6 +83,116 @@
 .bx-pill--signal { border-color: var(--signal); }
 .bx-pill--signal::before { background: var(--signal); }
 
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 .bx-budget__seg--other { background: var(--ink-muted); }
 .bx-budget__key--other::before { background: var(--ink-muted); }
+
+/* ===================== App components (#405) =====================
+   The launcher (Desktop, Leanback) and the in-game Quick Menu. The Slint kit in
+   crates/boxon-ui follows these specs; class names here are the web reference.
+   Leanback multiplies every length by --shell-lean-scale (.bx-lean). */
+
+.bx-lean { zoom: var(--shell-lean-scale); }
+.bx-focusable:focus-visible, .bx-btn:focus-visible, .bx-select:focus-visible, .bx-toggle:focus-visible,
+.bx-row-set:focus-visible, .bx-field:focus-within, .bx-tile:focus-visible, .bx-save:focus-visible {
+  outline: var(--focus-width) solid var(--focus); outline-offset: var(--focus-offset);
+}
+
+/* Button: primary (signal), secondary (control-fill + line-control), quiet (text only) */
+.bx-btn { height: var(--control-height); padding: 0 var(--space-5); display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2);
+  border-radius: var(--radius-control); border: 1px solid var(--line-control); background: var(--control-fill); color: var(--ink);
+  font-family: var(--font-sans); font-size: 15px; line-height: 20px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.bx-btn:hover { border-color: var(--ink-muted); }
+.bx-btn--primary { background: var(--signal); border-color: var(--signal); color: var(--on-signal); }
+.bx-btn--primary:hover { border-color: var(--on-signal); }
+.bx-btn--quiet { background: transparent; border-color: transparent; }
+.bx-btn--quiet:hover { border-color: var(--line-control); }
+.bx-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* HoldButton: destructive confirm; the fill grows along the bottom edge while held */
+.bx-hold { position: relative; overflow: hidden; }
+.bx-hold__fill { position: absolute; left: 0; bottom: 0; height: var(--progress-height); width: 0; background: var(--status-fault); }
+.bx-hold[data-holding="true"] .bx-hold__fill { width: 100%; transition: width 600ms linear; }
+
+/* Selector: left/right stepper for one value out of a list */
+.bx-select { height: var(--control-height); display: inline-grid; grid-template-columns: var(--control-height) minmax(96px, auto) var(--control-height); align-items: center;
+  border: 1px solid var(--line-control); border-radius: var(--radius-control); background: var(--well); }
+.bx-select__arrow { height: 100%; border: 0; background: transparent; color: var(--ink); font: 700 16px/1 var(--font-mono); cursor: pointer; }
+.bx-select__arrow:disabled { color: var(--ink-muted); opacity: 0.45; cursor: default; }
+.bx-select__value { text-align: center; font: 700 13px/18px var(--font-mono); color: var(--ink); font-variant-numeric: tabular-nums; }
+.bx-select__pips { display: flex; justify-content: center; gap: 4px; margin-top: 3px; }
+.bx-select__pip { width: 6px; height: 2px; background: var(--line-control); }
+.bx-select__pip--on { background: var(--ink); }
+
+/* Toggle: on/off switch, square track */
+.bx-toggle { width: 52px; height: 28px; padding: 3px; border: 1px solid var(--line-control); border-radius: var(--radius-control); background: var(--well); cursor: pointer; box-sizing: border-box; }
+.bx-toggle::after { content: ""; display: block; width: 20px; height: 20px; background: var(--ink-muted); border-radius: var(--radius-bar); }
+.bx-toggle[aria-checked="true"] { background: var(--status-ok); border-color: var(--status-ok); }
+.bx-toggle[aria-checked="true"]::after { background: var(--on-signal); margin-left: auto; }
+
+/* SettingRow: label + help on the left, one control on the right */
+.bx-row-set { min-height: var(--control-height); display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-4);
+  padding: var(--space-3) var(--space-4); background: var(--panel); border-bottom: 1px solid var(--line); }
+.bx-row-set__label { font: 600 15px/20px var(--font-sans); color: var(--ink); }
+.bx-row-set__help { margin-top: 2px; font: 500 12px/16px var(--font-sans); color: var(--ink-muted); }
+.bx-row-set--group { padding-top: var(--space-5); background: transparent; border: 0; font: 800 13px/16px var(--font-display); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-muted); }
+
+/* TextField */
+.bx-field { display: flex; flex-direction: column; gap: 6px; }
+.bx-field__label { font: 500 13px/18px var(--font-sans); color: var(--ink-muted); }
+.bx-field__input { height: var(--control-height); padding: 0 var(--space-3); border: 1px solid var(--line-control); border-radius: var(--radius-control); background: var(--well);
+  color: var(--ink); font: 500 15px/20px var(--font-sans); outline: none; }
+.bx-field__input::placeholder { color: var(--ink-muted); }
+.bx-field__error { font: 600 12px/16px var(--font-sans); color: var(--status-fault); }
+.bx-field--error .bx-field__input { border-color: var(--status-fault); }
+
+/* Sheet: right-edge panel over a scrim (Desktop, Leanback) */
+.bx-scrim { position: relative; background: var(--scrim); display: flex; justify-content: flex-end; }
+.bx-sheet { width: var(--sheet-width); max-width: 100%; background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column; }
+.bx-sheet__head { padding: var(--space-panel); border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; gap: var(--space-3); }
+.bx-sheet__title { margin: 0; font: 800 20px/24px var(--font-display); letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink); }
+.bx-sheet__body { padding: var(--space-panel); display: flex; flex-direction: column; gap: var(--space-3); flex: 1; }
+.bx-sheet__foot { padding: var(--space-panel); border-top: 1px solid var(--line); display: flex; justify-content: flex-end; gap: var(--space-2); }
+
+/* Toast: one-line outcome, bottom-right, auto-dismissed */
+.bx-toast { width: var(--toast-width); max-width: 100%; display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3) var(--space-4);
+  background: var(--control-fill); border: 1px solid var(--line-control); border-radius: var(--radius-control); box-sizing: border-box; }
+.bx-toast::before { content: ""; flex: none; width: 8px; height: 8px; margin-top: 6px; background: var(--ink-muted); }
+.bx-toast--ok::before { background: var(--status-ok); }
+.bx-toast--fault { border-color: var(--status-fault); }
+.bx-toast--fault::before { background: var(--status-fault); }
+.bx-toast__text { font: 500 13px/20px var(--font-sans); color: var(--ink); }
+
+/* HintBar + InputGlyph: controller/keyboard action hints */
+.bx-hints { height: var(--hint-height); display: flex; justify-content: flex-end; align-items: center; gap: var(--space-6); padding: 0 var(--space-6); background: var(--well); border-top: 1px solid var(--line); }
+.bx-hint { display: inline-flex; align-items: center; gap: var(--space-2); font: 500 12px/16px var(--font-sans); color: var(--ink-muted); }
+.bx-glyph { min-width: 20px; height: 20px; padding: 0 5px; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center;
+  border: 1.5px solid var(--ink); border-radius: var(--radius-control); color: var(--ink); font: 700 10px/1 var(--font-mono); }
+.bx-glyph--face { width: 20px; padding: 0; border-radius: var(--radius-dot); }
+
+/* ProgressBar: determinate work (shader prepare, downloads) */
+.bx-progress { display: flex; flex-direction: column; gap: 6px; }
+.bx-progress__track { height: var(--progress-height); background: var(--well); border: 1px solid var(--line); }
+.bx-progress__fill { height: 100%; background: var(--ink); }
+.bx-progress__meta { display: flex; justify-content: space-between; font: 600 12px/16px var(--font-mono); color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+
+/* TitleTile: one title in the Library grid */
+.bx-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--tile-width), 1fr)); gap: var(--space-2); }
+.bx-tile { min-height: var(--tile-height); padding: var(--space-3); display: flex; flex-direction: column; justify-content: space-between; text-align: left;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-0); color: var(--ink); cursor: pointer; box-sizing: border-box; }
+.bx-tile:hover { border-color: var(--line-control); }
+.bx-tile[aria-selected="true"] { border-color: var(--ink-muted); border-top: 3px solid var(--ink-muted); }
+.bx-tile__name { font: 600 15px/20px var(--font-sans); }
+.bx-tile__status { font: 600 12px/16px var(--font-mono); color: var(--ink-muted); }
+
+/* SaveCard: one save slot (Library > Saves, Quick Menu) */
+.bx-save { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-1) var(--space-3); padding: var(--space-3) var(--space-4);
+  background: var(--panel); border: 1px solid var(--line); text-align: left; color: var(--ink); cursor: pointer; }
+.bx-save__name { font: 600 15px/20px var(--font-sans); }
+.bx-save__size { font: 600 12px/20px var(--font-mono); color: var(--ink-muted); text-align: right; font-variant-numeric: tabular-nums; }
+.bx-save__when { grid-column: 1 / -1; font: 600 12px/16px var(--font-mono); color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+
+/* Quick Menu panel: always dark, over the dimmed game */
+.bx-quick { width: var(--sheet-share); min-width: 320px; background: var(--panel-overlay); border-right: 1px solid var(--line); display: flex; flex-direction: column; }
+.bx-quick--hdr { background: var(--panel-overlay-hdr); }
+
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

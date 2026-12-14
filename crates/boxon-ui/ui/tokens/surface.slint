@@ -4,29 +4,30 @@ import { Mode } from "mode.slint";
 import { Palette } from "palette.slint";
 
 export global Surface {
-    out property <color> ground: Mode.dark ? Palette.d-ground : Palette.l-ground;
-    out property <color> well: Mode.dark ? Palette.d-well : Palette.l-well;
+    // Every value comes from the generated Palette (brand/tokens.json, #405).
+    // INVARIANT (#339): Leanback and the in-game overlay always take the dark theme (Mode.dark).
+    out property <color> ground: Mode.dark ? Palette.ground-dark : Palette.ground-light;
+    out property <color> well: Mode.dark ? Palette.well-dark : Palette.well-light;
     out property <color> plate: Mode.overlay
-        ? Palette.d-plate.with-alpha(Mode.hdr ? 0.97 : 0.94)
-        : (Mode.dark ? Palette.d-plate : Palette.l-plate);
-    out property <color> raised: Mode.dark ? Palette.d-raised : Palette.l-plate;
-    out property <color> edge: Mode.dark ? Palette.d-edge : Palette.l-edge;
-    out property <color> ink: Mode.dark ? Palette.d-ink : Palette.l-ink;
-    out property <color> muted: Mode.overlay
-        ? Palette.d-muted-hi
-        : (Mode.dark ? Palette.d-muted : Palette.l-muted);
+        ? (Mode.hdr ? Palette.panel-overlay-hdr-dark : Palette.panel-overlay-dark)
+        : (Mode.dark ? Palette.panel-dark : Palette.panel-light);
+    // Secondary controls, the selected shell tab and toasts (brand token `control-fill`, #405).
+    out property <color> raised: Mode.dark ? Palette.control-fill-dark : Palette.control-fill-light;
+    out property <color> edge: Mode.dark ? Palette.line-dark : Palette.line-light;
+    out property <color> ink: Mode.dark ? Palette.ink-dark : Palette.ink-light;
+    out property <color> muted: Mode.dark ? Palette.ink-muted-dark : Palette.ink-muted-light;
 
-    out property <color> signal: Palette.signal;
-    out property <color> on-signal: Palette.on-signal;
+    out property <color> signal: Palette.signal-dark;
+    out property <color> on-signal: Palette.on-signal-dark;
     // Dark ink for text on solid silver / status fills (never amber).
-    out property <color> on-solid: Palette.d-ground;
-    out property <color> lid-focus: Palette.signal;
-    out property <color> lid-selected: Palette.cube-left;
-    out property <color> structure: Palette.cube-right;
-    out property <color> ok: Palette.ok;
-    out property <color> fault: Palette.fault;
+    out property <color> on-solid: Palette.ground-dark;
+    out property <color> lid-focus: Mode.dark ? Palette.focus-dark : Palette.focus-light;
+    out property <color> lid-selected: Mode.dark ? Palette.mark-face-left-dark : Palette.mark-face-left-light;
+    out property <color> structure: Mode.dark ? Palette.mark-face-right-dark : Palette.mark-face-right-light;
+    out property <color> ok: Mode.dark ? Palette.status-ok-dark : Palette.status-ok-light;
+    out property <color> fault: Mode.dark ? Palette.status-fault-dark : Palette.status-fault-light;
 
     // Read by vkback present pass when Mode.overlay is active.
-    out property <float> game-dim: Mode.hdr ? 0.25 : 0.40;
-    in-out property <float> ui-nits: 203.0;
+    out property <float> game-dim: Mode.hdr ? Palette.overlay-dim-hdr : Palette.overlay-dim-sdr;
+    in-out property <float> ui-nits: Palette.overlay-ui-nits;
 }
