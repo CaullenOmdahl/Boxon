@@ -79,6 +79,27 @@ pub fn active_output_size(valid_modes: Option<&[(u32, u32)]>) -> (u32, u32) {
         .unwrap_or((3840, 2160))
 }
 
+/// Effective internal render-target pool output size used to compute
+/// [`discovered_pool_safe_max_scale`] when `pool_check` is not patched (#363).
+///
+/// INVARIANT (#363): When `has_output_patch` is `false` (e.g. structural runtime discovery
+/// without an external `TitleProfile`), `BOXON_OUTPUT` / `BOXON_DISPLAY_MODE` only resizes
+/// the host swapchain — the title's own internal render-target pool still runs at
+/// `console_native` (`3840×2160` on Series X, `1920×1080` on Series S). Computing the
+/// pool-safe scale ceiling from `active` alone (`1920×1080`) would allow `own_scale = 1.0`
+/// on Series X and overflow the `2560×1440` render-target heap at `Game Init` (`0x80000003`).
+pub fn effective_pool_output_size(
+    active: (u32, u32),
+    console_native: (u32, u32),
+    has_output_patch: bool,
+) -> (u32, u32) {
+    if has_output_patch {
+        active
+    } else {
+        (active.0.max(console_native.0), active.1.max(console_native.1))
+    }
+}
+
 /// Maximum safe internal render-scale factor (`[2/3, 1.0]`) for an `own_scale` site without a
 /// `pool_check` override (`spec.pool_check.is_none()`), keeping internal render targets within the
 /// console `2560×1440` (`3840 × 2/3`) render-target pool ceiling so `3840×2160 @ 1.00` does not
@@ -519,6 +540,7 @@ pub unsafe fn apply_asked(
     size: usize,
     spec: Option<&ResolutionSpec>,
     frame_rate: Option<(&[crate::frame_rate::Site], Option<usize>, u32)>,
+    console_native_output: (u32, u32),
 ) {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -551,7 +573,15 @@ pub unsafe fn apply_asked(
     });
     let scale_field_off = spec.map_or(0x90, |s| s.upscaler_scale_field_offset);
     let max_own = if spec.is_some_and(|s| s.own_scale.is_some() && s.pool_check.is_none()) {
-        discovered_pool_safe_max_scale(active_output_size(spec.map(|s| s.modes.as_slice())))
+        // INVARIANT (#363): Without an `output` patch, the title's internal output stays at
+        // `console_native_output` even when `BOXON_OUTPUT` is 1080p; clamp against the larger.
+        let active = active_output_size(spec.map(|s| s.modes.as_slice()));
+        let has_output_patch = spec.is_some_and(|s| s.output.is_some());
+        discovered_pool_safe_max_scale(effective_pool_output_size(
+            active,
+            console_native_output,
+            has_output_patch,
+        ))
     } else {
         1.0
     };
@@ -1053,5 +1083,23 @@ mod tests {
         assert!((ffx - (2.0_f32 / 3.0)).abs() < 1e-6);
         assert_eq!(clamp_live_scales(1.0, 1.0, 0.67), (1.0, 1.0));
         assert_eq!(clamp_live_scales(0.5, 2.0_f32 / 3.0, 0.67), (0.5, 2.0_f32 / 3.0));
+    }
+
+    #[test]
+    fn effective_pool_output_size_respects_console_native_when_output_unpatched_363() {
+        // Series X (3840x2160 native) with 1080p BOXON_OUTPUT and no output patch must clamp to 2/3.
+        let sx_1080 = effective_pool_output_size((1920, 1080), (3840, 2160), false);
+        assert_eq!(sx_1080, (3840, 2160));
+        assert!((discovered_pool_safe_max_scale(sx_1080) - (2.0_f32 / 3.0)).abs() < 1e-6);
+
+        // Series S (1920x1080 native) with 1080p BOXON_OUTPUT still permits 1.0.
+        let ss_1080 = effective_pool_output_size((1920, 1080), (1920, 1080), false);
+        assert_eq!(ss_1080, (1920, 1080));
+        assert_eq!(discovered_pool_safe_max_scale(ss_1080), 1.0);
+
+        // With an explicit output patch, active output governs directly.
+        let patched_1080 = effective_pool_output_size((1920, 1080), (3840, 2160), true);
+        assert_eq!(patched_1080, (1920, 1080));
+        assert_eq!(discovered_pool_safe_max_scale(patched_1080), 1.0);
     }
 }
