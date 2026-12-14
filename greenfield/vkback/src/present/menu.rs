@@ -39,7 +39,7 @@ pub fn render_mini_hud(
     let margin = eh / 40;
 
     if mode == MiniHudMode::Compact {
-        let line = format!(
+        let mut line = format!(
             "{:.1} FPS  {:.1}ms  P99 {:.1}ms  VRAM {:.1}/{:.1}G",
             stats.fps,
             stats.frame_ms,
@@ -47,6 +47,10 @@ pub fn render_mini_hud(
             stats.vram_used_mb as f32 / 1024.0,
             stats.vram_budget_mb as f32 / 1024.0,
         );
+        if let Some(gov) = crate::config_overlay::governor_hud_summary() {
+            line.push_str("  ");
+            line.push_str(&gov);
+        }
         let pw = line.chars().count() as u32 * 6 * s + 2 * pad;
         let ph = line_h + 2 * pad;
         if pw + margin > ew || ph + margin > eh {
@@ -60,12 +64,14 @@ pub fn render_mini_hud(
     }
 
     // Detailed live telemetry card: FPS/1% lows, 120-frame frametime graph, VRAM bar, active settings.
+    let gov_line = crate::config_overlay::governor_hud_summary();
     let cols = 42u32;
     let header_h = 12 * s;
     let graph_h = 28 * s;
     let vram_bar_h = 4 * s;
+    let extra_gov_h = if gov_line.is_some() { line_h } else { 0 };
     let pw = (cols * 6 * s + 2 * pad).min(ew.saturating_sub(margin));
-    let ph = (header_h + pad + line_h * 2 + 2 * s + graph_h + 4 * s + line_h + vram_bar_h + 4 * s + line_h + pad)
+    let ph = (header_h + pad + line_h * 2 + 2 * s + graph_h + 4 * s + line_h + vram_bar_h + 4 * s + line_h + extra_gov_h + pad)
         .min(eh.saturating_sub(margin));
     if pw < 24 * s || ph < header_h + graph_h + 20 * s || pw + margin > ew || ph + margin > eh {
         return None;
@@ -220,6 +226,10 @@ pub fn render_mini_hud(
         crate::config_overlay::refresh_mb()
     );
     draw_text(px, pw, ph, pad, y, s, &footer, dim_col);
+    if let Some(gov) = gov_line {
+        y += line_h;
+        draw_text(px, pw, ph, pad, y, s, &gov, accent_col);
+    }
 
     Some((margin, margin, pw, ph))
 }

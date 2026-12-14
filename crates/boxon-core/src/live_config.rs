@@ -53,6 +53,12 @@ pub fn register_scale_hook(hook: fn(f32)) {
     SCALE_HOOK.store(hook as usize, Ordering::Release);
 }
 
+/// Whether a live render-scale hook has been registered by the loader (#211 capability gate).
+#[inline]
+pub fn has_scale_hook() -> bool {
+    SCALE_HOOK.load(Ordering::Acquire) != 0
+}
+
 /// Registers the loader hook called when FPS limit changes live mid-scene.
 pub fn register_fps_hook(hook: fn(u32)) {
     FPS_HOOK.store(hook as usize, Ordering::Release);
@@ -949,6 +955,14 @@ console_profile = series-x
         assert_eq!(frame_interval_override().map(|(ns, _)| ns), Some(16_666_667));
         set_live_fps_limit(FPS_LIMIT_TITLE_NATIVE);
         assert_eq!(frame_interval_override(), None);
+
+        // Scale-hook capability gate (#211).
+        SCALE_HOOK.store(0, Ordering::Release);
+        assert!(!has_scale_hook());
+        fn dummy_scale(_: f32) {}
+        register_scale_hook(dummy_scale);
+        assert!(has_scale_hook());
+        SCALE_HOOK.store(0, Ordering::Release);
 
         reset_d3d12_state_for_test();
     }

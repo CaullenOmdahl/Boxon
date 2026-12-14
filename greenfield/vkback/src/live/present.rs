@@ -34,8 +34,23 @@ impl Live {
             (self.log)(&format!("vkback live: present {} after {gap:.0} ms; profile: {}", self.stats.presents, self.be.prof_report()));
             self.frec.prof_cleared();
         }
-        self.frame_ms.push(now.duration_since(self.frame_started).as_secs_f64() * 1e3);
+        let dt_ms = now.duration_since(self.frame_started).as_secs_f64() * 1e3;
+        self.frame_ms.push(dt_ms);
         self.frame_started = now;
+        let stream_backlog = (self.be.res.texw.dirty.len() + self.be.res.texw.refused_now()) as u32;
+        self.governor.at_present(
+            dt_ms as f32,
+            self.busy_us,
+            stream_backlog,
+            now,
+            || {
+                self.be.tm.as_ref().map_or((0, 0), |t| {
+                    let b = t.m.budget(umem::Kind::Vram);
+                    (b.heap_usage, b.heap_budget)
+                })
+            },
+            &mut *self.log,
+        );
         match std::mem::take(&mut self.tele_deferred) {
             2 => {
                 (self.log)(&self.be.life_report());
@@ -146,6 +161,9 @@ impl Live {
                 (self.log)(&format!("  {}", crate::dev::vrs::report(&self.be.d.vrs, crate::config_overlay::vrs_mode())));
             }
             if let Some(line) = self.be.rtas.telemetry_summary() {
+                (self.log)(&format!("  {line}"));
+            }
+            if let Some(line) = self.governor.take_window_line() {
                 (self.log)(&format!("  {line}"));
             }
             self.be.flush_hot_notes();

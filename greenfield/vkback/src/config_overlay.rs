@@ -38,6 +38,7 @@ pub const OUTPUT_MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080
 pub const FPS_CHOICES: [u32; 9] = [30, 40, 45, 48, 60, 90, 120, 0, u32::MAX];
 pub const ANISO_CHOICES: [u8; 4] = [0, 4, 8, 16];
 pub const REFRESH_MB_CHOICES: [u32; 4] = [32, 64, 128, 256];
+pub const DYNAMIC_TARGET_CHOICES: [u32; 3] = [30, 45, 60];
 pub const RENDER_SCALE_STEPS: [u32; 12] = [50, 55, 60, 65, 67, 70, 75, 80, 85, 90, 95, 100];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -165,6 +166,24 @@ static RENDER_SCALE_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
 /// A launcher-written locked Series S/X profile: the title keeps its own scale and
 /// the tuning rows do not change it (the launcher's Custom mode does).
 static PROFILE_LOCKED: AtomicBool = AtomicBool::new(false);
+/// Opt-in closed-loop Dynamic Profile governor configuration (#211). Always disabled when
+/// `PROFILE_LOCKED` is true (Series S/X and PortWatch presets) and off by default.
+static DYNAMIC_PROFILE: AtomicBool = AtomicBool::new(false);
+static DYNAMIC_TARGET_FPS: AtomicU32 = AtomicU32::new(60);
+static DYNAMIC_MIN_SCALE_BITS: AtomicU32 = AtomicU32::new(crate::governor::SCALE_FLOOR.to_bits());
+static DYNAMIC_MAX_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+/// Reported by the PE loader via `OP_LIVE_OVERLAY` cmd 3 once a live scale hook is registered (#211).
+static SCALE_HOOK_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static DYNAMIC_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// Live governor actuator outputs (#211): kept separate from user baselines (`SHARPEN_TENTHS`,
+/// `REFRESH_MB`, `MIP_DROP`, `RENDER_SCALE_BITS`) so saving `overlay.conf` never clobbers the
+/// user's baseline settings and disabling the governor restores them on the next present.
+static GOV_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GOV_SCALE_VALID: AtomicBool = AtomicBool::new(false);
+static GOV_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static GOV_SHARPEN_TENTHS: AtomicU8 = AtomicU8::new(0);
+static GOV_REFRESH_MB: AtomicU32 = AtomicU32::new(64);
+static GOV_MIP_DROP: AtomicU8 = AtomicU8::new(0);
 static FPS_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
 static FPS_NATIVE_EXPLICIT: AtomicBool = AtomicBool::new(false);
 static UPSCALER: AtomicU32 = AtomicU32::new(6);
@@ -298,6 +317,9 @@ fn ensure_init(s: &mut OverlayState) {
     if let Ok(v) = std::env::var("VKB_QUAD_SAMPLE_FADES") {
         apply_quad_sample_fades(v.trim());
     }
+    if let Ok(v) = std::env::var("VKB_DYNAMIC_PROFILE") {
+        apply_dynamic_profile_env(v.trim());
+    }
     // INVARIANT (#218): Honor CLI/launcher `BOXON_FRAME_INTERVAL_MS` and `BOXON_FPS_LIMIT`
     // overrides over `overlay.conf` in `vkback` so `OP_LIVE_FRAME` / `OP_LIVE_OVERLAY` never
     // clobber `boxon_core::live_config` back to a stale `overlay.conf` `fps_limit` on frame 1.
@@ -371,6 +393,19 @@ fn apply_conf_text(s: &mut OverlayState, text: &str) {
             },
             "vrs_mode" => if let Some(m) = crate::dev::vrs::VrsMode::parse(v) { VRS_MODE.store(m as u8, Ordering::Relaxed); },
             "quad_sample_fades" => apply_quad_sample_fades(v),
+            "dynamic_profile" => apply_dynamic_profile_env(v),
+            "dynamic_target_fps" => if let Ok(fps) = v.parse::<u32>() && (1..=1000).contains(&fps) {
+                DYNAMIC_TARGET_FPS.store(fps, Ordering::Relaxed);
+                DYNAMIC_EPOCH.fetch_add(1, Ordering::Relaxed);
+            },
+            "dynamic_min_scale" => if let Ok(sc) = v.parse::<f32>() && sc.is_finite() && (0.5..=1.0).contains(&sc) {
+                DYNAMIC_MIN_SCALE_BITS.store(sc.max(crate::governor::SCALE_FLOOR).to_bits(), Ordering::Relaxed);
+                DYNAMIC_EPOCH.fetch_add(1, Ordering::Relaxed);
+            },
+            "dynamic_max_scale" => if let Ok(sc) = v.parse::<f32>() && sc.is_finite() && (0.5..=1.0).contains(&sc) {
+                DYNAMIC_MAX_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
+                DYNAMIC_EPOCH.fetch_add(1, Ordering::Relaxed);
+            },
             "mini_hud" => if let Some(m) = MiniHudMode::parse(v) { MINI_HUD.store(m as u8, Ordering::Relaxed); },
             "render_scale" => if v.eq_ignore_ascii_case("auto") {
                 RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
@@ -433,7 +468,7 @@ fn format_conf(s: &OverlayState) -> String {
          console_profile = {console}\n\
          profile_mode = {profile_mode}\n",
         present_mode().as_str(),
-        refresh_mb(),
+        REFRESH_MB.load(Ordering::Relaxed),
         mini_hud_mode().as_str(),
     );
     let fps = FPS_LIMIT.load(Ordering::Relaxed);
@@ -443,7 +478,7 @@ fn format_conf(s: &OverlayState) -> String {
     } else if FPS_NATIVE_EXPLICIT.load(Ordering::Relaxed) {
         out.push_str("fps_limit = native\n");
     }
-    let drop = mip_drop();
+    let drop = u32::from(MIP_DROP.load(Ordering::Relaxed).min(3));
     if drop > 0 {
         out.push_str(&format!("mip_drop = {drop}\n"));
     }
@@ -467,6 +502,20 @@ fn format_conf(s: &OverlayState) -> String {
     out.push_str(&format!("vrs_mode = {}\n", crate::dev::vrs::VrsMode::from_u8(VRS_MODE.load(Ordering::Relaxed)).as_str()));
     out.push_str(if QUAD_SAMPLE_FADES.load(Ordering::Relaxed) { "quad_sample_fades = on\n" } else { "quad_sample_fades = off\n" });
     out.push_str(&format!("present_filter = {}\n", PresentFilter::from_u8(PRESENT_FILTER.load(Ordering::Relaxed)).as_str()));
+    let dyn_on = DYNAMIC_PROFILE.load(Ordering::Relaxed);
+    let dyn_fps = DYNAMIC_TARGET_FPS.load(Ordering::Relaxed);
+    let dyn_min = f32::from_bits(DYNAMIC_MIN_SCALE_BITS.load(Ordering::Relaxed));
+    let dyn_max = f32::from_bits(DYNAMIC_MAX_SCALE_BITS.load(Ordering::Relaxed));
+    out.push_str(if dyn_on { "dynamic_profile = on\n" } else { "dynamic_profile = off\n" });
+    if dyn_on
+        || dyn_fps != 60
+        || (dyn_min - crate::governor::SCALE_FLOOR).abs() > 1e-4
+        || (dyn_max - 1.0).abs() > 1e-4
+    {
+        out.push_str(&format!(
+            "dynamic_target_fps = {dyn_fps}\ndynamic_min_scale = {dyn_min:.2}\ndynamic_max_scale = {dyn_max:.2}\n"
+        ));
+    }
     for (key, v) in ["hdr_mode", "hdr_peak_nits"].iter().zip(&s.hdr)
     {
         if let Some(v) = v {
@@ -492,6 +541,28 @@ fn apply_quad_sample_fades(v: &str) {
         "0" | "false" | "off" => QUAD_SAMPLE_FADES.store(false, Ordering::Relaxed),
         "1" | "true" | "on" => QUAD_SAMPLE_FADES.store(true, Ordering::Relaxed),
         _ => {}
+    }
+}
+
+/// Parses `dynamic_profile` / `VKB_DYNAMIC_PROFILE` (`off|on|30|45|60`; numeric values enable the
+/// governor at that target FPS, #211).
+fn apply_dynamic_profile_env(v: &str) {
+    match v.to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" => {
+            DYNAMIC_PROFILE.store(false, Ordering::Relaxed);
+            DYNAMIC_EPOCH.fetch_add(1, Ordering::Relaxed);
+        }
+        "1" | "true" | "on" => {
+            DYNAMIC_PROFILE.store(true, Ordering::Relaxed);
+            DYNAMIC_EPOCH.fetch_add(1, Ordering::Relaxed);
+        }
+        other => {
+            if let Ok(fps) = other.parse::<u32>() && (1..=1000).contains(&fps) {
+                DYNAMIC_TARGET_FPS.store(fps, Ordering::Relaxed);
+                DYNAMIC_PROFILE.store(true, Ordering::Relaxed);
+                DYNAMIC_EPOCH.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -701,8 +772,17 @@ pub fn sampler_epoch() -> u64 {
 }
 
 #[inline]
+fn governor_active() -> bool {
+    GOV_ACTIVE.load(Ordering::Relaxed) && !PROFILE_LOCKED.load(Ordering::Relaxed)
+}
+
+#[inline]
 pub fn sharpen() -> f32 {
-    let t = SHARPEN_TENTHS.load(Ordering::Relaxed);
+    let t = if governor_active() {
+        GOV_SHARPEN_TENTHS.load(Ordering::Relaxed)
+    } else {
+        SHARPEN_TENTHS.load(Ordering::Relaxed)
+    };
     if t == 0 { 0.0 } else { f32::from(t) * 0.1 }
 }
 
@@ -722,7 +802,11 @@ pub fn present_filter() -> PresentFilter {
 
 #[inline]
 pub fn refresh_mb() -> u32 {
-    REFRESH_MB.load(Ordering::Relaxed)
+    if governor_active() {
+        GOV_REFRESH_MB.load(Ordering::Relaxed)
+    } else {
+        REFRESH_MB.load(Ordering::Relaxed)
+    }
 }
 
 #[inline]
@@ -732,7 +816,12 @@ pub fn refresh_budget_bytes() -> u64 {
 
 #[inline]
 pub fn mip_drop() -> u32 {
-    u32::from(MIP_DROP.load(Ordering::Relaxed).min(3))
+    let raw = if governor_active() {
+        GOV_MIP_DROP.load(Ordering::Relaxed)
+    } else {
+        MIP_DROP.load(Ordering::Relaxed)
+    };
+    u32::from(raw.min(3))
 }
 
 #[inline]
@@ -826,8 +915,111 @@ pub fn ui_epoch() -> u64 {
     UI_EPOCH.load(Ordering::Relaxed)
 }
 
+/// Reports whether the PE loader registered a live render-scale hook (`OP_LIVE_OVERLAY` cmd 3,
+/// #211 Axis A capability gate).
+pub fn set_scale_hook_available(on: bool) {
+    if SCALE_HOOK_AVAILABLE.swap(on, Ordering::Relaxed) != on {
+        DYNAMIC_EPOCH.fetch_add(1, Ordering::Relaxed);
+        UI_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether a live render-scale hook is available for Dynamic Profile Axis A (#211).
+#[inline]
+pub fn scale_hook_available() -> bool {
+    SCALE_HOOK_AVAILABLE.load(Ordering::Relaxed)
+}
+
+/// Whether the closed-loop Dynamic Profile governor is enabled for this session (#211).
+///
+/// INVARIANT (#211): strictly opt-in and force-disabled in locked Series S/X and PortWatch
+/// profiles (AGENTS.md Rule 8 & Rule 10) so deterministic benchmark/hardware presets are never
+/// altered by dynamic scaling.
+#[inline]
+pub fn dynamic_profile_enabled() -> bool {
+    if !INIT_DONE.load(Ordering::Acquire) {
+        let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
+        ensure_init(&mut g);
+    }
+    DYNAMIC_PROFILE.load(Ordering::Relaxed) && !PROFILE_LOCKED.load(Ordering::Relaxed)
+}
+
+/// Monotonic revision bumped whenever Dynamic Profile settings, user baselines, or scale-hook
+/// availability change (#211).
+#[inline]
+pub fn dynamic_epoch() -> u64 {
+    DYNAMIC_EPOCH.load(Ordering::Relaxed)
+}
+
+/// Builds the current [`crate::governor::GovernorConfig`] from user baselines and Dynamic Profile
+/// settings (#211).
+pub fn governor_config() -> crate::governor::GovernorConfig {
+    let base_sh = SHARPEN_TENTHS.load(Ordering::Relaxed);
+    let base_sharpen = if base_sh == 0 { 0.0 } else { f32::from(base_sh) * 0.1 };
+    let initial_scale = if RENDER_SCALE_OVERRIDDEN.load(Ordering::Relaxed) {
+        f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed))
+    } else {
+        1.0
+    };
+    crate::governor::GovernorConfig {
+        target_fps: DYNAMIC_TARGET_FPS.load(Ordering::Relaxed).clamp(1, 1000),
+        min_scale: f32::from_bits(DYNAMIC_MIN_SCALE_BITS.load(Ordering::Relaxed)),
+        max_scale: f32::from_bits(DYNAMIC_MAX_SCALE_BITS.load(Ordering::Relaxed)),
+        initial_scale,
+        base_sharpen,
+        base_refresh_mb: REFRESH_MB.load(Ordering::Relaxed),
+        base_mip_drop: u32::from(MIP_DROP.load(Ordering::Relaxed).min(3)),
+        scale_hook: SCALE_HOOK_AVAILABLE.load(Ordering::Relaxed),
+    }
+}
+
+/// Publishes one [`crate::governor::GovernorDecision`] to the live actuator atomics (#211).
+pub fn apply_governor_decision(d: &crate::governor::GovernorDecision) {
+    match d.scale {
+        Some(sc) => {
+            GOV_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
+            GOV_SCALE_VALID.store(true, Ordering::Relaxed);
+        }
+        None => GOV_SCALE_VALID.store(false, Ordering::Relaxed),
+    }
+    let sh_tenths = if d.sharpen <= 0.05 {
+        0
+    } else {
+        ((d.sharpen * 10.0).round() as u8).clamp(1, 10)
+    };
+    GOV_SHARPEN_TENTHS.store(sh_tenths, Ordering::Relaxed);
+    GOV_REFRESH_MB.store(d.refresh_mb, Ordering::Relaxed);
+    GOV_MIP_DROP.store(d.mip_drop.min(3) as u8, Ordering::Relaxed);
+    GOV_ACTIVE.store(true, Ordering::Release);
+}
+
+/// Clears active governor overrides so `sharpen()`, `refresh_mb()`, `mip_drop()`, and
+/// `live_pe_outputs()` immediately return the user's saved baselines (#211).
+pub fn clear_governor_decision() {
+    GOV_ACTIVE.store(false, Ordering::Release);
+    GOV_SCALE_VALID.store(false, Ordering::Relaxed);
+}
+
+/// Short Mini-HUD status line while the Dynamic Profile governor is active (#211).
+pub fn governor_hud_summary() -> Option<String> {
+    if !governor_active() {
+        return None;
+    }
+    let target = DYNAMIC_TARGET_FPS.load(Ordering::Relaxed);
+    let detile = GOV_REFRESH_MB.load(Ordering::Relaxed);
+    let sh = sharpen();
+    if GOV_SCALE_VALID.load(Ordering::Relaxed) {
+        let sc = f32::from_bits(GOV_SCALE_BITS.load(Ordering::Relaxed));
+        Some(format!("DRS {sc:.2}x ({target}t)  RCAS {sh:.1}  DETILE {detile}M"))
+    } else {
+        Some(format!("DYN (NO DRS)  DETILE {detile}M"))
+    }
+}
+
 pub fn live_pe_outputs() -> (u64, u64, u64) {
-    let scale_bits = if RENDER_SCALE_OVERRIDDEN.load(Ordering::Relaxed) {
+    let scale_bits = if governor_active() && GOV_SCALE_VALID.load(Ordering::Relaxed) {
+        u64::from(GOV_SCALE_BITS.load(Ordering::Relaxed))
+    } else if RENDER_SCALE_OVERRIDDEN.load(Ordering::Relaxed) {
         u64::from(RENDER_SCALE_BITS.load(Ordering::Relaxed))
     } else {
         0
@@ -918,7 +1110,7 @@ const RENDERER_ROWS: usize = 10;
 fn row_count(g: &OverlayState) -> usize {
     match g.tab {
         Tab::Renderer => RENDERER_ROWS,
-        Tab::Display => 4,
+        Tab::Display => 5,
         Tab::ExternalConfig => match &g.ext_schema {
             None => 1,
             Some(schema) => usize::from(!schema.presets.is_empty()) + schema.fields.len() + 1,
@@ -982,12 +1174,14 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
                         cur + 1
                     };
                     SHARPEN_TENTHS.store(next, Ordering::Relaxed);
+                    DYNAMIC_EPOCH.fetch_add(1, Ordering::Relaxed);
                 }
                 4 => {
                     let cur = REFRESH_MB.load(Ordering::Relaxed);
                     let idx = REFRESH_MB_CHOICES.iter().position(|&m| m == cur).unwrap_or(1);
                     let next = REFRESH_MB_CHOICES[cycle_index(REFRESH_MB_CHOICES.len(), idx, dir)];
                     REFRESH_MB.store(next, Ordering::Relaxed);
+                    DYNAMIC_EPOCH.fetch_add(1, Ordering::Relaxed);
                 }
                 5 => {
                     let cur = MINI_HUD.load(Ordering::Relaxed) as usize;
@@ -996,6 +1190,7 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
                 6 => {
                     let cur = MIP_DROP.load(Ordering::Relaxed).min(2) as usize;
                     MIP_DROP.store(cycle_index(3, cur, dir) as u8, Ordering::Relaxed);
+                    DYNAMIC_EPOCH.fetch_add(1, Ordering::Relaxed);
                 }
                 // Variable Rate Shading (#214): disabled (no change, no save) on a device without it.
                 7 => {
@@ -1038,6 +1233,7 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
                     let val = if pct == 67 { 2.0_f32 / 3.0 } else { pct as f32 / 100.0 };
                     RENDER_SCALE_BITS.store(val.to_bits(), Ordering::Relaxed);
                     RENDER_SCALE_OVERRIDDEN.store(true, Ordering::Relaxed);
+                    DYNAMIC_EPOCH.fetch_add(1, Ordering::Relaxed);
                 }
                 1 => {
                     let cur = FPS_LIMIT.load(Ordering::Relaxed);
@@ -1051,6 +1247,26 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
                 }
                 3 => {
                     g.console_profile = cycle_index(2, g.console_profile as usize, dir) as u8;
+                }
+                // Closed-loop Dynamic Profile governor (#211): Off / Target 30 / Target 45 / Target 60.
+                4 => {
+                    let cur_slot = if !DYNAMIC_PROFILE.load(Ordering::Relaxed) {
+                        0usize
+                    } else {
+                        let fps = DYNAMIC_TARGET_FPS.load(Ordering::Relaxed);
+                        DYNAMIC_TARGET_CHOICES
+                            .iter()
+                            .position(|&t| t == fps)
+                            .map_or(3, |i| i + 1)
+                    };
+                    let next_slot = cycle_index(DYNAMIC_TARGET_CHOICES.len() + 1, cur_slot, dir);
+                    if next_slot == 0 {
+                        DYNAMIC_PROFILE.store(false, Ordering::Relaxed);
+                    } else {
+                        DYNAMIC_TARGET_FPS.store(DYNAMIC_TARGET_CHOICES[next_slot - 1], Ordering::Relaxed);
+                        DYNAMIC_PROFILE.store(true, Ordering::Relaxed);
+                    }
+                    DYNAMIC_EPOCH.fetch_add(1, Ordering::Relaxed);
                 }
                 _ => {}
             }
@@ -1157,11 +1373,17 @@ pub fn snapshot() -> MenuSnapshot {
             } else {
                 "Native".to_owned()
             };
+            let dyn_val = if !dynamic_profile_enabled() {
+                "Off".to_owned()
+            } else {
+                format!("Target {} FPS", DYNAMIC_TARGET_FPS.load(Ordering::Relaxed))
+            };
             vec![
                 MenuRow { label: format!("Render Scale{fsr_tag}{lock_tag}"), value: scale, restart_required: false },
                 MenuRow { label: "FPS Limit".into(), value: fps_val, restart_required: false },
                 MenuRow { label: "Output Res".into(), value: format!("{ow}x{oh}"), restart_required: true },
                 MenuRow { label: "Console Profile".into(), value: console.into(), restart_required: true },
+                MenuRow { label: format!("Dynamic Governor{lock_tag}"), value: dyn_val, restart_required: false },
             ]
         }
         Tab::ExternalConfig => match g.ext_schema.as_ref() {
@@ -1609,5 +1831,113 @@ precision = 2
         RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
         FPS_LIMIT.store(u32::MAX, Ordering::Relaxed);
         FPS_NATIVE_EXPLICIT.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn dynamic_profile_defaults_off_locks_under_series_profile_and_preserves_baselines_211() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        INIT_DONE.store(true, Ordering::Release);
+        PROFILE_LOCKED.store(false, Ordering::Relaxed);
+        DYNAMIC_PROFILE.store(false, Ordering::Relaxed);
+        DYNAMIC_TARGET_FPS.store(60, Ordering::Relaxed);
+        DYNAMIC_MIN_SCALE_BITS.store(crate::governor::SCALE_FLOOR.to_bits(), Ordering::Relaxed);
+        DYNAMIC_MAX_SCALE_BITS.store(1.0_f32.to_bits(), Ordering::Relaxed);
+        SCALE_HOOK_AVAILABLE.store(false, Ordering::Relaxed);
+        SHARPEN_TENTHS.store(2, Ordering::Relaxed);
+        REFRESH_MB.store(64, Ordering::Relaxed);
+        MIP_DROP.store(0, Ordering::Relaxed);
+        RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
+        clear_governor_decision();
+
+        // Off by default.
+        assert!(!dynamic_profile_enabled());
+        assert_eq!(governor_hud_summary(), None);
+
+        // Round-trip overlay.conf keys.
+        let mut g = OverlayState { initialized: true, ..Default::default() };
+        apply_conf_text(
+            &mut g,
+            "dynamic_profile = on\ndynamic_target_fps = 45\ndynamic_min_scale = 0.70\ndynamic_max_scale = 0.95\n",
+        );
+        assert!(dynamic_profile_enabled());
+        let cfg = governor_config();
+        assert_eq!(cfg.target_fps, 45);
+        assert!((cfg.min_scale - 0.70).abs() < 1e-4);
+        assert!((cfg.max_scale - 0.95).abs() < 1e-4);
+        assert!(!cfg.scale_hook);
+        set_scale_hook_available(true);
+        assert!(governor_config().scale_hook);
+
+        // Active governor decision drives live getters without clobbering saved baselines.
+        let dec = crate::governor::GovernorDecision {
+            scale: Some(0.80),
+            sharpen: 0.4,
+            refresh_mb: 32,
+            mip_drop: 1,
+            bound: crate::governor::Bound::Gpu,
+            scale_step: Some((0.85, 0.80)),
+            refresh_step: None,
+            mip_drop_step: None,
+            fast_ms: Some(25.0),
+            slow_ms: Some(24.0),
+        };
+        apply_governor_decision(&dec);
+        assert!((sharpen() - 0.4).abs() < 1e-4);
+        assert_eq!(refresh_mb(), 32);
+        assert_eq!(mip_drop(), 1);
+        assert_eq!(live_pe_outputs().0, u64::from(0.80_f32.to_bits()));
+        assert!(governor_hud_summary().unwrap().contains("DRS 0.80x (45t)"));
+
+        let saved = format_conf(&g);
+        assert!(saved.contains("sharpen = 0.2\n"));
+        assert!(saved.contains("refresh_mb = 64\n"));
+        assert!(!saved.contains("mip_drop = 1"));
+        assert!(saved.contains("dynamic_profile = on\n"));
+        assert!(saved.contains("dynamic_target_fps = 45\n"));
+
+        // Locked Series S/X profile force-disables the governor and its outputs (Rule 8 & Rule 10).
+        PROFILE_LOCKED.store(true, Ordering::Relaxed);
+        assert!(!dynamic_profile_enabled());
+        assert!((sharpen() - 0.2).abs() < 1e-4);
+        assert_eq!(refresh_mb(), 64);
+        assert_eq!(mip_drop(), 0);
+        assert_eq!(live_pe_outputs().0, 0);
+        assert_eq!(governor_hud_summary(), None);
+
+        // Clearing the governor restores baselines immediately under Custom mode too.
+        PROFILE_LOCKED.store(false, Ordering::Relaxed);
+        clear_governor_decision();
+        assert!((sharpen() - 0.2).abs() < 1e-4);
+        assert_eq!(refresh_mb(), 64);
+        assert_eq!(mip_drop(), 0);
+        assert_eq!(live_pe_outputs().0, 0);
+
+        // F10 Display tab row 4 cycles Off -> 30 -> 45 -> 60 -> Off.
+        DYNAMIC_PROFILE.store(false, Ordering::Relaxed);
+        {
+            let mut st = state().lock().unwrap();
+            *st = OverlayState { initialized: true, tab: Tab::Display, selected: 4, ..Default::default() };
+        }
+        OPEN.store(true, Ordering::Relaxed);
+        nav(NAV_RIGHT);
+        assert!(dynamic_profile_enabled() && DYNAMIC_TARGET_FPS.load(Ordering::Relaxed) == 30);
+        nav(NAV_RIGHT);
+        assert!(dynamic_profile_enabled() && DYNAMIC_TARGET_FPS.load(Ordering::Relaxed) == 45);
+        nav(NAV_RIGHT);
+        assert!(dynamic_profile_enabled() && DYNAMIC_TARGET_FPS.load(Ordering::Relaxed) == 60);
+        nav(NAV_RIGHT);
+        assert!(!dynamic_profile_enabled());
+
+        // Restore defaults for other tests.
+        OPEN.store(false, Ordering::Relaxed);
+        DYNAMIC_PROFILE.store(false, Ordering::Relaxed);
+        DYNAMIC_TARGET_FPS.store(60, Ordering::Relaxed);
+        DYNAMIC_MIN_SCALE_BITS.store(crate::governor::SCALE_FLOOR.to_bits(), Ordering::Relaxed);
+        DYNAMIC_MAX_SCALE_BITS.store(1.0_f32.to_bits(), Ordering::Relaxed);
+        SCALE_HOOK_AVAILABLE.store(false, Ordering::Relaxed);
+        SHARPEN_TENTHS.store(0, Ordering::Relaxed);
+        REFRESH_MB.store(64, Ordering::Relaxed);
+        MIP_DROP.store(0, Ordering::Relaxed);
+        clear_governor_decision();
     }
 }

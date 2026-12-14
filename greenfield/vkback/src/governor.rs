@@ -35,9 +35,11 @@
 //! a CPU-bound overload never lowers the scale, because a smaller GPU load would not move a
 //! frame whose ceiling is the CPU.
 //!
-//! Wiring status: library only. Nothing in the runtime, `overlay.conf`, the F10 overlay or
-//! `boxon-gui` constructs a governor yet (AGENTS.md rule 15: no control is exposed until the
-//! live loop, the scale hook and the profile force-off are wired and verified together).
+//! Wiring status: wired end-to-end into `config_overlay` (`overlay.conf`, `VKB_DYNAMIC_PROFILE`,
+//! and the `F10 -> Display` row), `present/menu` (Mini-HUD status), `live/present`
+//! (`LiveGovernor`), and the PE scale-hook capability gate (`boxon_core::live_config::has_scale_hook`
+//! over `OP_LIVE_OVERLAY` cmd 3). Strictly opt-in (`off` by default) and force-disabled in locked
+//! Series S/X and PortWatch profiles (AGENTS.md rules 8, 10, 15).
 
 /// Render-scale steps the governor moves along, lowest first (the issue's quantized table).
 pub const SCALE_STEPS: [f32; 8] = [0.67, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00];
@@ -530,6 +532,131 @@ impl Governor {
         }
         let to = self.mip_drop();
         (to != from).then_some((from, to))
+    }
+}
+
+/// Per-session runtime adapter owned by `Live` (`live/present.rs`, #211).
+///
+/// Zero-cost when `config_overlay::dynamic_profile_enabled()` is false (one relaxed atomic load).
+/// When enabled, caches the VRAM budget query at 50 ms intervals, rebuilds the inner [`Governor`]
+/// whenever `config_overlay::dynamic_epoch()` changes, pushes each [`GovernorDecision`] to the
+/// live actuator atomics without clobbering saved user baselines, and formats a 60-present
+/// transition summary for `vk.log`.
+#[derive(Default)]
+pub struct LiveGovernor {
+    gov: Option<Governor>,
+    last_epoch: u64,
+    last_busy_us: u64,
+    vram_cached: (Option<std::time::Instant>, u64, u64),
+    no_hook_logged: bool,
+    window_steps: u32,
+    last_transition: Option<String>,
+}
+
+impl LiveGovernor {
+    /// Runs one present tick on `vkback-live`.
+    pub fn at_present<F, L>(
+        &mut self,
+        frame_ms: f32,
+        busy_us: u64,
+        stream_backlog: u32,
+        now: std::time::Instant,
+        vram_query: F,
+        log: &mut L,
+    ) where
+        F: FnOnce() -> (u64, u64),
+        L: FnMut(&str) + ?Sized,
+    {
+        let cpu_ms = busy_us.saturating_sub(self.last_busy_us) as f32 / 1000.0;
+        self.last_busy_us = busy_us;
+
+        if !crate::config_overlay::dynamic_profile_enabled() {
+            if self.gov.take().is_some() {
+                crate::config_overlay::clear_governor_decision();
+                self.no_hook_logged = false;
+                self.window_steps = 0;
+                self.last_transition = None;
+            }
+            return;
+        }
+
+        let epoch = crate::config_overlay::dynamic_epoch();
+        if self.gov.is_none() || self.last_epoch != epoch {
+            let cfg = crate::config_overlay::governor_config();
+            if !cfg.scale_hook && !self.no_hook_logged {
+                log("governor: DRS unavailable (no scale hook); pacing streaming/VRAM only");
+                self.no_hook_logged = true;
+            } else if cfg.scale_hook {
+                self.no_hook_logged = false;
+            }
+            let g = Governor::new(cfg);
+            let cur = g.current();
+            crate::config_overlay::apply_governor_decision(&cur);
+            self.gov = Some(g);
+            self.last_epoch = epoch;
+        }
+
+        let (vram_used, vram_budget) = match self.vram_cached.0 {
+            Some(ts) if now.duration_since(ts).as_millis() < 50 => (self.vram_cached.1, self.vram_cached.2),
+            _ => {
+                let (used, budget) = vram_query();
+                self.vram_cached = (Some(now), used, budget);
+                (used, budget)
+            }
+        };
+
+        let Some(g) = self.gov.as_mut() else { return };
+        let d = g.tick(FrameSample {
+            frame_ms,
+            cpu_ms,
+            stream_backlog,
+            vram_used,
+            vram_budget,
+        });
+        crate::config_overlay::apply_governor_decision(&d);
+
+        if let Some((from, to)) = d.scale_step {
+            self.window_steps += 1;
+            let t = g.config().target_ms();
+            let (metric, cmp, bound) = if to < from {
+                (d.fast_ms.unwrap_or(frame_ms), ">", format!("{:.1} ms, gpu-bound", OVERLOAD * t))
+            } else {
+                (d.slow_ms.unwrap_or(frame_ms), "<", format!("{:.1} ms, headroom", HEADROOM * t))
+            };
+            self.last_transition = Some(format!(
+                "scale {from:.2} -> {to:.2} (trimmed {metric:.1} ms {cmp} {bound})"
+            ));
+        } else if let Some((from, to)) = d.refresh_step {
+            self.window_steps += 1;
+            self.last_transition = Some(format!("detile {from} -> {to} MiB (backlog={stream_backlog})"));
+        } else if let Some((from, to)) = d.mip_drop_step {
+            self.window_steps += 1;
+            self.last_transition = Some(format!("mip_drop {from} -> {to}"));
+        }
+    }
+
+    /// Formats the 60-present `vk.log` summary line when the governor is active, and resets the
+    /// window transition counter.
+    pub fn take_window_line(&mut self) -> Option<String> {
+        let g = self.gov.as_ref()?;
+        let steps = std::mem::take(&mut self.window_steps);
+        let trans = self.last_transition.take();
+        let cur = g.current();
+        let target = g.config().target_fps;
+        if let Some(t) = trans {
+            Some(format!("governor: {t}, steps={steps} (target {target} fps)"))
+        } else {
+            match cur.scale {
+                Some(sc) => Some(format!(
+                    "governor: active target={target} fps scale={sc:.2} sharpen={:.1} detile={}M mip_drop={} steps=0",
+                    cur.sharpen, cur.refresh_mb, cur.mip_drop
+                )),
+                None => Some(format!(
+                    "governor: active target={target} fps scale=n/a (no hook) detile={}M mip_drop={} steps=0",
+                    cur.refresh_mb, cur.mip_drop
+                )),
+            }
+        }
     }
 }
 

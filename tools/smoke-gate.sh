@@ -362,6 +362,8 @@ export VKB_LIVE_LOG="$LIVE_DIR/vk.log"
 export VKB_LIVE_SHOT="$LIVE_DIR/shot"
 export VKB_TEXCHECK_LIMIT="$TEXCHECK_LIMIT"
 export VKB_PORTWATCH_CSV="$LIVE_DIR/portwatch-frametimes.csv"
+# #211: Dynamic Profile governor is opt-in and force-off by default in deterministic smoke/bench runs.
+export VKB_DYNAMIC_PROFILE="${VKB_DYNAMIC_PROFILE:-off}"
 
 REPLAY_FILE=""
 REPLAY_GATE="$OUT_DIR/replay.gate"
