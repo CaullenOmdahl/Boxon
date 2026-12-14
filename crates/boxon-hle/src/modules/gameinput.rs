@@ -645,9 +645,11 @@ impl Hub {
         for act in actions {
             boxon_gpu_vk::overlay_nav(act);
         }
-        if was_open || boxon_core::live_config::is_overlay_open() {
-            mask_inputs_for_overlay(&mut pads, &mut keys);
-        }
+        let is_open = boxon_core::live_config::is_overlay_open();
+        // INVARIANT (#394): Mask all title inputs while the overlay is open, latch any buttons/keys
+        // still held on close until released, and suppress View+Menu while held together before the
+        // 250 ms combo threshold so neither leaks as a spurious in-game press.
+        lock(&TRACKER).mask_for_title(&mut pads, &mut keys, was_open || is_open);
         let events = self.state().poll(&self.devices, pads, keys);
         self.deliver(events);
     }
@@ -706,6 +708,12 @@ struct OverlayInputTracker {
     prev_guide: bool,
     prev_nav_mask: u16,
     repeat_ticks: [u16; 4],
+    /// Per-pad buttons held while the overlay was open (or during a View+Menu chord) that must
+    /// remain masked from the title until released (#394).
+    latched_pad_buttons: [u32; PADS],
+    /// 256-bit bitmap of `virtual_key` codes held while the overlay was open that must remain
+    /// masked from the title until released (#394).
+    latched_keys: [u64; 4],
 }
 
 impl OverlayInputTracker {
@@ -716,6 +724,8 @@ impl OverlayInputTracker {
             prev_guide: false,
             prev_nav_mask: 0,
             repeat_ticks: [0; 4],
+            latched_pad_buttons: [0; PADS],
+            latched_keys: [0; 4],
         }
     }
 
@@ -856,6 +866,68 @@ impl OverlayInputTracker {
         }
         actions
     }
+
+    /// Masks inputs that belong to the overlay or an in-progress View+Menu chord so they never
+    /// leak to the title (#394):
+    /// - While `overlay_open` is true, snapshots all held pad buttons and virtual keys into the
+    ///   per-input release latch and zeroes the title-visible state.
+    /// - While `overlay_open` is false, masks any pad's `VIEW | MENU` chord while both are held
+    ///   together (latching both until released) and continues masking every latched button/key
+    ///   from the prior close until that specific input is released.
+    fn mask_for_title(
+        &mut self,
+        pads: &mut [Option<PadState>; PADS],
+        keys: &mut Vec<KeyState>,
+        overlay_open: bool,
+    ) {
+        if overlay_open {
+            for (slot, pad) in pads.iter().enumerate() {
+                self.latched_pad_buttons[slot] = pad.map_or(0, |p| p.buttons);
+            }
+            self.latched_keys = keys_bitmap(keys);
+            mask_inputs_for_overlay(pads, keys);
+            return;
+        }
+
+        for (slot, pad) in pads.iter_mut().enumerate() {
+            if let Some(p) = pad.as_mut() {
+                // INVARIANT (#394): Suppress View+Menu while both are held together (before the
+                // 250 ms combo threshold) and latch both bits so staggered release never leaks.
+                if p.buttons & (VIEW | MENU) == (VIEW | MENU) {
+                    self.latched_pad_buttons[slot] |= VIEW | MENU;
+                }
+                self.latched_pad_buttons[slot] &= p.buttons;
+                p.buttons &= !self.latched_pad_buttons[slot];
+            } else {
+                self.latched_pad_buttons[slot] = 0;
+            }
+        }
+
+        let current_keys = keys_bitmap(keys);
+        for (latched, current) in self.latched_keys.iter_mut().zip(current_keys.iter()) {
+            *latched &= *current;
+        }
+        if self.latched_keys != [0; 4] {
+            let latched = self.latched_keys;
+            keys.retain(|k| !key_bit_is_set(&latched, k.virtual_key));
+        }
+    }
+}
+
+#[inline]
+fn keys_bitmap(keys: &[KeyState]) -> [u64; 4] {
+    let mut map = [0u64; 4];
+    for k in keys {
+        let vk = usize::from(k.virtual_key);
+        map[vk >> 6] |= 1u64 << (vk & 63);
+    }
+    map
+}
+
+#[inline]
+fn key_bit_is_set(map: &[u64; 4], vk: u8) -> bool {
+    let vk = usize::from(vk);
+    (map[vk >> 6] & (1u64 << (vk & 63))) != 0
 }
 
 /// Masks controller and keyboard state from the title while the overlay is open, keeping
@@ -4066,5 +4138,148 @@ mod tests {
                 .step_at_with_guide(&pads, &[], true, false, t0 + Duration::from_millis(360))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn held_inputs_at_overlay_close_stay_masked_until_released_394() {
+        let mut tracker = OverlayInputTracker::new();
+        let mut pads: [Option<PadState>; PADS] = [
+            Some(PadState {
+                buttons: A | B,
+                ..PadState::default()
+            }),
+            None,
+            None,
+            None,
+        ];
+        let mut keys = vec![
+            KeyState {
+                virtual_key: 0x0D, // Enter
+                ..Default::default()
+            },
+            KeyState {
+                virtual_key: 0x1B, // Esc
+                ..Default::default()
+            },
+        ];
+
+        // While open, everything is masked and currently held buttons/keys are latched.
+        tracker.mask_for_title(&mut pads, &mut keys, true);
+        assert_eq!(pads[0].unwrap().buttons, 0);
+        assert!(keys.is_empty());
+
+        // Immediately after close, A, B, Enter, and Esc are still held, while X and Space are newly pressed.
+        pads[0] = Some(PadState {
+            buttons: A | B | X,
+            ..PadState::default()
+        });
+        keys = vec![
+            KeyState {
+                virtual_key: 0x0D,
+                ..Default::default()
+            },
+            KeyState {
+                virtual_key: 0x1B,
+                ..Default::default()
+            },
+            KeyState {
+                virtual_key: 0x20, // Space
+                ..Default::default()
+            },
+        ];
+        tracker.mask_for_title(&mut pads, &mut keys, false);
+        assert_eq!(pads[0].unwrap().buttons, X);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].virtual_key, 0x20);
+
+        // Release A and Enter while keeping B and Esc held.
+        pads[0] = Some(PadState {
+            buttons: B,
+            ..PadState::default()
+        });
+        keys = vec![KeyState {
+            virtual_key: 0x1B,
+            ..Default::default()
+        }];
+        tracker.mask_for_title(&mut pads, &mut keys, false);
+        assert_eq!(pads[0].unwrap().buttons, 0);
+        assert!(keys.is_empty());
+
+        // Fresh press of A and Enter now passes through; B and Esc remain masked until released.
+        pads[0] = Some(PadState {
+            buttons: A | B,
+            ..PadState::default()
+        });
+        keys = vec![
+            KeyState {
+                virtual_key: 0x0D,
+                ..Default::default()
+            },
+            KeyState {
+                virtual_key: 0x1B,
+                ..Default::default()
+            },
+        ];
+        tracker.mask_for_title(&mut pads, &mut keys, false);
+        assert_eq!(pads[0].unwrap().buttons, A);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].virtual_key, 0x0D);
+    }
+
+    #[test]
+    fn view_menu_combo_under_250ms_is_masked_from_title_394() {
+        let mut tracker = OverlayInputTracker::new();
+        let t0 = Instant::now();
+
+        // Hold View + Menu + X for 100 ms (< 250 ms threshold): overlay stays closed, View & Menu are masked.
+        let mut pads: [Option<PadState>; PADS] = [
+            Some(PadState {
+                buttons: VIEW | MENU | X,
+                ..PadState::default()
+            }),
+            None,
+            None,
+            None,
+        ];
+        let mut keys = Vec::new();
+        assert!(tracker.step_at(&pads, &keys, false, t0).is_empty());
+        tracker.mask_for_title(&mut pads, &mut keys, false);
+        assert_eq!(pads[0].unwrap().buttons, X);
+
+        // Still held at 200 ms: still no toggle and still masked.
+        pads[0] = Some(PadState {
+            buttons: VIEW | MENU,
+            ..PadState::default()
+        });
+        assert!(
+            tracker
+                .step_at(&pads, &keys, false, t0 + Duration::from_millis(200))
+                .is_empty()
+        );
+        tracker.mask_for_title(&mut pads, &mut keys, false);
+        assert_eq!(pads[0].unwrap().buttons, 0);
+
+        // Staggered release: View released first, Menu still held for one poll — Menu stays masked!
+        pads[0] = Some(PadState {
+            buttons: MENU,
+            ..PadState::default()
+        });
+        assert!(
+            tracker
+                .step_at(&pads, &keys, false, t0 + Duration::from_millis(210))
+                .is_empty()
+        );
+        tracker.mask_for_title(&mut pads, &mut keys, false);
+        assert_eq!(pads[0].unwrap().buttons, 0);
+
+        // Release both, then press standalone Menu — must pass through normally to the game.
+        pads[0] = Some(PadState::default());
+        tracker.mask_for_title(&mut pads, &mut keys, false);
+        pads[0] = Some(PadState {
+            buttons: MENU,
+            ..PadState::default()
+        });
+        tracker.mask_for_title(&mut pads, &mut keys, false);
+        assert_eq!(pads[0].unwrap().buttons, MENU);
     }
 }

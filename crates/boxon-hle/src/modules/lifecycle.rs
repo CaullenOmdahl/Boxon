@@ -862,6 +862,11 @@ extern "system" fn window_proc(
     {
         return 0;
     }
+    // INVARIANT (#394): Swallow Win32 key-down / char messages on the title window while the
+    // overlay is open so titles that read keyboard input via WndProc do not react to overlay nav.
+    if boxon_core::live_config::is_overlay_open() && crate::is_overlay_swallowed_key_msg(message) {
+        return 0;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
