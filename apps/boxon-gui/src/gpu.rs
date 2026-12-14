@@ -141,12 +141,20 @@ fn graphics_check(gpus: &[DetectedGpu]) -> SetupHealthCheck {
 /// multi-GPU hosts inspect and tune against the user-selected adapter rather than always GPU #1.
 pub fn resolve_selected_gpu(gpus: &[DetectedGpu], preferred_gpu: Option<&str>) -> Option<String> {
     let pref = preferred_gpu.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(pref) = pref
-        && let Some(g) = gpus
+    if let Some(pref) = pref {
+        if let Some(g) = gpus
             .iter()
             .find(|g| g.selector.eq_ignore_ascii_case(pref) || g.name.eq_ignore_ascii_case(pref))
-    {
-        return Some(g.selector.clone());
+        {
+            return Some(g.selector.clone());
+        }
+        // INVARIANT (#385): Accept legacy numeric indices ("0", "1", ...) saved by the removed
+        // `dev.raw-gpu` control so existing configs resolve cleanly through `system.graphics-card`.
+        if let Ok(idx) = pref.parse::<usize>()
+            && let Some(g) = gpus.get(idx)
+        {
+            return Some(g.selector.clone());
+        }
     }
     gpus.iter().find(|g| g.usable).map(|g| g.selector.clone())
 }
