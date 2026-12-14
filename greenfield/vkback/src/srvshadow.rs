@@ -235,6 +235,8 @@ struct Free {
     off: u64,
     len: u64,
     retire_at: u64,
+    /// Compute-queue timeline serial that must complete before reuse (`#264`; `0` when idle/off).
+    retire_comp: u64,
 }
 
 #[derive(Default)]
@@ -261,6 +263,9 @@ struct Inner {
     /// The submission serial last set by the renderer (used to retire evicted slices); shared
     /// with the cache so `set_serial` never waits on a helper thread's mirror copy.
     serial: Arc<AtomicU64>,
+    /// Title async-compute queue submission serial and completed counter (`#264`).
+    compute_serial: Arc<AtomicU64>,
+    compute_done: Arc<AtomicU64>,
     /// Shared flag signaling `ReadSnap` has pending shard updates to publish at the next batch.
     snap_dirty: Arc<AtomicBool>,
     /// Packed `(serial_bucket << 1) | has_room` cache for pre-read slab growth checks.
@@ -341,6 +346,8 @@ pub(crate) struct SrvShadowCache {
     high_excl: Arc<AtomicBool>,
     slot_owner: Arc<[AtomicU32]>,
     serial: Arc<AtomicU64>,
+    compute_serial: Arc<AtomicU64>,
+    compute_done: Arc<AtomicU64>,
     /// Per-present cold-miss pacing counters reset by `begin_present()` (#231).
     frame_cold_bytes: AtomicU64,
     frame_cold_count: AtomicU32,
@@ -413,6 +420,8 @@ impl SrvShadowCache {
         num_slots: usize,
     ) -> Self {
         let serial = Arc::new(AtomicU64::new(0));
+        let compute_serial = Arc::new(AtomicU64::new(0));
+        let compute_done = Arc::new(AtomicU64::new(0));
         let snap_dirty = Arc::new(AtomicBool::new(false));
         let room_probe = Arc::new(AtomicU64::new(0));
         let perm_excl_bits: Arc<[AtomicU64]> = std::iter::repeat_with(|| AtomicU64::new(0)).take(BITSET_WORDS).collect();
@@ -425,6 +434,8 @@ impl SrvShadowCache {
             inner: RwLock::new(Inner {
                 budget,
                 serial: serial.clone(),
+                compute_serial: compute_serial.clone(),
+                compute_done: compute_done.clone(),
                 snap_dirty: snap_dirty.clone(),
                 room_probe: room_probe.clone(),
                 perm_excl_bits: perm_excl_bits.clone(),
@@ -469,6 +480,8 @@ impl SrvShadowCache {
             high_excl,
             slot_owner,
             serial,
+            compute_serial,
+            compute_done,
             frame_cold_bytes: AtomicU64::new(0),
             frame_cold_count: AtomicU32::new(0),
             stats: AtomicStats::default(),
@@ -611,6 +624,16 @@ impl SrvShadowCache {
     /// The renderer's current submission serial (`VulkanBackend::bump_serial`).
     pub(crate) fn set_serial(&self, serial: u64) {
         self.serial.store(serial, Relaxed);
+    }
+
+    /// The renderer's current title compute-queue submission serial (`#264`).
+    pub(crate) fn set_compute_serial(&self, serial: u64) {
+        self.compute_serial.store(serial, Release);
+    }
+
+    /// Highest completed counter observed on `VulkanBackend::compute_timeline` (`#264`).
+    pub(crate) fn set_compute_done(&self, done: u64) {
+        self.compute_done.store(done, Release);
     }
 
     /// Resets the per-present cold-miss mirroring pacing budget (`Live::present`, `#231`).
@@ -959,7 +982,8 @@ impl SrvShadowCache {
             let r = self.read();
             let need = (len + SLICE_ALIGN - 1) & !(SLICE_ALIGN - 1);
             let serial = self.serial.load(Relaxed);
-            let has_free = r.free.iter().any(|f| f.retire_at <= serial && f.len >= need);
+            let comp_done = self.compute_done.load(Acquire);
+            let has_free = r.free.iter().any(|f| f.retire_at <= serial && f.retire_comp <= comp_done && f.len >= need);
             if !has_free {
                 if r.disabled || r.slab_bytes.saturating_add(SLAB_BYTES) > r.budget {
                     local.skip_alloc += 1;
@@ -1014,6 +1038,7 @@ impl SrvShadowCache {
             // and `vkback-live` (`title_written`, `flush_snapshot`) never serialize on slab ioctls or
             // multi-megabyte ReBAR copies.
             let serial = self.serial.load(Relaxed);
+            let comp_done = self.compute_done.load(Acquire);
             let Some((slab, off, slab_ptr, slab_da)) = self.alloc_slice(len, serial) else {
                 local.skip_alloc += 1;
                 return None;
@@ -1029,7 +1054,7 @@ impl SrvShadowCache {
             if let Some(e) = s.entries.get(&key) {
                 if Self::backing_matches(m, addr, len, e) {
                     let (existing_da, id) = (e.da, e.id);
-                    Self::push_free_coalesced(&mut s.free, slab, off, need, 0, serial);
+                    Self::push_free_coalesced(&mut s.free, slab, off, need, 0, 0, serial, comp_done);
                     Self::bind_slot_locked(&mut s, slot, id);
                     local.hits += 1;
                     return Some(existing_da);
@@ -1041,7 +1066,7 @@ impl SrvShadowCache {
             let backing_ok = m.backing_of(first as usize).map(|x| x.0) == backing.first().copied()
                 && m.backing_of(last as usize).map(|x| x.0) == backing.last().copied();
             if !backing_ok {
-                Self::push_free_coalesced(&mut s.free, slab, off, need, 0, serial);
+                Self::push_free_coalesced(&mut s.free, slab, off, need, 0, 0, serial, comp_done);
                 local.skip_span += 1;
                 return None;
             }
@@ -1050,7 +1075,7 @@ impl SrvShadowCache {
                 || Self::overlaps_desc_heap(&s, addr, len)
                 || Self::excluded(&s, Self::pages(addr, len))
             {
-                Self::push_free_coalesced(&mut s.free, slab, off, need, 0, serial);
+                Self::push_free_coalesced(&mut s.free, slab, off, need, 0, 0, serial, comp_done);
                 local.skip_excl += 1;
                 return None;
             }
@@ -1090,11 +1115,11 @@ impl SrvShadowCache {
         })
     }
 
-    fn take_free_locked(s: &mut Inner, need: u64, serial: u64) -> Option<(usize, u64, usize, u64)> {
-        let i = s.free.iter().position(|f| f.retire_at <= serial && f.len >= need)?;
+    fn take_free_locked(s: &mut Inner, need: u64, serial: u64, comp_done: u64) -> Option<(usize, u64, usize, u64)> {
+        let i = s.free.iter().position(|f| f.retire_at <= serial && f.retire_comp <= comp_done && f.len >= need)?;
         let f = s.free.remove(i);
         if f.len > need {
-            s.free.push(Free { slab: f.slab, off: f.off + need, len: f.len - need, retire_at: f.retire_at });
+            s.free.push(Free { slab: f.slab, off: f.off + need, len: f.len - need, retire_at: f.retire_at, retire_comp: f.retire_comp });
         }
         let slab = s.slabs[f.slab];
         Some((f.slab, f.off, slab.ptr, slab.da))
@@ -1104,9 +1129,10 @@ impl SrvShadowCache {
     /// (outside `self.inner`'s write lock) when no retired free slice fits (#231).
     fn alloc_slice(&self, len: u64, serial: u64) -> Option<(usize, u64, usize, u64)> {
         let need = (len + SLICE_ALIGN - 1) & !(SLICE_ALIGN - 1);
+        let comp_done = self.compute_done.load(Acquire);
         {
             let mut s = self.lock();
-            if let Some(hit) = Self::take_free_locked(&mut s, need, serial) {
+            if let Some(hit) = Self::take_free_locked(&mut s, need, serial, comp_done) {
                 return Some(hit);
             }
             if s.disabled || s.slab_bytes.saturating_add(SLAB_BYTES) > s.budget {
@@ -1116,7 +1142,7 @@ impl SrvShadowCache {
         let _alloc_guard = self.alloc_mu.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut s = self.lock();
-            if let Some(hit) = Self::take_free_locked(&mut s, need, serial) {
+            if let Some(hit) = Self::take_free_locked(&mut s, need, serial, comp_done) {
                 return Some(hit);
             }
             if s.disabled || s.slab_bytes.saturating_add(SLAB_BYTES) > s.budget {
@@ -1146,23 +1172,27 @@ impl SrvShadowCache {
         s.slab_bytes += SLAB_BYTES;
         if s.disabled {
             if SLAB_BYTES > skip {
-                s.free.push(Free { slab: idx, off: skip, len: SLAB_BYTES - skip, retire_at: 0 });
+                s.free.push(Free { slab: idx, off: skip, len: SLAB_BYTES - skip, retire_at: 0, retire_comp: 0 });
             }
             return None;
         }
         if SLAB_BYTES > skip + need {
-            s.free.push(Free { slab: idx, off: skip + need, len: SLAB_BYTES - skip - need, retire_at: 0 });
+            s.free.push(Free { slab: idx, off: skip + need, len: SLAB_BYTES - skip - need, retire_at: 0, retire_comp: 0 });
         }
         (skip + need <= SLAB_BYTES).then_some((idx, skip, slab.ptr, slab.da))
     }
 
-    fn push_free_coalesced(free: &mut Vec<Free>, slab: usize, mut off: u64, mut len: u64, retire_at: u64, serial: u64) {
-        if retire_at <= serial {
+    #[allow(clippy::too_many_arguments)]
+    fn push_free_coalesced(free: &mut Vec<Free>, slab: usize, mut off: u64, mut len: u64, retire_at: u64, retire_comp: u64, serial: u64, comp_done: u64) {
+        if retire_at <= serial && retire_comp <= comp_done {
             let mut merged = true;
             while merged {
                 merged = false;
                 if let Some(i) = free.iter().position(|f| {
-                    f.slab == slab && f.retire_at <= serial && (f.off + f.len == off || off + len == f.off)
+                    f.slab == slab
+                        && f.retire_at <= serial
+                        && f.retire_comp <= comp_done
+                        && (f.off + f.len == off || off + len == f.off)
                 }) {
                     let f = free.swap_remove(i);
                     off = off.min(f.off);
@@ -1171,7 +1201,7 @@ impl SrvShadowCache {
                 }
             }
         }
-        free.push(Free { slab, off, len, retire_at });
+        free.push(Free { slab, off, len, retire_at, retire_comp });
     }
 
     /// Evicts one entry: its slots go to the retry list, its pages are unguarded at refcount 0, and
@@ -1222,7 +1252,9 @@ impl SrvShadowCache {
         }
         let serial = s.serial.load(Relaxed);
         let retire_at = serial.saturating_add(RETIRE_SERIALS);
-        Self::push_free_coalesced(&mut s.free, e.slab, e.off, (e.len + SLICE_ALIGN - 1) & !(SLICE_ALIGN - 1), retire_at, serial);
+        let retire_comp = s.compute_serial.load(Acquire);
+        let comp_done = s.compute_done.load(Acquire);
+        Self::push_free_coalesced(&mut s.free, e.slab, e.off, (e.len + SLICE_ALIGN - 1) & !(SLICE_ALIGN - 1), retire_at, retire_comp, serial, comp_done);
         if cpu {
             s.counters.cpu_inv += 1;
         }
@@ -1490,7 +1522,7 @@ mod tests {
     }
 
     fn free(c: &SrvShadowCache, slab: usize, off: u64, len: u64, retire_at: u64) {
-        c.lock().free.push(Free { slab, off, len, retire_at });
+        c.lock().free.push(Free { slab, off, len, retire_at, retire_comp: 0 });
     }
 
     #[test]
@@ -1531,6 +1563,22 @@ mod tests {
         assert!(alloc(&c, SLAB_BYTES, RETIRE_SERIALS - 1).is_none(), "the slab is full and the retired slice is not ready");
         let (slab2, off2) = alloc(&c, SLAB_BYTES, RETIRE_SERIALS).unwrap();
         assert_eq!((slab2, off2), (slab, off), "the retired slice is reused once serial >= retire_at");
+    }
+
+    #[test]
+    fn evicted_slice_waits_for_compute_timeline_done_264() {
+        let c = cache(64);
+        c.set_serial(10);
+        c.set_compute_serial(4);
+        c.set_compute_done(2);
+        let (slab, off) = alloc(&c, SLAB_BYTES, 10).unwrap();
+        c.lock().free.push(Free { slab, off, len: SLAB_BYTES, retire_at: 10 + RETIRE_SERIALS, retire_comp: 4 });
+        // Graphics reached retire_at, but compute_done is still 2 < 4: must not reuse.
+        assert!(alloc(&c, SLAB_BYTES, 10 + RETIRE_SERIALS).is_none());
+        // Once compute_done reaches 4, the slice becomes reusable even if compute_serial stops advancing.
+        c.set_compute_done(4);
+        let (slab2, off2) = alloc(&c, SLAB_BYTES, 10 + RETIRE_SERIALS).unwrap();
+        assert_eq!((slab2, off2), (slab, off));
     }
 
     #[test]

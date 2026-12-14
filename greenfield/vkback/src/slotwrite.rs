@@ -785,7 +785,8 @@ impl VulkanBackend {
         if self.desc.read_hooks.remove(index) {
             self.desc.twin_slots.remove(&index);
             self.texback_slot(index, None);
-            self.desc.exact.detach(index, self.sync.serial + 1);
+            let ep = self.retire_epoch();
+            self.desc.exact.detach(index, ep);
         }
         if self.desc.stride_owed.is_some() {
             self.stride_zeros_owed();

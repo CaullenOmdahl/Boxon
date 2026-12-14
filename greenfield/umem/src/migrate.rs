@@ -1330,24 +1330,21 @@ impl Memory {
             None => DmaState::create(self)?,
         };
 
-        let (tl_sem, tl_val, reader_raw, reader_val, async_raw, async_val) = self.order().sync_values();
-        let mut waits = Vec::with_capacity(3);
-        let mut wvals = Vec::with_capacity(3);
-        let mut wstages = Vec::with_capacity(3);
-        if tl_val > 0 {
-            waits.push(tl_sem);
-            wvals.push(tl_val);
+        let sv = self.order().sync_values();
+        let mut waits = Vec::with_capacity(4);
+        let mut wvals = Vec::with_capacity(4);
+        let mut wstages = Vec::with_capacity(4);
+        if sv.tl.1 > 0 {
+            waits.push(sv.tl.0);
+            wvals.push(sv.tl.1);
             wstages.push(vk::PipelineStageFlags::TRANSFER);
         }
-        if reader_raw != 0 && reader_val > 0 {
-            waits.push(<vk::Semaphore as vk::Handle>::from_raw(reader_raw));
-            wvals.push(reader_val);
-            wstages.push(vk::PipelineStageFlags::TRANSFER);
-        }
-        if async_raw != 0 && async_val > 0 {
-            waits.push(<vk::Semaphore as vk::Handle>::from_raw(async_raw));
-            wvals.push(async_val);
-            wstages.push(vk::PipelineStageFlags::TRANSFER);
+        for (raw, val) in [sv.reader, sv.async_reader, sv.compute_reader] {
+            if raw != 0 && val > 0 {
+                waits.push(<vk::Semaphore as vk::Handle>::from_raw(raw));
+                wvals.push(val);
+                wstages.push(vk::PipelineStageFlags::TRANSFER);
+            }
         }
 
         let recorded = unsafe {

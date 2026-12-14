@@ -125,6 +125,11 @@ pub(crate) struct Order {
     async_submitted: AtomicU64,
     /// The highest async-compute reader timeline value recorded so far (reserved before `queue_call`).
     async_reserved: AtomicU64,
+    /// Title async-compute queue reader timeline (`#264`, raw handle, 0 = none), last submitted,
+    /// and highest reserved value.
+    compute_reader: AtomicU64,
+    compute_submitted: AtomicU64,
+    compute_reserved: AtomicU64,
     /// The highest reader timeline value work recorded so far (submitted or not) will signal
     /// (`reader_reserve`).
     reader_reserved: AtomicU64,
@@ -139,27 +144,41 @@ pub(crate) struct Dead {
     pub(crate) reader_after: u64,
     /// The async reader timeline value to pass before the memory goes (`async_submitted` at `bury`).
     pub(crate) async_after: u64,
+    /// The title compute-queue reader timeline value to pass before the memory goes (`#264`).
+    pub(crate) compute_after: u64,
     pub(crate) handle: crate::os::OsHandle,
     pub(crate) buffer: vk::Buffer,
     pub(crate) memory: vk::DeviceMemory,
 }
 
-/// A suballocated chunk slice awaiting sparse-bind + reader + async retirement before its byte
-/// range returns to [`Chunk::free`](crate::pool::Chunk) (`#194`, `O5`).
+/// A suballocated chunk slice awaiting sparse-bind + reader + async + compute retirement before its
+/// byte range returns to [`Chunk::free`](crate::pool::Chunk) (`#194`, `#264`, `O5`).
 pub(crate) struct DeadPiece {
     pub(crate) after: u64,
     pub(crate) reader_after: u64,
     pub(crate) async_after: u64,
+    pub(crate) compute_after: u64,
     pub(crate) chunk: u32,
     pub(crate) off: u64,
     pub(crate) len: u64,
 }
 
-/// Returns `true` once a buried piece has cleared the sparse-bind, primary-reader, and
-/// async-compute timelines (`#194`, `O5`).
+/// Returns `true` once a buried piece has cleared the sparse-bind, primary-reader, async-fill,
+/// and title-compute timelines (`#194`, `#264`, `O5`).
 #[inline(always)]
-pub(crate) fn piece_ready(p: &DeadPiece, tl_done: u64, reader_done: u64, async_done: u64) -> bool {
-    p.after <= tl_done && p.reader_after <= reader_done && p.async_after <= async_done
+pub(crate) fn piece_ready(p: &DeadPiece, tl_done: u64, reader_done: u64, async_done: u64, compute_done: u64) -> bool {
+    p.after <= tl_done
+        && p.reader_after <= reader_done
+        && p.async_after <= async_done
+        && p.compute_after <= compute_done
+}
+
+/// Snapshot of sparse-bind and reader timelines that GPU migration copies must wait on (`#235`, `#264`).
+pub(crate) struct SyncValues {
+    pub(crate) tl: (vk::Semaphore, u64),
+    pub(crate) reader: (u64, u64),
+    pub(crate) async_reader: (u64, u64),
+    pub(crate) compute_reader: (u64, u64),
 }
 
 /// Sends the flushes a mapping operation prepared when it returns (`Memory::send_after`).
@@ -223,6 +242,9 @@ impl Order {
             async_reader: 0.into(),
             async_submitted: 0.into(),
             async_reserved: 0.into(),
+            compute_reader: 0.into(),
+            compute_submitted: 0.into(),
+            compute_reserved: 0.into(),
             reader_reserved: 0.into(),
             sender: Default::default(),
         })
@@ -292,10 +314,24 @@ impl Order {
                 return false;
             }
         }
+        let cr = self.compute_reader.load(Ordering::Acquire);
+        if cr != 0 {
+            let cread = unsafe {
+                device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(cr))
+            }
+            .unwrap_or(0);
+            let cneed = self
+                .compute_reserved
+                .load(Ordering::Acquire)
+                .max(self.compute_submitted.load(Ordering::Acquire));
+            if cneed > cread {
+                return false;
+            }
+        }
         true
     }
 
-    pub(crate) fn sync_values(&self) -> (vk::Semaphore, u64, u64, u64, u64, u64) {
+    pub(crate) fn sync_values(&self) -> SyncValues {
         let tl_val = self.taken.load(Ordering::Acquire);
         let reader_raw = self.reader.load(Ordering::Acquire);
         let reader_val = if reader_raw != 0 {
@@ -309,7 +345,18 @@ impl Order {
         } else {
             0
         };
-        (self.tl, tl_val, reader_raw, reader_val, async_raw, async_val)
+        let compute_raw = self.compute_reader.load(Ordering::Acquire);
+        let compute_val = if compute_raw != 0 {
+            self.compute_submitted.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        SyncValues {
+            tl: (self.tl, tl_val),
+            reader: (reader_raw, reader_val),
+            async_reader: (async_raw, async_val),
+            compute_reader: (compute_raw, compute_val),
+        }
     }
 }
 
@@ -457,6 +504,23 @@ impl Memory {
         self.order().async_reserved.fetch_max(value, Ordering::AcqRel);
     }
 
+    /// Registers/clears the title async-compute queue reader timeline (`#264`, `VKB_COMPUTE_QUEUE`).
+    /// Unbinds and chunk/slice retirement wait on this timeline alongside graphics and async-fill.
+    pub fn set_compute_reader_timeline(&self, sem: vk::Semaphore) {
+        self.order().compute_reader.store(vk::Handle::as_raw(sem), Ordering::Release);
+    }
+
+    /// Records a submitted value on the title async-compute reader timeline (after `queue_submit`).
+    pub fn compute_reader_submitted(&self, value: u64) {
+        self.order().compute_submitted.fetch_max(value, Ordering::AcqRel);
+    }
+
+    /// Reserves `value` on the title async-compute reader timeline before recording/submitting
+    /// compute work so buried chunks/slices outlive in-flight compute lists (`#264`).
+    pub fn compute_reader_reserve(&self, value: u64) {
+        self.order().compute_reserved.fetch_max(value, Ordering::AcqRel);
+    }
+
     /// Everything the reader recorded so far, or records until its next call, signals at most
     /// `value` on its timeline once submitted. Called before recording on (vkback: `serial + 1`,
     /// at each serial step). A chunk dying now keeps its memory until the timeline passed it.
@@ -507,7 +571,9 @@ impl Memory {
         unsafe { self.device.queue_submit(queue, &[si], fence)? };
         if let Some((s, v)) = signal {
             let o = self.order();
-            if o.reader.load(Ordering::Acquire) == vk::Handle::as_raw(s) { self.reader_submitted(v); }
+            let raw = vk::Handle::as_raw(s);
+            if o.reader.load(Ordering::Acquire) == raw { self.reader_submitted(v); }
+            else if o.compute_reader.load(Ordering::Acquire) == raw { self.compute_reader_submitted(v); }
         }
         Ok(())
     }
@@ -664,11 +730,14 @@ impl Memory {
         let after = if needs_reader { o.reader_submitted.load(Ordering::Acquire) } else { 0 };
         let async_reader = o.async_reader.load(Ordering::Acquire);
         let async_after = if needs_reader { o.async_submitted.load(Ordering::Acquire) } else { 0 };
+        let compute_reader = o.compute_reader.load(Ordering::Acquire);
+        let compute_after = if needs_reader { o.compute_submitted.load(Ordering::Acquire) } else { 0 };
         let mut waits = vec![];
         let mut wvals = vec![];
         if n > 1 { waits.push(o.tl); wvals.push(n - 1); }
         if reader != 0 && after > 0 { waits.push(<vk::Semaphore as vk::Handle>::from_raw(reader)); wvals.push(after); }
         if async_reader != 0 && async_after > 0 { waits.push(<vk::Semaphore as vk::Handle>::from_raw(async_reader)); wvals.push(async_after); }
+        if compute_reader != 0 && compute_after > 0 { waits.push(<vk::Semaphore as vk::Handle>::from_raw(compute_reader)); wvals.push(compute_after); }
         // INVARIANT (#235): a gate set before a compaction queued its rebinds is waited by the first flush
         // prepared after it; every later flush waits for that one (`tl`), so none of those rebinds reaches
         // the GPU before `open_gate`.
@@ -761,10 +830,14 @@ impl Memory {
             .async_reserved
             .load(Ordering::Acquire)
             .max(o.async_submitted.load(Ordering::Acquire));
-        crate::lockwait::lock(&o.graveyard).unwrap().push(Dead { after, reader_after, async_after, handle, buffer, memory });
+        let compute_after = o
+            .compute_reserved
+            .load(Ordering::Acquire)
+            .max(o.compute_submitted.load(Ordering::Acquire));
+        crate::lockwait::lock(&o.graveyard).unwrap().push(Dead { after, reader_after, async_after, compute_after, handle, buffer, memory });
     }
 
-    /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve` + async)
+    /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve` + async + compute)
     /// without holding `Memory::state` or `Order::graveyard` across Vulkan/OS cleanup calls.
     pub(crate) fn reap(&self) {
         let o = self.order();
@@ -779,12 +852,16 @@ impl Memory {
             let async_read = if async_reader == 0 { u64::MAX } else {
                 unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(async_reader)) }.unwrap_or(0)
             };
+            let compute_reader = o.compute_reader.load(Ordering::Acquire);
+            let compute_read = if compute_reader == 0 { u64::MAX } else {
+                unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(compute_reader)) }.unwrap_or(0)
+            };
             let mut ready = Vec::new();
             {
                 let mut g = crate::lockwait::lock(&o.graveyard).unwrap();
                 let mut i = 0;
                 while i < g.len() {
-                    if g[i].after > done || g[i].reader_after > read || g[i].async_after > async_read {
+                    if g[i].after > done || g[i].reader_after > read || g[i].async_after > async_read || g[i].compute_after > compute_read {
                         i += 1;
                         continue;
                     }
@@ -833,10 +910,15 @@ impl Memory {
             .async_reserved
             .load(Ordering::Acquire)
             .max(o.async_submitted.load(Ordering::Acquire));
+        let compute_after = o
+            .compute_reserved
+            .load(Ordering::Acquire)
+            .max(o.compute_submitted.load(Ordering::Acquire));
         crate::lockwait::lock(&o.piece_graveyard).unwrap().push(DeadPiece {
             after,
             reader_after,
             async_after,
+            compute_after,
             chunk,
             off,
             len,
@@ -867,11 +949,20 @@ impl Memory {
             }
             .unwrap_or(0)
         };
+        let compute_reader = o.compute_reader.load(Ordering::Acquire);
+        let compute_done = if compute_reader == 0 {
+            u64::MAX
+        } else {
+            unsafe {
+                self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(compute_reader))
+            }
+            .unwrap_or(0)
+        };
         let mut g = crate::lockwait::lock(&o.piece_graveyard).unwrap();
         let mut ready = Vec::new();
         let mut i = 0;
         while i < g.len() {
-            if !piece_ready(&g[i], tl_done, reader_done, async_done) {
+            if !piece_ready(&g[i], tl_done, reader_done, async_done, compute_done) {
                 i += 1;
                 continue;
             }
@@ -975,7 +1066,7 @@ mod tests {
     }
 
     fn order() -> Order {
-        Order { tl: vk::Semaphore::null(), gate: vk::Semaphore::null(), gate_next: 0.into(), queued: 0.into(), taken: 0.into(), dirty: false.into(), pending: Mutex::new(PendingBinds::default()), outbox: Mutex::new(VecDeque::new()), graveyard: Mutex::new(Vec::new()), piece_graveyard: Mutex::new(Vec::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), async_reader: 0.into(), async_submitted: 0.into(), async_reserved: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
+        Order { tl: vk::Semaphore::null(), gate: vk::Semaphore::null(), gate_next: 0.into(), queued: 0.into(), taken: 0.into(), dirty: false.into(), pending: Mutex::new(PendingBinds::default()), outbox: Mutex::new(VecDeque::new()), graveyard: Mutex::new(Vec::new()), piece_graveyard: Mutex::new(Vec::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), async_reader: 0.into(), async_submitted: 0.into(), async_reserved: 0.into(), compute_reader: 0.into(), compute_submitted: 0.into(), compute_reserved: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
     }
 
     /// The interleaving of a flush on one thread (binds queued, the flush's call, its publish) with a
@@ -1115,14 +1206,30 @@ mod tests {
     }
 
     #[test]
-    fn dead_piece_waits_for_all_three_timelines() {
-        let piece = DeadPiece { after: 5, reader_after: 10, async_after: 3, chunk: 1, off: 0x1000, len: 0x1_0000 };
-        // Blocked if any one of tl_done, reader_done, or async_done lags behind.
-        assert!(!piece_ready(&piece, 4, 10, 3), "tl_done lagging must keep piece buried");
-        assert!(!piece_ready(&piece, 5, 9, 3), "reader_done lagging must keep piece buried");
-        assert!(!piece_ready(&piece, 5, 10, 2), "async_done lagging must keep piece buried");
-        // Ready only once all three timelines have reached or passed the piece's serials.
-        assert!(piece_ready(&piece, 5, 10, 3));
-        assert!(piece_ready(&piece, 9, 12, 7));
+    fn dead_piece_waits_for_all_four_timelines() {
+        let piece = DeadPiece { after: 5, reader_after: 10, async_after: 3, compute_after: 7, chunk: 1, off: 0x1000, len: 0x1_0000 };
+        // Blocked if any one of tl_done, reader_done, async_done, or compute_done lags behind.
+        assert!(!piece_ready(&piece, 4, 10, 3, 7), "tl_done lagging must keep piece buried");
+        assert!(!piece_ready(&piece, 5, 9, 3, 7), "reader_done lagging must keep piece buried");
+        assert!(!piece_ready(&piece, 5, 10, 2, 7), "async_done lagging must keep piece buried");
+        assert!(!piece_ready(&piece, 5, 10, 3, 6), "compute_done lagging must keep piece buried");
+        // Ready only once all four timelines have reached or passed the piece's serials.
+        assert!(piece_ready(&piece, 5, 10, 3, 7));
+        assert!(piece_ready(&piece, 9, 12, 7, 11));
+    }
+
+    #[test]
+    fn compute_reader_timeline_populates_sync_values_264() {
+        let o = order();
+        o.taken.store(2, Ordering::Release);
+        o.reader.store(100, Ordering::Release);
+        o.reader_submitted.store(11, Ordering::Release);
+        o.compute_reader.store(200, Ordering::Release);
+        o.compute_submitted.store(5, Ordering::Release);
+        let sv = o.sync_values();
+        assert_eq!(sv.tl.1, 2);
+        assert_eq!(sv.reader, (100, 11));
+        assert_eq!(sv.async_reader, (0, 0));
+        assert_eq!(sv.compute_reader, (200, 5));
     }
 }

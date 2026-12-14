@@ -256,7 +256,7 @@ impl VulkanBackend {
         if let Some(j) = self.texback.jobs.remove(&id) {
             self.res.pins.unpin_range(j.title_range.0, j.title_range.1);
             self.res.pins.pin_transient(j.title_range.0, j.title_range.1);
-            self.sync.inflight_temps.push((self.sync.serial + 1, vec![j.lin, j.runs]));
+            let ep = self.retire_epoch(); self.sync.inflight_temps.push((ep, vec![j.lin, j.runs]));
         }
     }
 
@@ -382,7 +382,7 @@ impl VulkanBackend {
         if let Some(old) = self.texback.jobs.remove(&id) {
             self.res.pins.unpin_range(old.title_range.0, old.title_range.1);
             self.res.pins.pin_transient(old.title_range.0, old.title_range.1);
-            self.sync.inflight_temps.push((self.sync.serial + 1, vec![old.lin, old.runs]));
+            let ep = self.retire_epoch(); self.sync.inflight_temps.push((ep, vec![old.lin, old.runs]));
         }
         let (runs, mip0_only) = match info.detile_runs() {
             Ok(r) if !r.is_empty() && r.iter().all(|r| r[0] % 4 == 0 && r[1] % 4 == 0 && r[2] % 4 == 0 && r[0] + r[2] <= tiled_bytes && r[1] < 1 << 32) => (r, false),

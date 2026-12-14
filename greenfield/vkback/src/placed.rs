@@ -275,7 +275,7 @@ impl VulkanBackend {
                     self.res.shown.1.remove(&old_raw);
                     // The last slot of an image kept for its slots (`retire_image`) shows something else.
                     if let Some((views, img)) = self.res.kept_shown.remove(&old_raw) {
-                        self.res.retired.push((self.sync.serial + 1, views, Some(img)));
+                        let ep = self.retire_epoch(); self.res.retired.push((ep, views, Some(img)));
                     }
                 }
             }
@@ -296,7 +296,7 @@ impl VulkanBackend {
                     if *n == 0 {
                         self.res.shown.1.remove(&old_raw);
                         if let Some((views, img)) = self.res.kept_shown.remove(&old_raw) {
-                            self.res.retired.push((self.sync.serial + 1, views, Some(img)));
+                            let ep = self.retire_epoch(); self.res.retired.push((ep, views, Some(img)));
                         }
                     }
                 }
@@ -361,7 +361,7 @@ impl VulkanBackend {
             return;
         }
         // Recorded and not yet submitted work goes with the next serial at the latest.
-        self.res.retired.push((self.sync.serial + 1, views, Some(img)));
+        let ep = self.retire_epoch(); self.res.retired.push((ep, views, Some(img)));
     }
 
     /// #149: Sweeps stale descriptor slots that still show destroyed images pinned in

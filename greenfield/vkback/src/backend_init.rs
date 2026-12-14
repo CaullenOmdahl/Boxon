@@ -47,9 +47,14 @@ impl VulkanBackend {
             crate::footprint::STAGING_BYTES.store(STAGE_SIZE, std::sync::atomic::Ordering::Relaxed);
             let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             let timeline = d.dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl), None).map_err(e)?;
-            // umem's sparse unbinds wait for this timeline at the last value submitted (`dev::submit_on`).
+            let mut ctl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+            let compute_timeline = d.dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ctl), None).map_err(e)?;
+            // umem's sparse unbinds wait for these timelines at the last value submitted (`dev::submit_on`).
             if let Some(m) = &d.keep {
-                m.set_reader_timeline(timeline); m.set_async_reader_timeline(d.async_timeline); m.reader_reserve(1); // work recorded before the first submission signals 1 (`bump_serial`)
+                m.set_reader_timeline(timeline);
+                m.set_async_reader_timeline(d.async_timeline);
+                m.set_compute_reader_timeline(compute_timeline);
+                m.reader_reserve(1); // work recorded before the first submission signals 1 (`bump_serial`)
             }
             let (set_layouts, pipe_layout) = (layout.sets, layout.pipe);
             let samplers: Vec<vk::Sampler> = vec![];
@@ -83,6 +88,7 @@ impl VulkanBackend {
                 host,
                 host_path,
                 timeline,
+                compute_timeline,
                 tm,
                 desc: state::DescriptorState {
                     set_layouts,
@@ -207,6 +213,12 @@ impl VulkanBackend {
                     last_draw_serial: 0,
                     last_shader_ops: (0, 0, 0),
                     done_serial: 0,
+                    compute_serial: 0,
+                    compute_done_serial: 0,
+                    compute_recording: false,
+                    compute_inflight: vec![],
+                    last_setup_gfx_serial: 0,
+                    compute_synced_setup_gfx: 0,
                     async_serial: 0,
                     async_wait_pending: std::cell::Cell::new(0),
                     async_inflight: vec![],
@@ -635,33 +647,21 @@ impl VulkanBackend {
         Ok(())
     }
 
-    /// Waits for every submitted batch (timeline semaphore).
-    pub(crate) fn wait_gpu(&mut self) {
-        if self.sync.serial == 0 {
-            return;
-        }
-        let t0 = crate::tick::Tick::now();
-        self.wait_gpu_inner();
-        self.pf("wait: wait_gpu (timeline)", t0);
-    }
-
-    fn wait_gpu_inner(&mut self) {
-        self.flush_held();
-        self.drain_submits();
-        let sems = [self.timeline];
-        let vals = [self.sync.serial];
-        let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
-        if unsafe { self.d.dev.wait_semaphores(&info, u64::MAX) }.is_err() {
-            self.lost = true;
-        }
-        if self.d.async_pool.is_some() && self.sync.async_serial > 0 { let (s, v) = ([self.d.async_timeline], [self.sync.async_serial]); unsafe { self.d.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), u64::MAX) }.ok(); }
-        self.retire();
-    }
-
     /// Frees command buffers of finished batches, drains expired [`ImgPool`] entries, and parks or
-    /// destroys retired images whose `retire_serial <= done`.
+    /// destroys retired images whose `(gfx, comp)` retirement epoch has completed (`#264`).
     pub(crate) fn retire(&mut self) {
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        let comp_done = if self.sync.compute_serial > 0 {
+            unsafe { self.d.dev.get_semaphore_counter_value(self.compute_timeline) }.unwrap_or(0)
+        } else {
+            0
+        };
+        self.sync.done_serial = self.sync.done_serial.max(done);
+        self.sync.compute_done_serial = self.sync.compute_done_serial.max(comp_done);
+        if let Some(sh) = &self.srvshadow {
+            sh.set_compute_done(self.sync.compute_done_serial);
+        }
+        let done_epoch = state::TimelineEpoch::new(done, comp_done);
         let async_done = if self.d.async_pool.is_some() { unsafe { self.d.dev.get_semaphore_counter_value(self.d.async_timeline) }.unwrap_or(0) } else { 0 };
         if let Some((apool, _, _)) = self.d.async_pool
             && !self.sync.async_inflight.is_empty()
@@ -680,6 +680,19 @@ impl VulkanBackend {
                 unsafe { self.d.dev.free_command_buffers(apool, &freed) };
             }
         }
+        if let Some(cpool) = self.d.title_compute_pool
+            && !self.sync.compute_inflight.is_empty()
+        {
+            let mut keep = Vec::with_capacity(self.sync.compute_inflight.len());
+            for (s, cbs) in std::mem::take(&mut self.sync.compute_inflight) {
+                if s <= comp_done {
+                    self.vk.compute_ledger.free(&self.d.dev, cpool, &cbs, comp_done);
+                } else {
+                    keep.push((s, cbs));
+                }
+            }
+            self.sync.compute_inflight = keep;
+        }
         self.lat_collect(done);
         self.fill_clock_collect(done);
         let mut keep = vec![];
@@ -696,22 +709,22 @@ impl VulkanBackend {
         self.cb_notes();
         self.trim_pool();
         let mut keep = vec![];
-        for (s, bufs) in std::mem::take(&mut self.sync.inflight_temps) {
-            if s <= done {
+        for (ep, bufs) in std::mem::take(&mut self.sync.inflight_temps) {
+            if ep.is_reached(done_epoch) {
                 for b in bufs {
                     self.d.free_buf(b);
                 }
             } else {
-                keep.push((s, bufs));
+                keep.push((ep, bufs));
             }
         }
         self.sync.inflight_temps = keep;
         if let Some((_, r)) = self.res.fill_ring.as_mut() {
             r.retire_dual(done, async_done);
         }
-        self.desc.exact.retire(done);
+        self.desc.exact.retire(done_epoch);
         if let Some(accel_fn) = &self.accel_fn {
-            unsafe { self.rtas.destroy_retired(&self.d.dev, accel_fn, done) };
+            unsafe { self.rtas.destroy_retired(&self.d.dev, accel_fn, done_epoch) };
         }
         self.res.arena.take_made(self.sync.serial + 1);
         if let Some((_, r)) = self.res.run_ring.as_mut() {
@@ -726,10 +739,10 @@ impl VulkanBackend {
             self.res.arena.free(piece);
             freed_arena = true;
         }
-        if self.res.retired.iter().any(|r| r.0 <= done) {
+        if self.res.retired.iter().any(|r| r.0.is_reached(done_epoch)) {
             // In place, so the list keeps its capacity: a partition into two new Vecs was a fresh
             // allocation per retire, 10 % of the renderer's minor faults (streaming.md, hand-off 4).
-            let passed: Vec<_> = self.res.retired.extract_if(.., |r| r.0 <= done).collect();
+            let passed: Vec<_> = self.res.retired.extract_if(.., |r| r.0.is_reached(done_epoch)).collect();
             for (_, views, img) in passed {
                 unsafe {
                     for v in views {
@@ -973,7 +986,7 @@ impl VulkanBackend {
             self.sync.setup_temps.push(b);
         } else if self.live {
             // The job that reads it was sent already (a full job flushes itself): with its serial.
-            self.sync.inflight_temps.push((self.sync.serial, vec![b]));
+            self.sync.inflight_temps.push((state::TimelineEpoch::gfx_only(self.sync.serial), vec![b]));
         } else {
             self.d.free_buf(b);
         }

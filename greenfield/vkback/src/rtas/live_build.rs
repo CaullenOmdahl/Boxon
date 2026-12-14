@@ -433,7 +433,8 @@ impl VulkanBackend {
         let completed = self.completed_serial();
         if let Some(old) = self.rtas.live.guest_blas.remove(&dst_va) {
             let retire = blas_retire_serial(self.sync.serial);
-            self.rtas.queue_retire(retire, old.accel, vk::Buffer::null(), vk::DeviceMemory::null());
+            let comp = self.compute_retire_serial();
+            self.rtas.queue_retire_epoch(crate::state::TimelineEpoch::new(retire, comp), old.accel, vk::Buffer::null(), vk::DeviceMemory::null());
             self.rtas.live.free_ranges.push((retire, old.slab_buf, old.offset, old.capacity));
             self.rtas.live.guest_blas_alias.retain(|_, &mut (_, da)| da != old.device_address);
         }
@@ -447,9 +448,10 @@ impl VulkanBackend {
                 } else {
                     let mut accels = Vec::new();
                     let retire = blas_retire_serial(self.sync.serial);
+                    let comp = self.compute_retire_serial();
                     let evicted = self.rtas.live.evict_tiered_blas(self.present_no, retire, &mut accels);
                     for a in accels {
-                        self.rtas.queue_retire(retire, a, vk::Buffer::null(), vk::DeviceMemory::null());
+                        self.rtas.queue_retire_epoch(crate::state::TimelineEpoch::new(retire, comp), a, vk::Buffer::null(), vk::DeviceMemory::null());
                     }
                     self.rtas.live.coalesce_free_ranges(completed);
                     if evicted > 0 || !self.rtas.live.free_ranges.is_empty() {
@@ -701,7 +703,8 @@ impl VulkanBackend {
                         }
                     }
                     let retire = blas_retire_serial(self.sync.serial);
-                    self.rtas.queue_retire(retire, old_entry.accel, vk::Buffer::null(), vk::DeviceMemory::null());
+                    let comp = self.compute_retire_serial();
+                    self.rtas.queue_retire_epoch(crate::state::TimelineEpoch::new(retire, comp), old_entry.accel, vk::Buffer::null(), vk::DeviceMemory::null());
                     self.rtas.live.free_ranges.push((retire, old_entry.slab_buf, old_entry.offset, old_entry.capacity));
                 }
             }
@@ -913,7 +916,8 @@ impl VulkanBackend {
         let mut extra_slots = Vec::new();
         if let Some(old) = retire_old {
             extra_slots = self.rtas.replace_tlas_address(old.device_address, tlas_da);
-            self.rtas.queue_retire(retire_serial, old.accel, old.buf.buf, old.buf.mem);
+            let comp = self.compute_retire_serial();
+            self.rtas.queue_retire_epoch(crate::state::TimelineEpoch::new(retire_serial, comp), old.accel, old.buf.buf, old.buf.mem);
         }
 
         build_info = build_info
@@ -964,9 +968,10 @@ impl VulkanBackend {
         if self.rtas.live.stats.host_tlas_built.is_multiple_of(10) && self.rtas.live.slabs.len() >= MAX_SLABS.saturating_sub(2) {
             let mut accels = Vec::new();
             let evict_retire = self.sync.serial + 2;
+            let comp = self.compute_retire_serial();
             self.rtas.live.evict_stale_blas(frame_no, 60, evict_retire, &mut accels);
             for a in accels {
-                self.rtas.queue_retire(evict_retire, a, vk::Buffer::null(), vk::DeviceMemory::null());
+                self.rtas.queue_retire_epoch(crate::state::TimelineEpoch::new(evict_retire, comp), a, vk::Buffer::null(), vk::DeviceMemory::null());
             }
         }
         let mut slots = self.rtas.register_guest_tlas(dst_va, tlas_da);
@@ -1001,6 +1006,7 @@ impl VulkanBackend {
             || (self.rtas.live.slabs.len() == soft && self.rtas.live.ready_free_bytes(completed) < SLAB_BYTES)
         {
             let retire = self.sync.serial + 2;
+            let comp = self.compute_retire_serial();
             let mut accels = Vec::new();
             let mut evicted = self.rtas.live.evict_stale_blas(self.present_no, if pressure { 45 } else { 90 }, retire, &mut accels);
             if evicted == 0 && self.rtas.live.slabs.len() >= (soft + 2) {
@@ -1008,7 +1014,7 @@ impl VulkanBackend {
             }
             let _ = evicted;
             for a in accels {
-                self.rtas.queue_retire(retire, a, vk::Buffer::null(), vk::DeviceMemory::null());
+                self.rtas.queue_retire_epoch(crate::state::TimelineEpoch::new(retire, comp), a, vk::Buffer::null(), vk::DeviceMemory::null());
             }
         }
     }

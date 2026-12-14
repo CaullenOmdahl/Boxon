@@ -18,6 +18,38 @@
 
 use crate::*;
 
+/// Dual-timeline completion coordinate `(gfx, comp)` for resources that may be referenced by
+/// both the primary graphics queue (`VulkanBackend::timeline`) and the title async-compute queue
+/// (`VulkanBackend::compute_timeline`, `#264`).
+///
+/// When `VKB_COMPUTE_QUEUE=0` or no compute work has been submitted, `comp == 0`, so
+/// [`Self::is_reached`] reduces to `self.gfx <= done.gfx` with zero overhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TimelineEpoch {
+    pub(crate) gfx: u64,
+    pub(crate) comp: u64,
+}
+
+impl TimelineEpoch {
+    pub(crate) const MAX: Self = Self { gfx: u64::MAX, comp: u64::MAX };
+
+    #[inline(always)]
+    pub(crate) const fn new(gfx: u64, comp: u64) -> Self {
+        Self { gfx, comp }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn gfx_only(gfx: u64) -> Self {
+        Self { gfx, comp: 0 }
+    }
+
+    /// Returns `true` once both the graphics and compute timelines have reached this epoch.
+    #[inline(always)]
+    pub(crate) const fn is_reached(self, done: Self) -> bool {
+        self.gfx <= done.gfx && self.comp <= done.comp
+    }
+}
+
 /// Bindless descriptor-buffer, heap, slot-tracking, sampler, exact-view, and depth-twin state
 /// owned by [`crate::VulkanBackend`] (`be.desc`).
 pub struct DescriptorState {
@@ -96,8 +128,8 @@ pub struct DescriptorState {
 /// eviction, and GPU/CPU detile streaming state owned by [`crate::VulkanBackend`] (`be.res`).
 pub struct ResidencyState {
     pub(crate) images: HashMap<u64, Img>,
-    /// Objects destroyed once the timeline passes their retirement serial.
-    pub(crate) retired: Vec<(u64, Vec<vk::ImageView>, Option<Img>)>,
+    /// Objects destroyed once both timelines pass their retirement epoch (`#264`).
+    pub(crate) retired: Vec<(TimelineEpoch, Vec<vk::ImageView>, Option<Img>)>,
     pub(crate) arena: arena::Arena,
     pub(crate) arena_of: HashMap<vk::Image, arena::Piece>,
     /// Pre-bound `(VkImage, arena::Piece, mem_ty)` reuse pool (`#195`).
@@ -187,6 +219,19 @@ pub struct SyncState {
     pub(crate) last_draw_serial: u64,
     pub(crate) last_shader_ops: (u64, u64, u64),
     pub(crate) done_serial: u64,
+    /// Monotonic serial for title `kind == 2` compute-queue submissions (`#264`).
+    pub(crate) compute_serial: u64,
+    /// Highest completed counter observed on `VulkanBackend::compute_timeline` (`#264`).
+    pub(crate) compute_done_serial: u64,
+    /// True while recording a title compute batch before `bump_compute_serial` (`#264`).
+    pub(crate) compute_recording: bool,
+    /// In-flight command buffers submitted to `Dev::title_compute_queue` (`#264`).
+    pub(crate) compute_inflight: Vec<(u64, Vec<vk::CommandBuffer>)>,
+    /// Highest graphics serial carrying setup work (`take_setup` / `flush_setup`) that subsequent
+    /// title compute submissions must wait on before reading newly initialized resources (`#264`).
+    pub(crate) last_setup_gfx_serial: u64,
+    /// Highest `last_setup_gfx_serial` already synchronized by a title compute submission (`#264`).
+    pub(crate) compute_synced_setup_gfx: u64,
     pub(crate) async_serial: u64,
     pub(crate) async_wait_pending: std::cell::Cell<u64>,
     pub(crate) async_inflight: Vec<(u64, vk::CommandBuffer)>,
@@ -207,7 +252,7 @@ pub struct SyncState {
     pub(crate) setup_temps: Vec<Buf>,
     pub(crate) setup_fills: Vec<FillWork>,
     pub(crate) setup_bytes: u64,
-    pub(crate) inflight_temps: Vec<(u64, Vec<Buf>)>,
+    pub(crate) inflight_temps: Vec<(TimelineEpoch, Vec<Buf>)>,
     pub(crate) batch: bool,
     pub(crate) precise: bool,
     pub(crate) direct: bool,
