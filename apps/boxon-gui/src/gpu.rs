@@ -125,6 +125,13 @@ pub struct DetectedGpu {
     /// `boxon config --gpu-json`, the engine's own VRAM rule); `None` when the enumerator did not
     /// say (older runtime, sysfs fallback). Auto-tune reads unknown as a small (<= 8 GB) card.
     pub vram_mb: Option<u64>,
+    /// Raw `local_heap_bytes` reported by `boxon config --gpu-json` (#362, #369).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_heap_bytes: Option<u64>,
+    /// Raw `effective_budget_bytes` (carve-out + unified GTT pool on UMA APUs) reported by
+    /// `boxon config --gpu-json` (#362, #369).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_budget_bytes: Option<u64>,
 }
 
 /// One setup health check powering the sidebar status pill and Problems view.
@@ -438,6 +445,8 @@ fn query_gpus(runtime: Option<&RuntimePaths>) -> (Vec<DetectedGpu>, Option<bool>
         detail: "Managed automatically by Boxon (`BOXON_GPU` unset).".to_owned(),
         vrs: None,
         vram_mb: None,
+        local_heap_bytes: None,
+        effective_budget_bytes: None,
     };
     (vec![auto], None)
 }
@@ -503,7 +512,7 @@ pub(crate) fn parse_gpu_json_minimal(raw: &str) -> Vec<DetectedGpu> {
         if usable && !warnings.is_empty() {
             detail += &format!("{WARNING_MARK}{}", warnings.join("; "));
         }
-        let parse_bytes_mb = |key: &str| {
+        let parse_bytes = |key: &str| {
             chunk
                 .split_once(key)
                 .and_then(|(_, rest)| {
@@ -514,11 +523,12 @@ pub(crate) fn parse_gpu_json_minimal(raw: &str) -> Vec<DetectedGpu> {
                         .collect();
                     digits.parse::<u64>().ok()
                 })
-                .map(|bytes| bytes >> 20)
-                .filter(|mb| *mb > 0)
+                .filter(|bytes| *bytes > 0)
         };
-        let local_mb = parse_bytes_mb("\"local_heap_bytes\"");
-        let effective_mb = parse_bytes_mb("\"effective_budget_bytes\"");
+        let local_heap_bytes = parse_bytes("\"local_heap_bytes\"");
+        let effective_budget_bytes = parse_bytes("\"effective_budget_bytes\"");
+        let local_mb = local_heap_bytes.map(|b| b >> 20).filter(|mb| *mb > 0);
+        let effective_mb = effective_budget_bytes.map(|b| b >> 20).filter(|mb| *mb > 0);
         // INVARIANT (#362): on integrated UMA APUs, prefer `effective_budget_bytes` (carve-out +
         // unified GTT pool from `umem::gpusel::effective_gpu_budget`) so high-RAM APUs are not
         // misclassified as low-VRAM cards by a small BIOS carve-out; discrete GPUs always use
@@ -536,6 +546,8 @@ pub(crate) fn parse_gpu_json_minimal(raw: &str) -> Vec<DetectedGpu> {
             detail,
             vrs,
             vram_mb,
+            local_heap_bytes,
+            effective_budget_bytes,
         });
     }
     out
@@ -620,6 +632,8 @@ fn probe_linux_drm_sysfs() -> Vec<DetectedGpu> {
             },
             vrs: None,
             vram_mb: None,
+            local_heap_bytes: None,
+            effective_budget_bytes: None,
         });
     }
     seen
@@ -3073,6 +3087,8 @@ mod tests {
             detail: String::new(),
             vrs: None,
             vram_mb,
+            local_heap_bytes: vram_mb.map(|mb| mb << 20),
+            effective_budget_bytes: None,
         };
         let hw = HardwareReport {
             gpus: vec![gpu("small", Some(8176)), gpu("big", Some(24576))],
@@ -3118,6 +3134,8 @@ mod tests {
                 detail: String::new(),
                 vrs: None,
                 vram_mb: Some(2048),
+                local_heap_bytes: Some(2048 << 20),
+                effective_budget_bytes: None,
             },
             DetectedGpu {
                 selector: "0000:0c:00.0".to_owned(),
@@ -3127,6 +3145,8 @@ mod tests {
                 detail: String::new(),
                 vrs: None,
                 vram_mb: Some(16384),
+                local_heap_bytes: Some(16384 << 20),
+                effective_budget_bytes: None,
             },
         ];
         assert_eq!(

@@ -66,6 +66,32 @@ pub struct GpuTelemetry {
     pub rebar: Option<bool>,
     pub vrs: Option<bool>,
     pub hdr10: Option<bool>,
+    /// Vulkan adapter class (`"discrete"`, `"integrated"`, etc.) (#369).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_type: Option<String>,
+    /// Whether the adapter is an integrated UMA / APU device (#362, #369).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_uma: Option<bool>,
+    /// Raw `local_heap_bytes` reported by the Vulkan adapter probe (#362, #369).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_heap_bytes: Option<u64>,
+    /// Raw `effective_budget_bytes` (carve-out + unified GTT pool on UMA APUs) (#362, #369).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_budget_bytes: Option<u64>,
+}
+
+/// Sanitized controller & keyboard configuration snapshot for hardware verification (#369).
+///
+/// INVARIANT (#369, O80): Contains only generic device family labels and layout/prompt enums —
+/// never hardware serial numbers, HID device paths, or raw user paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputTelemetry {
+    pub controller_backend: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connected_controllers: Vec<String>,
+    pub prompt_style: String,
+    pub keyboard_layout: String,
+    pub custom_key_bindings: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -110,6 +136,8 @@ pub struct SessionInfoTelemetry {
     pub exit_kind: String,
     pub exit_code: Option<i32>,
     pub auto_prompted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preflight_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +157,8 @@ pub struct TelemetryReport {
     pub user_notes: String,
     pub system: SystemTelemetry,
     pub gpu: GpuTelemetry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<InputTelemetry>,
     pub settings: SettingsTelemetry,
     pub metrics: SessionMetrics,
     pub session: SessionInfoTelemetry,
@@ -189,6 +219,8 @@ pub struct CaptureSnapshot {
     pub library: DiscoveryReport,
     pub launch_status: LaunchStatus,
     pub session_logs: Vec<String>,
+    /// Sanitized display family names of currently connected controllers (#369).
+    pub connected_controllers: Vec<String>,
 }
 
 /// Title metadata used only for local redaction tokens before saving or previewing a report.
@@ -683,6 +715,58 @@ fn build_report_from_snapshot(
         }
     });
 
+    let device_type = active_gpu
+        .map(|g| g.kind.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty());
+    let is_uma = device_type.as_deref().map(|k| k == "integrated");
+    let local_heap_bytes = active_gpu.and_then(|g| g.local_heap_bytes);
+    let effective_budget_bytes = active_gpu
+        .and_then(|g| g.effective_budget_bytes)
+        .or_else(|| metrics.vram_budget_mb.map(|mb| mb << 20));
+
+    let controller_backend = if cfg!(target_os = "linux") {
+        "sdl3-native".to_owned()
+    } else if cfg!(target_os = "windows") {
+        "xinput-hid".to_owned()
+    } else {
+        "native".to_owned()
+    };
+    let connected_controllers: Vec<String> = snap
+        .connected_controllers
+        .iter()
+        .map(|c| sanitize_telemetry_text(c.trim(), home.as_deref(), user.as_deref(), extras))
+        .filter(|c| !c.is_empty())
+        .collect();
+    let keyboard_layout = {
+        let raw = snap.cfg.key_layout.trim();
+        if raw.is_empty() {
+            "auto".to_owned()
+        } else {
+            raw.to_ascii_lowercase()
+        }
+    };
+    let input = Some(InputTelemetry {
+        controller_backend,
+        connected_controllers,
+        prompt_style: snap.cfg.controller.prompt_style.as_str().to_owned(),
+        keyboard_layout,
+        custom_key_bindings: snap.cfg.key_bindings.len(),
+    });
+
+    let preflight_warnings: Vec<String> = snap
+        .hw
+        .checks
+        .iter()
+        .filter(|c| !c.ok)
+        .map(|c| {
+            let msg = format!("{}: {}", c.id, c.why);
+            truncate_chars(
+                &sanitize_telemetry_text(&msg, home.as_deref(), user.as_deref(), extras),
+                300,
+            )
+        })
+        .collect();
+
     let (exit_kind, exit_code) = match &snap.launch_status {
         LaunchStatus::Idle => ("Idle".to_owned(), None),
         LaunchStatus::Warming => ("Warming".to_owned(), None),
@@ -723,7 +807,12 @@ fn build_report_from_snapshot(
             rebar,
             vrs: active_gpu.and_then(|g| g.vrs),
             hdr10: snap.hw.hdr10,
+            device_type,
+            is_uma,
+            local_heap_bytes,
+            effective_budget_bytes,
         },
+        input,
         settings: SettingsTelemetry {
             console_profile: eff.console_profile,
             profile_mode: snap
@@ -747,6 +836,7 @@ fn build_report_from_snapshot(
             exit_kind,
             exit_code,
             auto_prompted,
+            preflight_warnings,
         },
         logs: LogsTelemetry {
             vk_log,
@@ -1470,6 +1560,45 @@ pub fn build_markdown_summary(report: &TelemetryReport, report_id: Option<&str>)
         (Some(p50), None) => format!("- **FPS (p50):** {p50:.1}\n"),
         _ => String::new(),
     };
+    let gpu_extra = match (
+        report.gpu.device_type.as_deref(),
+        report.gpu.is_uma,
+        report.gpu.effective_budget_bytes,
+    ) {
+        (Some(dt), Some(true), Some(eff)) => {
+            format!(" [{dt}, UMA, effective budget {} MB]", eff >> 20)
+        }
+        (Some(dt), Some(true), None) => format!(" [{dt}, UMA]"),
+        (Some(dt), _, _) => format!(" [{dt}]"),
+        _ => String::new(),
+    };
+    let input_line = report
+        .input
+        .as_ref()
+        .map(|inp| {
+            let pads = if inp.connected_controllers.is_empty() {
+                "none".to_owned()
+            } else {
+                inp.connected_controllers.join(", ")
+            };
+            format!(
+                "- **Input:** backend={} | controllers={} | prompts={} | keyboard={} ({} custom)\n",
+                inp.controller_backend,
+                pads,
+                inp.prompt_style,
+                inp.keyboard_layout,
+                inp.custom_key_bindings,
+            )
+        })
+        .unwrap_or_default();
+    let warnings_line = if report.session.preflight_warnings.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "- **Preflight Warnings:** {}\n",
+            report.session.preflight_warnings.join(" ; ")
+        )
+    };
     let notes = if report.user_notes.trim().is_empty() {
         "(describe what happened)".to_owned()
     } else {
@@ -1480,10 +1609,11 @@ pub fn build_markdown_summary(report: &TelemetryReport, report_id: Option<&str>)
          {id_line}- **Boxon:** v{} ({})\n\
          - **OS / Arch:** {} ({}) / {}\n\
          - **CPU:** {} ({} threads, SSE4a: {})\n\
-         - **GPU:** {} ({} MB VRAM)\n\
+         - **GPU:** {} ({} MB VRAM){gpu_extra}\n\
+         {input_line}\
          - **Profile:** {} | {} @ {:.2}x | RT={}\n\
          - **Session:** {} ({:?})\n\
-         {fps_line}\n\
+         {fps_line}{warnings_line}\n\
          ### Summary / Notes\n\
          {}\n",
         report.app_version,
@@ -1689,6 +1819,7 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
             },
             launch_status: LaunchStatus::Idle,
             session_logs: Vec::new(),
+            connected_controllers: Vec::new(),
         };
 
         // Selecting a saved report without overriding `kind` preserves `"crash"` (#326).
@@ -1774,7 +1905,18 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
                 rebar: Some(true),
                 vrs: Some(true),
                 hdr10: Some(false),
+                device_type: Some("discrete".to_owned()),
+                is_uma: Some(false),
+                local_heap_bytes: Some(16384 << 20),
+                effective_budget_bytes: None,
             },
+            input: Some(InputTelemetry {
+                controller_backend: "sdl3-native".to_owned(),
+                connected_controllers: vec!["DualSense".to_owned()],
+                prompt_style: "auto".to_owned(),
+                keyboard_layout: "auto".to_owned(),
+                custom_key_bindings: 0,
+            }),
             settings: SettingsTelemetry {
                 console_profile: "series-x".to_owned(),
                 profile_mode: "series-x".to_owned(),
@@ -1794,6 +1936,7 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
                 exit_kind: "Failed".to_owned(),
                 exit_code: None,
                 auto_prompted: true,
+                preflight_warnings: Vec::new(),
             },
             logs: LogsTelemetry {
                 vk_log: Some("vk.log line".to_owned()),
@@ -1874,5 +2017,86 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
         assert!(should_auto_prompt(false, Some(0), false, "fatal: VK_ERROR_DEVICE_LOST on submit"));
         assert!(should_auto_prompt(false, Some(0), false, "vkback: GPU fault ring hang"));
         assert!(should_auto_prompt(false, Some(0), false, "wine: Unhandled exception 0xc0000005"));
+    }
+
+    #[test]
+    fn hardware_verification_draft_includes_uma_budget_input_and_redacts_pii_369() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let mut cfg = GlobalConfig {
+            key_layout: "azerty".to_owned(),
+            ..GlobalConfig::default()
+        };
+        cfg.controller.prompt_style = boxon_core::controller::PromptStyle::PlayStation;
+        let snap = CaptureSnapshot {
+            cfg,
+            library: DiscoveryReport::default(),
+            hw: HardwareReport {
+                gpus: vec![crate::gpu::DetectedGpu {
+                    name: "AMD Radeon 8060S".to_owned(),
+                    kind: "Integrated".to_owned(),
+                    selector: "pci:0000:c5:00.0".to_owned(),
+                    usable: true,
+                    detail: String::new(),
+                    vrs: Some(true),
+                    vram_mb: Some(49152),
+                    local_heap_bytes: Some(536_870_912),
+                    effective_budget_bytes: Some(51_539_607_552),
+                }],
+                selected_gpu: Some("pci:0000:c5:00.0".to_owned()),
+                checks: vec![crate::gpu::SetupHealthCheck {
+                    id: "vm_max_map_count".to_owned(),
+                    label: "Linux virtual memory map limit".to_owned(),
+                    ok: false,
+                    why: "low limit for /home/secretuser/Library/SecretTitle.exe".to_owned(),
+                    steps: Vec::new(),
+                }],
+                hdr10: Some(true),
+            },
+            launch_status: LaunchStatus::Idle,
+            session_logs: Vec::new(),
+            connected_controllers: vec!["DualSense".to_owned()],
+        };
+        let draft = build_report_draft(
+            &snap,
+            &data_dir,
+            "stable",
+            Some("compat"),
+            Some("Hardware & Performance Verification report"),
+            Some("[Hardware Verification] APU test at /home/secretuser/Games"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(draft.report.kind, "compat");
+        assert!(draft.report.screenshot_png_b64.is_none());
+        assert_eq!(draft.report.gpu.device_type.as_deref(), Some("integrated"));
+        assert_eq!(draft.report.gpu.is_uma, Some(true));
+        assert_eq!(draft.report.gpu.local_heap_bytes, Some(536_870_912));
+        assert_eq!(draft.report.gpu.effective_budget_bytes, Some(51_539_607_552));
+
+        let input = draft.report.input.as_ref().expect("input telemetry");
+        assert_eq!(input.connected_controllers, vec!["DualSense".to_owned()]);
+        assert_eq!(input.prompt_style, "playstation");
+        assert_eq!(input.keyboard_layout, "azerty");
+
+        assert_eq!(draft.report.session.preflight_warnings.len(), 1);
+        assert!(
+            !draft.pretty_json.contains("secretuser"),
+            "PII leaked into preview JSON: {}",
+            draft.pretty_json
+        );
+        assert!(
+            !draft.pretty_json.contains("SecretTitle.exe"),
+            "non-Boxon exe leaked into preview JSON: {}",
+            draft.pretty_json
+        );
+        let md = build_markdown_summary(&draft.report, None);
+        assert!(md.contains("[integrated, UMA, effective budget 49152 MB]"), "{md}");
+        assert!(md.contains("controllers=DualSense"), "{md}");
+        assert!(md.contains("keyboard=azerty"), "{md}");
+        assert!(md.contains("vm_max_map_count"), "{md}");
     }
 }
