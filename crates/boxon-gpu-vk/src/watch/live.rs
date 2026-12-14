@@ -332,12 +332,26 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
     let (merged, want_vec) = {
         let mut l = live();
         let mut w = std::mem::take(&mut *live_written());
-        if w.is_empty()
-            && (l.rearm.is_empty()
-                || super::guards::remapping_waiting()
-                || title_memory_reading_now().is_none())
-        {
+        let remapping_busy =
+            super::guards::remapping_waiting() || title_memory_reading_now().is_none();
+        if w.is_empty() && (l.rearm.is_empty() || remapping_busy) {
             return vec![];
+        }
+        // INVARIANT (#231): Any block deferred in `LiveGuards::rearm` stayed writable
+        // (`PAGE_READWRITE`) after the previous batch returned, so CPU writes during that gap
+        // could not fault. Wait until remapping is idle to drain `l.rearm`, and report every
+        // still-guarded `rearm` block as written alongside re-protecting it so `vkback` refills
+        // after `PAGE_READONLY` is restored and never misses a CPU update (`texcheck_differ`,
+        // `not dirty`).
+        let mut want: BTreeSet<usize> = if remapping_busy {
+            BTreeSet::new()
+        } else {
+            std::mem::take(&mut l.rearm)
+        };
+        for &b in &want {
+            if l.blocks.contains_key(&b) {
+                w.push((b * BLOCK, (b + 1) * BLOCK));
+            }
         }
         w.sort_unstable();
         let mut merged: Vec<(usize, usize)> = vec![];
@@ -347,7 +361,6 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
                 _ => merged.push((s, e)),
             }
         }
-        let mut want: BTreeSet<usize> = std::mem::take(&mut l.rearm);
         let mut through_other_views = vec![];
         for &(s, e) in &merged {
             want.extend(l.blocks.range(s / BLOCK..e.div_ceil(BLOCK)).map(|(&b, _)| b));
