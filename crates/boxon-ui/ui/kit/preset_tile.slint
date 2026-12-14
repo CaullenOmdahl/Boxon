@@ -25,6 +25,10 @@ export component PresetTile inherits Rectangle {
     callback export-preset();
     callback delete-preset();
 
+    accessible-role: groupbox;
+    accessible-label: root.name;
+    accessible-description: root.subtitle;
+
     min-height: Scale.u * 38;
     background: transparent;
 
@@ -72,6 +76,7 @@ export component PresetTile inherits Rectangle {
             alignment: start;
             BoxonButton {
                 label: root.selected ? "Applied" : "Apply";
+                a11y-label: (root.selected ? "Applied " : "Apply ") + root.name;
                 min-width: Scale.u * 16;
                 disabled: root.selected;
                 node-id: "preset." + root.preset-id + ".apply";
@@ -80,6 +85,7 @@ export component PresetTile inherits Rectangle {
             }
             BoxonButton {
                 label: "Export";
+                a11y-label: "Export " + root.name;
                 kind: ButtonKind.quiet;
                 min-width: Scale.u * 16;
                 node-id: "preset." + root.preset-id + ".export";
@@ -88,6 +94,7 @@ export component PresetTile inherits Rectangle {
             }
             if root.origin == PresetOrigin.yours: HoldButton {
                 label: "Delete";
+                a11y-label: "Hold to Delete " + root.name;
                 // Keeps its natural width: "Hold to Delete" must never clip.
                 node-id: "preset." + root.preset-id + ".delete";
                 active: root.active;

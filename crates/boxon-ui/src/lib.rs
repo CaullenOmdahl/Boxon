@@ -1,10 +1,12 @@
 //! Slint UI crate for Boxon (#339), moving to the Pit wall design system (#405).
 //!
 //! Owns the shared design tokens (`ui/tokens/`; `palette.slint` is generated from `brand/tokens.json`
-//! by `brand/gen_tokens_slint.py`, and `surface.slint` maps it to semantic tokens), reusable kit primitives (`ui/kit/`), the data model
-//! (`ui/model/`) and the three surfaces (`ui/shells/`): `BoxonApp` (Desktop and Leanback share one
-//! window driven by `Mode.shell`) and `OverlayWindow` (the in-game Quick Menu). Compiled independently
-//! of `vkback` so UI features never unify into the Vulkan backend crate.
+//! by `brand/gen_tokens_slint.py`, and `surface.slint` maps it to semantic tokens), bundled OFL UI
+//! fonts (`ui/fonts/`), reusable kit primitives (`ui/kit/` with AccessKit accessibility roles,
+//! labels, states, and actions — `#386`), the data model (`ui/model/`) and the three surfaces
+//! (`ui/shells/`): `BoxonApp` (Desktop and Leanback share one window driven by `Mode.shell`) and
+//! `OverlayWindow` (the in-game Quick Menu). Compiled independently of `vkback` so UI features
+//! never unify into the Vulkan backend crate.
 //!
 //! Rust modules:
 //! * [`nav`]: deterministic spatial navigation, focus memory and hold-to-confirm (`NavEngine`).
@@ -1337,5 +1339,271 @@ mod tests {
             art_pixels > 10_000,
             "expected synthetic cover artwork to render in hero and TitleTile slots, got {art_pixels} cyan pixels"
         );
+    }
+
+    #[test]
+    fn accessibility_tree_exposes_roles_labels_and_actions_for_kit_controls_386() {
+        use slint::ComponentHandle;
+        use slint::private_unstable_api::re_exports::{
+            AccessibilityAction, AccessibleRole, AccessibleStringProperty, ItemTreeNode,
+            ItemTreeRc, ItemTreeWeak, SharedString, WindowInner, vtable,
+        };
+
+        #[derive(Clone)]
+        struct A11yNode {
+            tree: ItemTreeRc,
+            index: u32,
+            role: AccessibleRole,
+            label: Option<String>,
+            value: Option<String>,
+            checked: Option<String>,
+            selected: Option<String>,
+            live: Option<String>,
+            id: Option<String>,
+        }
+
+        fn str_prop(
+            tree: &ItemTreeRc,
+            index: u32,
+            prop: AccessibleStringProperty,
+        ) -> Option<String> {
+            let mut out = SharedString::new();
+            let ok = vtable::VRc::borrow_pin(tree)
+                .as_ref()
+                .accessible_string_property(index, prop, &mut out);
+            ok.then(|| out.to_string())
+        }
+
+        fn walk_a11y(tree: &ItemTreeRc, out: &mut Vec<A11yNode>) {
+            let comp = vtable::VRc::borrow_pin(tree);
+            let nodes = comp.as_ref().get_item_tree();
+            for (idx, node) in nodes.iter().enumerate() {
+                match node {
+                    ItemTreeNode::Item { is_accessible, .. } => {
+                        if *is_accessible {
+                            let i = idx as u32;
+                            let role = comp.as_ref().accessible_role(i);
+                            if role != AccessibleRole::None {
+                                out.push(A11yNode {
+                                    tree: tree.clone(),
+                                    index: i,
+                                    role,
+                                    label: str_prop(tree, i, AccessibleStringProperty::Label),
+                                    value: str_prop(tree, i, AccessibleStringProperty::Value),
+                                    checked: str_prop(tree, i, AccessibleStringProperty::Checked),
+                                    selected: str_prop(
+                                        tree,
+                                        i,
+                                        AccessibleStringProperty::ItemSelected,
+                                    ),
+                                    live: str_prop(tree, i, AccessibleStringProperty::LiveRegion),
+                                    id: str_prop(tree, i, AccessibleStringProperty::Id),
+                                });
+                            }
+                        }
+                    }
+                    ItemTreeNode::DynamicTree { index, .. } => {
+                        let range = comp.as_ref().get_subtree_range(*index);
+                        for sub in range.start..range.end {
+                            let mut child = ItemTreeWeak::default();
+                            comp.as_ref().get_subtree(*index, sub, &mut child);
+                            if let Some(child_rc) = child.upgrade() {
+                                walk_a11y(&child_rc, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn invoke_action(node: &A11yNode, action: AccessibilityAction) {
+            vtable::VRc::borrow_pin(&node.tree)
+                .as_ref()
+                .accessibility_action(node.index, &action);
+        }
+
+        assert!(install_headless_platform());
+        let (app, window) = headless_window(BoxonApp::new).expect("instantiate BoxonApp headless");
+        window.set_size(slint::PhysicalSize::new(1280, 800));
+        let state = app.global::<AppState>();
+
+        let navigated = Rc::new(RefCell::new(Vec::<UiRoute>::new()));
+        let activated = Rc::new(RefCell::new(Vec::<String>::new()));
+        let stepped = Rc::new(RefCell::new(Vec::<(String, i32)>::new()));
+        let held = Rc::new(RefCell::new(Vec::<String>::new()));
+        {
+            let navigated = navigated.clone();
+            state.on_route_changed(move |r| navigated.borrow_mut().push(r));
+        }
+        {
+            let activated = activated.clone();
+            state.on_activate(move |id| activated.borrow_mut().push(id.to_string()));
+        }
+        {
+            let stepped = stepped.clone();
+            state.on_step(move |id, d| stepped.borrow_mut().push((id.to_string(), d)));
+        }
+        {
+            let held = held.clone();
+            state.on_hold_confirmed(move |id| held.borrow_mut().push(id.to_string()));
+        }
+
+        // Populate Library + Toast + Tune controls.
+        state.set_route(UiRoute::Library);
+        state.set_hero_title("Sample Title".into());
+        state.set_library_titles(model(vec![LibraryTitle {
+            id: "t1".into(),
+            title: "Sample Title".into(),
+            status: "Shaders ready".into(),
+            selected: true,
+            cover: slint::Image::default(),
+            has_cover: false,
+        }]));
+        state.set_toast_shown(true);
+        state.set_toast_message("Saved".into());
+        state.set_toast_undoable(true);
+        app.show().expect("show app");
+        render_app(&window, 1280, 800);
+
+        let root_tree = WindowInner::from_pub(app.window()).component();
+        let mut nodes = Vec::new();
+        walk_a11y(&root_tree, &mut nodes);
+
+        // Spine Tabs + Library TitleTile + Toast.
+        let tune_tab = nodes
+            .iter()
+            .find(|n| n.role == AccessibleRole::Tab && n.label.as_deref() == Some("Tune"))
+            .expect("Spine Tune tab must expose AccessibleRole::Tab");
+        let library_tab = nodes
+            .iter()
+            .find(|n| n.role == AccessibleRole::Tab && n.label.as_deref() == Some("Library"))
+            .expect("Spine Library tab must expose AccessibleRole::Tab");
+        assert_eq!(library_tab.selected.as_deref(), Some("true"));
+        invoke_action(tune_tab, AccessibilityAction::Default);
+        assert_eq!(navigated.borrow().as_slice(), &[UiRoute::Tune]);
+
+        let title_tile = nodes
+            .iter()
+            .find(|n| n.role == AccessibleRole::Button && n.id.as_deref() == Some("title.t1"))
+            .expect("Library TitleTile must expose AccessibleRole::Button");
+        assert_eq!(title_tile.label.as_deref(), Some("Sample Title"));
+        invoke_action(title_tile, AccessibilityAction::Default);
+        assert_eq!(activated.borrow().as_slice(), &["title.t1"]);
+
+        let toast_node = nodes
+            .iter()
+            .find(|n| n.role == AccessibleRole::Text && n.live.as_deref() == Some("polite"))
+            .expect("Toast must expose a polite live region");
+        assert_eq!(toast_node.label.as_deref(), Some("Saved"));
+
+        // Switch to Tune route with Selector, Toggle, and Hold rows.
+        state.set_route(UiRoute::Tune);
+        state.set_tune_sections(model(vec![SettingSection {
+            id: "display".into(),
+            title: "Display".into(),
+            collapsible: false,
+            open: true,
+            items: model(vec![
+                SettingItem {
+                    id: "tune.fps".into(),
+                    label: "Frame rate limit".into(),
+                    consequence: "Caps frame pacing".into(),
+                    kind: SettingKind::Selector,
+                    value_label: "60 fps".into(),
+                    index: 1,
+                    count: 3,
+                    checked: false,
+                    disabled: false,
+                    disabled_reason: "".into(),
+                    action_label: "".into(),
+                    tone: StatusTone::None,
+                },
+                SettingItem {
+                    id: "tune.vsync".into(),
+                    label: "VSync".into(),
+                    consequence: "Prevents tearing".into(),
+                    kind: SettingKind::Toggle,
+                    value_label: "".into(),
+                    index: 0,
+                    count: 0,
+                    checked: true,
+                    disabled: false,
+                    disabled_reason: "".into(),
+                    action_label: "".into(),
+                    tone: StatusTone::None,
+                },
+                SettingItem {
+                    id: "tune.reset".into(),
+                    label: "Reset defaults".into(),
+                    consequence: "Restores stock values".into(),
+                    kind: SettingKind::Hold,
+                    value_label: "".into(),
+                    index: 0,
+                    count: 0,
+                    checked: false,
+                    disabled: false,
+                    disabled_reason: "".into(),
+                    action_label: "Reset".into(),
+                    tone: StatusTone::None,
+                },
+            ]),
+        }]));
+        render_app(&window, 1280, 800);
+
+        nodes.clear();
+        walk_a11y(&root_tree, &mut nodes);
+
+        let selector = nodes
+            .iter()
+            .find(|n| {
+                n.role == AccessibleRole::Spinbox && n.label.as_deref() == Some("Frame rate limit")
+            })
+            .expect("Selector must expose AccessibleRole::Spinbox with row label");
+        assert_eq!(selector.value.as_deref(), Some("60 fps"));
+        invoke_action(selector, AccessibilityAction::Increment);
+        invoke_action(selector, AccessibilityAction::Decrement);
+        assert_eq!(
+            stepped.borrow().as_slice(),
+            &[("tune.fps".to_string(), 1), ("tune.fps".to_string(), -1)]
+        );
+
+        let toggle = nodes
+            .iter()
+            .find(|n| n.role == AccessibleRole::Switch && n.label.as_deref() == Some("VSync"))
+            .expect("Toggle must expose AccessibleRole::Switch with row label");
+        assert_eq!(toggle.checked.as_deref(), Some("true"));
+        invoke_action(toggle, AccessibilityAction::Default);
+        assert!(
+            activated.borrow().iter().any(|id| id == "tune.vsync"),
+            "Toggle default action must fire AppState.activate(tune.vsync)"
+        );
+
+        let hold_btn = nodes
+            .iter()
+            .find(|n| {
+                n.role == AccessibleRole::Button
+                    && n.label.as_deref() == Some("Reset defaults: Hold to Reset")
+            })
+            .expect("HoldButton must expose AccessibleRole::Button with contextual hold label");
+        invoke_action(hold_btn, AccessibilityAction::Default);
+        assert_eq!(held.borrow().as_slice(), &["tune.reset"]);
+
+        // Bundled UI fonts and OFL licenses are imported in both app.slint and overlay.slint (#386, #405).
+        let app_slint = include_str!("../ui/shells/app.slint");
+        let overlay_slint = include_str!("../ui/shells/overlay.slint");
+        for font in [
+            "Inter-Medium.ttf",
+            "Inter-SemiBold.ttf",
+            "Inter-Bold.ttf",
+            "BarlowCondensed-Bold.ttf",
+            "BarlowCondensed-ExtraBold.ttf",
+            "JetBrainsMono-SemiBold.ttf",
+            "JetBrainsMono-Bold.ttf",
+        ] {
+            assert!(
+                app_slint.contains(font) && overlay_slint.contains(font),
+                "bundled font {font} must be imported in both app.slint and overlay.slint"
+            );
+        }
     }
 }

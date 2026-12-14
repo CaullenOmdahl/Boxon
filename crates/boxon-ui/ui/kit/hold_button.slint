@@ -10,10 +10,26 @@ import { FocusAnchor } from "focus_anchor.slint";
 
 export component HoldButton inherits Rectangle {
     in property <string> label;
+    in property <string> a11y-label;
     in property <string> node-id;
     in property <bool> disabled: false;
     in property <bool> active: true;
     callback held();
+
+    // INVARIANT (#386): expose button role, hold label, and default action so assistive tech can
+    // activate destructive actions without requiring a timed pointer hold.
+    accessible-role: button;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : "Hold to " + root.label;
+    accessible-description: "Destructive action";
+    accessible-enabled: !root.disabled;
+    accessible-id: root.node-id;
+    accessible-action-default => {
+        if (!root.disabled) {
+            Focus.current = root.node-id;
+            Focus.pointer-focus(root.node-id);
+            root.held();
+        }
+    }
 
     property <float> local: 0.0;
     property <bool> fired: false;

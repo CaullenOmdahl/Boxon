@@ -22,6 +22,19 @@ component TitleTile inherits Rectangle {
     in property <LibraryTitle> title;
     in property <bool> active: true;
 
+    // INVARIANT (#386): expose library title tiles as selectable buttons in the AccessKit tree.
+    accessible-role: button;
+    accessible-label: root.title.title;
+    accessible-description: root.title.status;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.title.selected;
+    accessible-id: "title." + root.title.id;
+    accessible-action-default => {
+        Focus.current = "title." + root.title.id;
+        Focus.pointer-focus("title." + root.title.id);
+        AppState.activate("title." + root.title.id);
+    }
+
     background: transparent;
 
     Panel {

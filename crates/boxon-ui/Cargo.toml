@@ -9,6 +9,7 @@ description = "Pit wall Slint UI tokens, kit components, and Desktop/Leanback/Ov
 
 [dependencies]
 slint = { version = "1.19.1", default-features = false, features = [
+    "accessibility",
     "compat-1-2",
     "std",
     "backend-winit",

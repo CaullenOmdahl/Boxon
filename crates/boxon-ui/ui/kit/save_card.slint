@@ -21,6 +21,10 @@ export component SaveCard inherits Rectangle {
     callback secondary();
     callback delete-save();
 
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    accessible-description: root.when != "" ? root.when + " — " + root.meta : root.meta;
+
     preferred-height: lay.preferred-height;
     min-height: lay.min-height;
     background: transparent;
@@ -69,6 +73,7 @@ export component SaveCard inherits Rectangle {
             padding-top: Scale.u;
             BoxonButton {
                 label: root.primary-label;
+                a11y-label: root.primary-label + " " + root.title;
                 min-width: Scale.u * 16;
                 node-id: root.node-prefix + ".save." + root.card-id + ".primary";
                 active: root.active;
@@ -76,6 +81,7 @@ export component SaveCard inherits Rectangle {
             }
             BoxonButton {
                 label: root.secondary-label;
+                a11y-label: root.secondary-label + " " + root.title;
                 kind: ButtonKind.quiet;
                 min-width: Scale.u * 16;
                 node-id: root.node-prefix + ".save." + root.card-id + ".secondary";
@@ -84,6 +90,7 @@ export component SaveCard inherits Rectangle {
             }
             if root.can-delete: HoldButton {
                 label: "Delete";
+                a11y-label: "Hold to Delete " + root.title;
                 min-width: Scale.u * 16;
                 node-id: root.node-prefix + ".save." + root.card-id + ".delete";
                 active: root.active;

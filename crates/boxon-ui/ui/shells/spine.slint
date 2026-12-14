@@ -20,6 +20,18 @@ component Tab inherits Rectangle {
     in property <bool> active: true;
     callback picked();
 
+    // INVARIANT (#386): expose tab role, selection state, and activation action to AccessKit.
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-id: root.node-id;
+    accessible-action-default => {
+        Focus.current = root.node-id;
+        Focus.pointer-focus(root.node-id);
+        root.picked();
+    }
+
     min-width: Scale.u * 24;
     preferred-width: txt.preferred-width + Scale.u * 10;
     height: Scale.hit-min;
@@ -96,6 +108,8 @@ export component Spine inherits Rectangle {
             HorizontalLayout {
                 alignment: center;
                 spacing: Scale.u * 2;
+                accessible-role: tab-list;
+                accessible-label: "Navigation";
 
                 Glyph {
                     y: (parent.height - self.height) / 2;
