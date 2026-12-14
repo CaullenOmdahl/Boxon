@@ -44,8 +44,10 @@ use std::path::{Path, PathBuf};
 
 use boxon_core::controller::backend::{self, BackendRequest, InputBackend};
 use boxon_core::controller::calibrate::{
-    self, DeviceKey, Gate, MAX_ANTI_DEADZONE, MAX_CENTER, MIN_SPAN, PadCal,
+    DeviceKey, Gate, MAX_ANTI_DEADZONE, MAX_CENTER, MIN_SPAN, PadCal,
 };
+#[cfg(test)]
+use boxon_core::controller::calibrate;
 use boxon_core::controller::family::{Feature, InputPath, Platform, Support, built_in};
 use boxon_core::controller::host::{
     self as pads, HidRecord, STEAM_VIRTUAL_PAD, SteamIgnore, XInputRecord,
@@ -447,12 +449,14 @@ fn cal_key(ids: Option<(u16, u16)>, serial: &str) -> String {
 /// The calibration step's live preview: a reading through `cal`, by the
 /// core model a run applies (`PadCal::apply`), so the page never
 /// re-implements the shaping.
+#[cfg(test)]
 pub fn cal_preview(cal: &PadCal, axes: [f32; 6]) -> [f32; 6] {
     cal.sanitized().apply(axes)
 }
 
 /// The calibration a run applies to `key`, for the step's editor
 /// (`ControllerSettings::calibration_for`: the runtime's lookup rule).
+#[cfg(test)]
 pub fn cal_for(settings: &ControllerSettings, key: &str) -> Option<PadCal> {
     calibrate::canonical_key(key).map(|k| settings.calibration_for(&k))
 }
@@ -729,7 +733,8 @@ pub fn detect_windows(
     devices
 }
 
-/// The answer to [`controllers_db_check`].
+/// The answer to `db_check`.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DbCheck {
     pub ok: bool,
@@ -742,6 +747,7 @@ pub struct DbCheck {
 }
 
 /// Reads a user mapping file as the HLE will (Windows lines only).
+#[cfg(test)]
 pub fn db_check(path: &str) -> DbCheck {
     let path = path.trim();
     if path.is_empty() {
@@ -821,13 +827,11 @@ pub fn parse_prompt_status(text: &str) -> PromptStatus {
 }
 
 /// The Controllers panel for the saved settings and profile `profile`.
-#[tauri::command]
 pub fn controllers_view(settings: ControllerSettings, profile: String) -> ControllersView {
     view(&settings, &profile)
 }
 
-/// One remap edit; the page saves `settings` when `status` is `ok`.
-#[tauri::command]
+/// One remap edit; the caller saves `settings` when `status` is `ok`.
 pub fn controllers_edit(settings: ControllerSettings, profile: String, op: EditOp) -> EditResult {
     edit(&settings, &profile, &op)
 }
@@ -846,7 +850,6 @@ fn detected(devices: Vec<DeviceView>) -> DetectResult {
 
 /// The pads plugged into this machine: sysfs on Linux, the HLE's HID and
 /// XInput enumeration on Windows.
-#[tauri::command]
 pub fn controllers_detect(mapping_db: String, input_backend: Option<String>) -> DetectResult {
     let user = user_database(&mapping_db);
     let platform = launch_platform(BackendRequest::parse(
@@ -879,30 +882,9 @@ pub fn controllers_detect(mapping_db: String, input_backend: Option<String>) -> 
     }
 }
 
-/// The calibration step's live preview (`#297`).
-#[tauri::command]
-pub fn controllers_cal_preview(cal: PadCal, axes: [f32; 6]) -> [f32; 6] {
-    cal_preview(&cal, axes)
-}
-
-/// The calibration a run applies to `device` (`null` for a bad key).
-#[tauri::command]
-pub fn controllers_cal_get(settings: ControllerSettings, device: String) -> Option<PadCal> {
-    cal_for(&settings, &device)
-}
-
-/// Checks a user mapping file.
-#[tauri::command]
-pub fn controllers_db_check(path: String) -> DbCheck {
-    db_check(&path)
-}
-
 /// The prompt style the last run published.
-#[tauri::command]
-pub fn controllers_prompt_status(
-    state: tauri::State<'_, crate::backend::AppState>,
-) -> PromptStatus {
-    std::fs::read_to_string(prompt_style_path(&state.config_dir))
+pub fn controllers_prompt_status(config_dir: &Path) -> PromptStatus {
+    std::fs::read_to_string(prompt_style_path(config_dir))
         .map(|t| parse_prompt_status(&t))
         .unwrap_or_default()
 }

@@ -16,6 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 mod blend;
 pub mod compose;
+pub mod ext_overlay;
 mod fsr;
 mod line;
 mod menu;
@@ -434,7 +435,9 @@ impl Presenter {
                         sharpen: eff_sharpen,
                         pq_out: self.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT,
                     };
-                    let use_scale = frame.needs_compute(fsr_on) && scale::sampleable(d, fmt);
+                    let menu_open = crate::config_overlay::is_open();
+                    let (overlay_dim, overlay_max_y) = ext_overlay::compositor_params(menu_open);
+                    let use_scale = frame.needs_compute_with_overlay(fsr_on, overlay_dim) && scale::sampleable(d, fmt);
                     let src_rest = crate::optlayout::resting_layout(src_opt);
                     let over_rest = crate::optlayout::resting_layout(over_opt);
                     let filter = match (self.scale.as_mut(), use_scale) {
@@ -518,7 +521,7 @@ impl Presenter {
                         }
                     }
                     if filter {
-                        self.scale.as_ref().unwrap().record(cb, &frame.push());
+                        self.scale.as_ref().unwrap().record(cb, &frame.push_with_overlay(overlay_dim, overlay_max_y));
                         // The filter's write -> the copies' read, and the clears -> the copies.
                         let b = vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
@@ -652,11 +655,42 @@ impl Presenter {
             self.hud_cached_rect = None;
             None
         };
-        let menu_rect = if menu_open {
-            let snap = crate::config_overlay::snapshot();
-            menu::render_menu(&snap, ew, eh, &mut self.menu_scratch)
+        let (menu_rect, menu_pq_override) = if menu_open {
+            if ext_overlay::is_active() {
+                match ext_overlay::read_panel(&mut self.menu_scratch) {
+                    Some(panel) if panel.w > 0 && panel.h > 0 && ew > 0 && eh > 0 => {
+                        let x = panel.x.min(ew - 1);
+                        let y = panel.y.min(eh - 1);
+                        let pw = panel.w.min(ew - x);
+                        let ph = panel.h.min(eh - y);
+                        if pw > 0 && ph > 0 {
+                            if pw < panel.w {
+                                for row in 0..ph as usize {
+                                    let src_off = row * panel.w as usize;
+                                    let dst_off = row * pw as usize;
+                                    self.menu_scratch.copy_within(src_off..src_off + pw as usize, dst_off);
+                                }
+                            }
+                            self.menu_scratch.truncate((pw as usize) * (ph as usize));
+                            let pq = (self.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT)
+                                .then_some(panel.ui_nits / crate::hdr::PQ_MAX_NITS);
+                            (Some((x, y, pw, ph)), pq)
+                        } else {
+                            self.menu_scratch.clear();
+                            (None, None)
+                        }
+                    }
+                    _ => {
+                        self.menu_scratch.clear();
+                        (None, None)
+                    }
+                }
+            } else {
+                let snap = crate::config_overlay::snapshot();
+                (menu::render_menu(&snap, ew, eh, &mut self.menu_scratch), None)
+            }
         } else {
-            None
+            (None, None)
         };
 
         let mut total_words = 0usize;
@@ -698,7 +732,7 @@ impl Presenter {
             if let Some((x, y, pw, ph)) = menu_rect {
                 let bytes = self.menu_scratch.len() * 4;
                 std::ptr::copy_nonoverlapping(self.menu_scratch.as_ptr().cast::<u8>(), b.ptr.add(byte_off), bytes);
-                bl.record(cb, idx, dst, (ew, eh), b.addr + byte_off as u64, (x, y, pw, ph));
+                bl.record_with_pq_white(cb, idx, dst, (ew, eh), b.addr + byte_off as u64, (x, y, pw, ph), menu_pq_override);
             }
         }
         Ok(())
@@ -823,6 +857,21 @@ impl Presenter {
             ) != self.want_hdr10
         {
             self.recreate(d, log)?;
+        }
+        if ext_overlay::is_active() {
+            ext_overlay::publish_host_state(
+                self.extent.width,
+                self.extent.height,
+                self.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT,
+            );
+            let (quit_req, shot_req) = ext_overlay::take_quit_and_shot();
+            if shot_req {
+                crate::hotkey::key(0x78);
+            }
+            if quit_req {
+                log("vkback live: quit requested by external overlay; exiting");
+                std::process::exit(0);
+            }
         }
         let fps_cap = crate::config_overlay::fps_limit();
         if fps_cap > 0 && fps_cap < u32::MAX {

@@ -1,0 +1,89 @@
+// Right-edge sheet: 420px on Desktop, 40% of the window on Leanback and Overlay, with a solid scrim (#339).
+
+import { Mode } from "../tokens/mode.slint";
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { Motion } from "../tokens/motion.slint";
+import { BoxonButton, ButtonKind } from "button.slint";
+import { GlyphKind } from "glyph.slint";
+
+export component Sheet inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> title;
+    in property <bool> scrim: !Mode.overlay;
+    in property <string> close-node-id: "sheet.close";
+    // The Overlay's main panel has no Close button: Resume and the Back input already leave it.
+    in property <bool> closable: true;
+    in property <length> panel-width: Mode.lean || Mode.overlay ? root.width * 0.4 : 420px;
+    in property <float> content-opacity: 1.0;
+    out property <float> open-progress: root.open ? 1.0 : 0.0;
+    animate open-progress { duration: Motion.sheet; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
+    out property <bool> shown: root.open || root.open-progress > 0.001;
+    callback close();
+
+    visible: root.shown;
+    clip: true;
+    background: transparent;
+
+    // Scrim: the case ground colour at partial alpha; swallows pointer input while open.
+    if root.scrim: Rectangle {
+        background: Surface.ground.with-alpha(0.72);
+        opacity: root.open ? 1.0 : 0.0;
+        animate opacity { duration: Motion.sheet; }
+        TouchArea {
+            enabled: root.open;
+            clicked => { root.close(); }
+        }
+    }
+
+    panel := Rectangle {
+        x: root.width - root.panel-width * root.open-progress;
+        y: 0px;
+        width: root.panel-width;
+        height: 100%;
+        background: Surface.plate;
+
+        // Panel swallows presses so they never reach the scrim.
+        TouchArea { }
+
+        // Crisp seam of ground along the left edge
+        Rectangle {
+            x: 0px;
+            width: Scale.seam;
+            background: Surface.ground;
+        }
+
+        VerticalLayout {
+            opacity: root.content-opacity;
+            padding-left: Scale.u * 5 + Scale.seam;
+            padding-right: Scale.u * 5;
+            padding-top: Scale.u * 4;
+            padding-bottom: Scale.u * 4;
+            spacing: Scale.u * 3;
+
+            HorizontalLayout {
+                spacing: Scale.u * 3;
+                Text {
+                    text: root.title;
+                    color: Surface.ink;
+                    font-size: Scale.t-title;
+                    font-weight: 700;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.closable: BoxonButton {
+                    label: "Close";
+                    kind: ButtonKind.quiet;
+                    glyph: GlyphKind.b;
+                    min-width: Scale.u * 16;
+                    node-id: root.close-node-id;
+                    active: root.open;
+                    clicked => { root.close(); }
+                }
+            }
+
+            @children
+        }
+    }
+}

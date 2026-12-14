@@ -1,0 +1,66 @@
+// Solid plate with optional 11:20 (~29 deg) Machined Case slope notch, bottom-right or bottom-left (#339).
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+
+export component NotchedPlate inherits Rectangle {
+    in property <color> fill: Surface.plate;
+    in property <bool> notched: true;
+    // Mirror the notch to the bottom-left corner (toasts).
+    in property <bool> notch-left: false;
+    in property <bool> selected: false;
+    background: transparent;
+
+    // Main plate body
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: root.fill;
+    }
+
+    // Bottom-right 11:20 slope mask in ground colour (solid, zero shadows)
+    Path {
+        visible: root.notched && !root.notch-left;
+        width: Scale.notch * 1.818;
+        height: Scale.notch;
+        x: parent.width - self.width;
+        y: parent.height - self.height;
+        fill: Surface.ground;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 20;
+        viewbox-height: 11;
+        MoveTo { x: 20; y: 0; }
+        LineTo { x: 20; y: 11; }
+        LineTo { x: 0; y: 11; }
+        Close {}
+    }
+
+    // Bottom-left mirror
+    Path {
+        visible: root.notched && root.notch-left;
+        width: Scale.notch * 1.818;
+        height: Scale.notch;
+        x: 0px;
+        y: parent.height - self.height;
+        fill: Surface.ground;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 20;
+        viewbox-height: 11;
+        MoveTo { x: 0; y: 0; }
+        LineTo { x: 20; y: 11; }
+        LineTo { x: 0; y: 11; }
+        Close {}
+    }
+
+    // Persistent silver selection cap along the top edge
+    Rectangle {
+        visible: root.selected;
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: Scale.lid;
+        background: Surface.lid-selected;
+    }
+}

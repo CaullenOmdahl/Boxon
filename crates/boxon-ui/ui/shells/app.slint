@@ -1,0 +1,97 @@
+// Machined Case Desktop + Leanback shell (`BoxonApp`) and the in-game `OverlayWindow` (#339).
+// Both windows share Mode / Surface / Scale / Motion / Focus and the same kit; the Rust host owns all state.
+
+import { Shell, Mode } from "../tokens/mode.slint";
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { Motion } from "../tokens/motion.slint";
+import { Focus, Lid, NodeKind } from "../kit/lid.slint";
+import { Toast } from "../kit/toast.slint";
+import { HintBar, ActionHint } from "../kit/hint_bar.slint";
+import { BrandSplash } from "../kit/brand_splash.slint";
+import { GlyphKind } from "../kit/glyph.slint";
+import { UiRoute, SheetKind, ShaderState, SettingKind, StatusTone, PresetOrigin, SettingItem, SettingSection, PresetItem, SaveItem, LibraryTitle } from "../model/types.slint";
+import { AppState, OverlayState } from "../model/state.slint";
+import { Spine } from "spine.slint";
+import { LibraryView } from "library_view.slint";
+import { TuneView } from "tune_view.slint";
+import { SystemView } from "system_view.slint";
+import { AppSheetHost } from "sheets.slint";
+import { OverlayWindow } from "overlay.slint";
+
+export { Shell, Mode, Surface, Scale, Motion, Focus, NodeKind, UiRoute, SheetKind, ShaderState, SettingKind, StatusTone, PresetOrigin, GlyphKind, ActionHint, SettingItem, SettingSection, PresetItem, SaveItem, LibraryTitle, AppState, OverlayState, OverlayWindow }
+
+export component BoxonApp inherits Window {
+    title: "Boxon";
+    default-font-family: Scale.f-ui;
+    preferred-width: 960px;
+    preferred-height: 600px;
+    background: Surface.ground;
+
+    property <bool> sheet-closed: AppState.sheet == SheetKind.none;
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(e) => {
+            if (AppState.key-pressed(e.text, e.modifiers.shift)) {
+                return accept;
+            }
+            return reject;
+        }
+        key-released(e) => {
+            AppState.key-released(e.text);
+            return accept;
+        }
+
+        VerticalLayout {
+            spacing: Scale.seam;
+
+            Spine {
+                active: root.sheet-closed;
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                if AppState.route == UiRoute.library: LibraryView {
+                    active: root.sheet-closed;
+                }
+                if AppState.route == UiRoute.tune: TuneView {
+                    active: root.sheet-closed;
+                }
+                if AppState.route == UiRoute.system: SystemView {
+                    active: root.sheet-closed;
+                }
+            }
+
+            if Mode.keyboard-nav || Mode.lean: HintBar {
+                hints: AppState.hints;
+            }
+        }
+
+        Toast {
+            x: Scale.safe-x;
+            y: parent.height - self.height - Scale.u * 12;
+            shown: AppState.toast-shown;
+            message: AppState.toast-message;
+            has-undo: AppState.toast-undoable;
+            undo => { AppState.toast-undo(); }
+            dismissed => { AppState.toast-shown = false; }
+        }
+
+        AppSheetHost {
+            width: 100%;
+            height: 100%;
+        }
+
+        BrandSplash {
+            width: 100%;
+            height: 100%;
+            running: AppState.splash-visible;
+            finished => { AppState.splash-visible = false; }
+        }
+
+        Lid {}
+    }
+}

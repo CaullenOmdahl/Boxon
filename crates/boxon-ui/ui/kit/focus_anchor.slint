@@ -1,0 +1,43 @@
+// Invisible per-control focus registration: reports its window rect to the nav engine and parks the Lid (#339).
+
+import { Focus, NodeKind } from "lid.slint";
+
+export component FocusAnchor inherits Rectangle {
+    in property <string> node-id;
+    in property <NodeKind> kind: NodeKind.button;
+    in property <bool> active: true;
+    out property <bool> focused: root.active && root.node-id != "" && Focus.current == root.node-id;
+
+    property <int> epoch: Focus.epoch;
+    property <length> ax: self.absolute-position.x;
+    property <length> ay: self.absolute-position.y;
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    function sync() {
+        if (root.node-id == "") {
+            return;
+        }
+        Focus.report(root.node-id, root.ax, root.ay, root.width, root.height, root.kind, root.active);
+        if (root.focused) {
+            Focus.x = root.ax;
+            Focus.y = root.ay;
+            Focus.width = root.width;
+            Focus.height = root.height;
+            Focus.visible = true;
+        }
+    }
+
+    init => { root.sync(); }
+    changed ax => { root.sync(); }
+    changed ay => { root.sync(); }
+    changed width => { root.sync(); }
+    changed height => { root.sync(); }
+    changed active => { root.sync(); }
+    changed kind => { root.sync(); }
+    changed node-id => { root.sync(); }
+    changed focused => { root.sync(); }
+    changed epoch => { root.sync(); }
+}

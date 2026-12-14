@@ -1,0 +1,730 @@
+//! Machined Case Slint UI crate for Boxon (#339).
+//!
+//! Owns the shared design tokens (`ui/tokens/`), reusable kit primitives (`ui/kit/`), the data model
+//! (`ui/model/`) and the three surfaces (`ui/shells/`): `BoxonApp` (Desktop and Leanback share one
+//! window driven by `Mode.shell`) and `OverlayWindow` (the in-game Quick Menu). Compiled independently
+//! of `vkback` so UI features never unify into the Vulkan backend crate.
+//!
+//! Rust modules:
+//! * [`nav`]: deterministic spatial navigation, focus memory and hold-to-confirm (`NavEngine`).
+//! * [`binding`]: wires a Slint window to a `NavEngine` (`Focus.report`, keys, hints, hold progress).
+//! * [`overlay_host`]: headless software renderer for `OverlayWindow` (`OverlayRenderer`).
+//! * [`model`]: default row models for Tune / System / Overlay.
+//!
+//! `boxon-gui` owns all state: it fills `AppState` / `OverlayState` and implements their callbacks.
+
+slint::include_modules!();
+
+pub mod binding;
+pub mod model;
+pub mod nav;
+pub mod overlay_host;
+
+/// Switches between [`Shell::Desktop`] and [`Shell::Leanback`] while preserving route state.
+pub fn toggle_shell_mode(app: &BoxonApp) {
+    let mode = app.global::<Mode>();
+    let next = match mode.get_shell() {
+        Shell::Desktop => Shell::Leanback,
+        Shell::Leanback => Shell::Desktop,
+    };
+    mode.set_shell(next);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binding::{NavBinding, SharedNav, nav_input_from_key};
+    use crate::nav::{FocusNode, HOLD_DURATION, NavEngine, NavInput, NavOutcome};
+    use crate::overlay_host::{OverlayRenderer, headless_window, install_headless_platform};
+    use slint::platform::Key;
+    use slint::platform::software_renderer::PremultipliedRgbaColor;
+    use slint::{Model, ModelRc, VecModel};
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    fn render_app(
+        window: &slint::platform::software_renderer::MinimalSoftwareWindow,
+        w: u32,
+        h: u32,
+    ) -> Vec<PremultipliedRgbaColor> {
+        slint::platform::update_timers_and_animations();
+        let mut pixels = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, w as usize);
+        });
+        pixels
+    }
+
+    fn node(id: &str, x: f32, y: f32, w: f32, h: f32, kind: NodeKind) -> FocusNode {
+        FocusNode::from_report(id, x, y, w, h, kind)
+    }
+
+    fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
+        ModelRc::new(VecModel::from(items))
+    }
+
+    #[test]
+    fn machined_case_mode_invariants_and_headless_software_render() {
+        assert!(install_headless_platform());
+        let (app, window) = headless_window(BoxonApp::new).expect("instantiate BoxonApp headless");
+        window.set_size(slint::PhysicalSize::new(960, 600));
+        let mode = app.global::<Mode>();
+        let surface = app.global::<Surface>();
+        let state = app.global::<AppState>();
+
+        // Desktop light mode is honoured only in Desktop.
+        mode.set_light(true);
+        assert!(!mode.get_dark());
+        assert_eq!(mode.get_shell(), Shell::Desktop);
+
+        // Switching to Leanback forces dark mode while preserving route state.
+        state.set_route(UiRoute::Tune);
+        toggle_shell_mode(&app);
+        assert_eq!(mode.get_shell(), Shell::Leanback);
+        assert!(mode.get_dark(), "Leanback must always be dark (#339)");
+        assert_eq!(state.get_route(), UiRoute::Tune);
+
+        // Overlay mode forces dark mode and sets linear-light game dimming.
+        toggle_shell_mode(&app);
+        assert_eq!(mode.get_shell(), Shell::Desktop);
+        assert!(!mode.get_dark());
+        mode.set_overlay(true);
+        assert!(
+            mode.get_dark(),
+            "In-game overlay must always be dark (#339)"
+        );
+        assert!((surface.get_game_dim() - 0.40).abs() < 1e-4);
+        mode.set_hdr(true);
+        assert!((surface.get_game_dim() - 0.25).abs() < 1e-4);
+        mode.set_overlay(false);
+        mode.set_hdr(false);
+        mode.set_light(false);
+
+        // Every route renders non-empty premultiplied RGBA8 through the software renderer.
+        state.set_hero_title("Sample Title".into());
+        state.set_tune_sections(model(model::tune_sections(model::TuneOptions::default())));
+        state.set_system_sections(model(model::system_sections(
+            model::SystemOptions::default(),
+        )));
+        app.show().expect("show headless window");
+        for route in [UiRoute::Library, UiRoute::Tune, UiRoute::System] {
+            state.set_route(route);
+            let pixels = render_app(&window, 960, 600);
+            assert!(
+                pixels.iter().any(|p| p.alpha > 0),
+                "{route:?} must render pixels via the headless software renderer"
+            );
+        }
+        // Leanback also renders.
+        toggle_shell_mode(&app);
+        let pixels = render_app(&window, 960, 600);
+        assert!(pixels.iter().any(|p| p.alpha > 0));
+    }
+
+    #[test]
+    fn overlay_window_renders_solid_premultiplied_panel_only_when_dirty() {
+        assert!(install_headless_platform());
+        let mut overlay = OverlayRenderer::new(1920, 1080).expect("create overlay renderer");
+        overlay.set_items(model::overlay_items());
+        overlay.set_saves(vec![SaveItem {
+            id: "quick".into(),
+            title: "Quick save".into(),
+            when: "2 min ago".into(),
+            meta: "12 MB · Boxon".into(),
+            primary_label: "Load".into(),
+            secondary_label: "Save here".into(),
+            can_delete: false,
+        }]);
+
+        let (x, w, h, dim, nits, min_alpha, premul_ok) = {
+            let frame = overlay.render_if_dirty().expect("first frame renders");
+            let min_alpha = frame
+                .pixels
+                .iter()
+                .map(|p| (p >> 24) as u8)
+                .min()
+                .unwrap_or(0);
+            let premul_ok = frame.pixels.iter().all(|p| {
+                let a = (p >> 24) as u8;
+                (*p & 0xff) as u8 <= a
+                    && ((*p >> 8) & 0xff) as u8 <= a
+                    && ((*p >> 16) & 0xff) as u8 <= a
+            });
+            assert_eq!(frame.pixels.len(), (frame.w * frame.h) as usize);
+            assert_eq!(frame.as_tuple().2, frame.w);
+            (
+                frame.x,
+                frame.w,
+                frame.h,
+                frame.game_dim,
+                frame.ui_nits,
+                min_alpha,
+                premul_ok,
+            )
+        };
+        // 40% panel, right-aligned, full height.
+        assert_eq!((x, w, h), (1920 - 768, 768, 1080));
+        assert!((dim - 0.40).abs() < 1e-4);
+        assert!((nits - 203.0).abs() < 1e-4);
+        // Solid 0.94 plate: every pixel of the panel is covered, never see-through below 0.94.
+        assert!(
+            min_alpha >= 239,
+            "SDR panel alpha {min_alpha} must be >= 0.94"
+        );
+        assert!(premul_ok, "pixels must be premultiplied (channel <= alpha)");
+        assert!(overlay.render_count() >= 1);
+
+        // Start-up settles within Motion.instant (120 ms) plus anchor registration frames;
+        // after that clean frames do zero work.
+        let mut settled = 0;
+        while overlay.render_if_dirty().is_some() {
+            settled += 1;
+            assert!(settled < 60, "overlay must settle");
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let after_settle = overlay.render_count();
+        assert!(overlay.render_if_dirty().is_none());
+        assert_eq!(overlay.render_count(), after_settle);
+
+        // Regression (#339): Resizing the window while Report a problem is closed must keep
+        // `report_open == false` without opening or animating the closed sub-sheet.
+        assert!(!overlay.ui().global::<OverlayState>().get_report_open());
+        overlay.resize(2560, 1440);
+        let _ = overlay.render_if_dirty();
+        assert!(!overlay.ui().global::<OverlayState>().get_report_open());
+        overlay.resize(1920, 1080);
+        while overlay.render_if_dirty().is_some() {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        assert!(!overlay.ui().global::<OverlayState>().get_report_open());
+
+        // HDR: solid 0.97 plates and a 0.25 game dim, only after the property changes. Row backgrounds
+        // ease over `Motion.instant`, so keep rendering until the animation finishes.
+        overlay.set_hdr(true);
+        overlay.set_ui_nits(250.0);
+        let mut last: Option<(f32, f32, u8)> = None;
+        for _ in 0..100 {
+            let Some(frame) = overlay.render_if_dirty() else {
+                break;
+            };
+            let alpha = frame
+                .pixels
+                .iter()
+                .map(|p| (p >> 24) as u8)
+                .min()
+                .unwrap_or(0);
+            last = Some((frame.game_dim, frame.ui_nits, alpha));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (dim, nits, alpha) = last.expect("hdr change repaints");
+        assert!((dim - 0.25).abs() < 1e-4);
+        assert!((nits - 250.0).abs() < 1e-4);
+        assert!(alpha >= 247, "HDR panel alpha {alpha} must be >= 0.97");
+        assert!(!overlay.has_active_animations());
+        assert!(overlay.render_if_dirty().is_none());
+
+        // Navigation: the engine learned the Quick Menu nodes and focus moves in Slint.
+        let first = overlay.nav().borrow().focused().map(str::to_owned);
+        assert_eq!(first.as_deref(), Some("overlay.preset"));
+        assert!(
+            overlay.nav().borrow().node_count() >= 6,
+            "rows, saves, report, resume, quit"
+        );
+        let moved = overlay.handle_input(NavInput::Down);
+        assert_eq!(moved, NavOutcome::Moved("overlay.fps-limit".into()));
+        assert!(overlay.render_if_dirty().is_some(), "focus change repaints");
+        assert_eq!(
+            overlay.handle_input(NavInput::Right),
+            NavOutcome::Step("overlay.fps-limit".into(), 1)
+        );
+
+        // Resizing to 4K scales the panel and repaints once.
+        overlay.resize(3840, 2160);
+        let frame = overlay.render_if_dirty().expect("resize repaints");
+        assert_eq!((frame.x, frame.w, frame.h), (3840 - 1536, 1536, 2160));
+    }
+
+    #[test]
+    fn nav_engine_spatial_move_focus_memory_and_hold_confirm() {
+        let mut nav = NavEngine::new();
+        // 2x2 grid of buttons, a selector row below, and a hold button at the bottom.
+        nav.set_nodes(vec![
+            node("a", 0.0, 0.0, 100.0, 40.0, NodeKind::Button),
+            node("b", 110.0, 0.0, 100.0, 40.0, NodeKind::Button),
+            node("c", 0.0, 50.0, 100.0, 40.0, NodeKind::Button),
+            node("d", 110.0, 50.0, 100.0, 40.0, NodeKind::Button),
+            node("sel", 0.0, 100.0, 210.0, 40.0, NodeKind::Selector),
+            node("del", 0.0, 150.0, 210.0, 40.0, NodeKind::Hold),
+            node("off", 0.0, 200.0, 210.0, 40.0, NodeKind::Disabled),
+        ]);
+        assert_eq!(nav.focused(), Some("a"), "top-left node is focused first");
+
+        // Weighted primary + 2*orthogonal: from "a", Right reaches "b" and Down reaches "c".
+        assert_eq!(nav.handle(NavInput::Right), NavOutcome::Moved("b".into()));
+        assert_eq!(nav.handle(NavInput::Down), NavOutcome::Moved("d".into()));
+        assert_eq!(nav.handle(NavInput::Left), NavOutcome::Moved("c".into()));
+        assert_eq!(nav.handle(NavInput::Up), NavOutcome::Moved("a".into()));
+        // No candidate above: stays put.
+        assert_eq!(nav.handle(NavInput::Up), NavOutcome::Idle);
+        assert_eq!(nav.focused(), Some("a"));
+        // Confirm activates; a button never steps.
+        assert_eq!(
+            nav.handle(NavInput::Confirm),
+            NavOutcome::Activate("a".into())
+        );
+
+        // Selectors consume Left / Right as value steps and still move vertically.
+        nav.handle(NavInput::Down);
+        nav.handle(NavInput::Down);
+        assert_eq!(nav.focused(), Some("sel"));
+        assert_eq!(
+            nav.handle(NavInput::Right),
+            NavOutcome::Step("sel".into(), 1)
+        );
+        assert_eq!(
+            nav.handle(NavInput::Left),
+            NavOutcome::Step("sel".into(), -1)
+        );
+        assert_eq!(nav.focused(), Some("sel"));
+
+        // Hold-to-confirm: Confirm arms, 600 ms completes once, key repeat cannot re-arm.
+        assert_eq!(nav.handle(NavInput::Down), NavOutcome::Moved("del".into()));
+        assert_eq!(nav.handle(NavInput::Confirm), NavOutcome::Idle);
+        assert_eq!(nav.hold().id(), Some("del"));
+        assert_eq!(nav.tick(Duration::from_millis(300)), NavOutcome::Idle);
+        assert!((nav.hold().progress() - 0.5).abs() < 1e-3);
+        // Releasing early cancels.
+        nav.handle(NavInput::ReleaseHold);
+        assert_eq!(nav.hold().id(), None);
+        assert_eq!(nav.hold().progress(), 0.0);
+        nav.handle(NavInput::Confirm);
+        assert_eq!(
+            nav.tick(HOLD_DURATION - Duration::from_millis(1)),
+            NavOutcome::Idle
+        );
+        assert_eq!(
+            nav.tick(Duration::from_millis(1)),
+            NavOutcome::HoldConfirmed("del".into())
+        );
+        assert_eq!(
+            nav.handle(NavInput::Confirm),
+            NavOutcome::Idle,
+            "latched until release"
+        );
+        assert_eq!(nav.tick(Duration::from_secs(1)), NavOutcome::Idle);
+        nav.handle(NavInput::ReleaseHold);
+        // Moving focus cancels a hold in progress.
+        nav.handle(NavInput::Confirm);
+        nav.tick(Duration::from_millis(100));
+        assert_eq!(nav.handle(NavInput::Down), NavOutcome::Moved("off".into()));
+        assert_eq!(nav.hold().id(), None);
+        // Disabled nodes are focusable (their reason is readable) but never activate.
+        assert_eq!(nav.handle(NavInput::Confirm), NavOutcome::Idle);
+        assert!(nav.hints(false).iter().all(|h| h.glyph != GlyphKind::A));
+
+        // Focus memory per (route, sheet): open a sheet from "c", close it, land on "c" again.
+        nav.pointer_focus("c");
+        nav.set_context(UiRoute::Library, SheetKind::Saves);
+        assert_eq!(nav.remembered(UiRoute::Library, SheetKind::None), Some("c"));
+        nav.set_nodes(vec![
+            node("s1", 400.0, 0.0, 100.0, 40.0, NodeKind::Button),
+            node("s2", 400.0, 50.0, 100.0, 40.0, NodeKind::Button),
+        ]);
+        assert_eq!(nav.focused(), Some("s1"));
+        nav.handle(NavInput::Down);
+        assert_eq!(nav.focused(), Some("s2"));
+        // Tabs are inert while a sheet is open.
+        assert_eq!(nav.handle(NavInput::NextTab), NavOutcome::Idle);
+        nav.set_context(UiRoute::Library, SheetKind::None);
+        // Nodes arrive incrementally after the context switch; the remembered one wins when it appears.
+        nav.upsert(node("a", 0.0, 0.0, 100.0, 40.0, NodeKind::Button));
+        assert_eq!(nav.focused(), Some("a"));
+        nav.upsert(node("c", 0.0, 50.0, 100.0, 40.0, NodeKind::Button));
+        assert_eq!(
+            nav.focused(),
+            Some("c"),
+            "closing the sheet restores the exact control"
+        );
+        // And re-opening the sheet restores s2.
+        nav.set_context(UiRoute::Library, SheetKind::Saves);
+        nav.set_nodes(vec![
+            node("s1", 400.0, 0.0, 100.0, 40.0, NodeKind::Button),
+            node("s2", 400.0, 50.0, 100.0, 40.0, NodeKind::Button),
+        ]);
+        assert_eq!(nav.focused(), Some("s2"));
+
+        // Tabs cycle routes (with memory), and Desktop <-> Leanback keeps focus because ids are stable.
+        nav.set_context(UiRoute::Library, SheetKind::None);
+        nav.set_nodes(vec![node("c", 0.0, 50.0, 100.0, 40.0, NodeKind::Button)]);
+        assert_eq!(
+            nav.handle(NavInput::NextTab),
+            NavOutcome::Route(UiRoute::Tune)
+        );
+        assert_eq!(
+            nav.handle(NavInput::NextTab),
+            NavOutcome::Route(UiRoute::System)
+        );
+        assert_eq!(
+            nav.handle(NavInput::NextTab),
+            NavOutcome::Route(UiRoute::Library)
+        );
+        assert_eq!(
+            nav.handle(NavInput::PrevTab),
+            NavOutcome::Route(UiRoute::System)
+        );
+        assert_eq!(nav.handle(NavInput::Back), NavOutcome::Back);
+        nav.set_context(UiRoute::Library, SheetKind::None);
+        nav.set_nodes(vec![
+            node("a", 0.0, 0.0, 100.0, 40.0, NodeKind::Button),
+            node("c", 0.0, 50.0, 100.0, 40.0, NodeKind::Button),
+        ]);
+        assert_eq!(nav.focused(), Some("c"));
+        // Leanback relayout: same ids at new sizes, focus stays on "c".
+        nav.set_nodes(vec![
+            node("a", 0.0, 0.0, 400.0, 120.0, NodeKind::Button),
+            node("c", 0.0, 130.0, 400.0, 120.0, NodeKind::Button),
+        ]);
+        assert_eq!(nav.focused(), Some("c"));
+        // Removing the focused node falls back to the nearest remaining one.
+        nav.remove("c");
+        assert_eq!(nav.focused(), Some("a"));
+
+        // Hints: gamepad glyphs by default, keycaps in keyboard mode.
+        let pad = nav.hints(false);
+        assert!(
+            pad.iter()
+                .any(|h| h.glyph == GlyphKind::A && h.verb == "Select")
+        );
+        assert!(pad.iter().any(|h| h.glyph == GlyphKind::Lb));
+        assert!(pad.iter().any(|h| h.glyph == GlyphKind::Guide));
+        let keys = nav.hints(true);
+        assert!(
+            keys.iter()
+                .any(|h| h.glyph == GlyphKind::Enter && h.verb == "Select")
+        );
+        assert!(
+            keys.iter()
+                .all(|h| h.glyph != GlyphKind::A && h.glyph != GlyphKind::Lb)
+        );
+    }
+
+    #[test]
+    fn key_mapping_and_pump_drive_the_desktop_shell_end_to_end() {
+        assert!(install_headless_platform());
+        let (app, window) = headless_window(BoxonApp::new).expect("instantiate BoxonApp headless");
+        window.set_size(slint::PhysicalSize::new(960, 600));
+        let state = app.global::<AppState>();
+        state.set_hero_title("Sample Title".into());
+        state.set_library_titles(model(vec![LibraryTitle {
+            id: "t1".into(),
+            title: "Sample Title".into(),
+            status: "Ready".into(),
+            selected: true,
+        }]));
+        state.set_tune_sections(model(model::tune_sections(model::TuneOptions::default())));
+        state.set_system_sections(model(model::system_sections(
+            model::SystemOptions::default(),
+        )));
+
+        let nav: SharedNav = Rc::new(RefCell::new(NavEngine::new()));
+        let binding = NavBinding::wire(&app, nav.clone());
+        let activated: Rc<RefCell<Vec<String>>> = Rc::default();
+        {
+            let log = activated.clone();
+            state.on_activate(move |id| log.borrow_mut().push(id.to_string()));
+        }
+        let held: Rc<RefCell<Vec<String>>> = Rc::default();
+        {
+            let log = held.clone();
+            state.on_hold_confirmed(move |id| log.borrow_mut().push(id.to_string()));
+        }
+        app.show().expect("show");
+        render_app(&window, 960, 600);
+
+        // Key mapping.
+        assert_eq!(
+            nav_input_from_key(&char::from(Key::UpArrow).to_string(), false),
+            Some(NavInput::Up)
+        );
+        assert_eq!(
+            nav_input_from_key(&char::from(Key::Tab).to_string(), true),
+            Some(NavInput::PrevTab)
+        );
+        assert_eq!(
+            nav_input_from_key(&char::from(Key::Escape).to_string(), false),
+            Some(NavInput::Back)
+        );
+        assert_eq!(nav_input_from_key("q", false), None);
+
+        // Anchors registered themselves; the Lid follows engine focus into Slint.
+        let engine = binding.engine();
+        assert!(
+            engine.borrow().node_count() >= 8,
+            "tabs and Library buttons registered"
+        );
+        let first = engine
+            .borrow()
+            .focused()
+            .map(str::to_owned)
+            .expect("something focused");
+        assert_eq!(app.global::<Focus>().get_current().as_str(), first);
+
+        // Confirm on the hero primary button reaches the host's `activate` callback.
+        engine.borrow_mut().pointer_focus("library.primary");
+        let outcome = binding.input(&app, NavInput::Confirm);
+        assert_eq!(outcome, NavOutcome::Activate("library.primary".into()));
+        assert_eq!(activated.borrow().as_slice(), ["library.primary"]);
+        assert!(app.global::<Mode>().get_keyboard_nav());
+
+        // PrevTab/NextTab switch the route in Slint and re-register the new view's nodes.
+        assert_eq!(
+            binding.input(&app, NavInput::NextTab),
+            NavOutcome::Route(UiRoute::Tune)
+        );
+        assert_eq!(state.get_route(), UiRoute::Tune);
+        render_app(&window, 960, 600);
+        slint::platform::update_timers_and_animations();
+        binding.pump(&app, Duration::from_millis(16));
+        render_app(&window, 960, 600);
+        assert!(
+            engine.borrow().node("tune.fps-limit").is_some(),
+            "Tune rows registered after the route switch"
+        );
+        assert!(
+            engine.borrow().node("library.primary").is_none(),
+            "Library nodes dropped"
+        );
+
+        // Hold progress is mirrored into Focus.hold-* for the amber Lid fill.
+        engine.borrow_mut().pointer_focus("tab.tune");
+        engine
+            .borrow_mut()
+            .upsert(node("hold-demo", 0.0, 500.0, 10.0, 10.0, NodeKind::Hold));
+        engine.borrow_mut().pointer_focus("hold-demo");
+        binding.input(&app, NavInput::Confirm);
+        binding.pump(&app, Duration::from_millis(300));
+        let focus = app.global::<Focus>();
+        assert_eq!(focus.get_hold_id().as_str(), "hold-demo");
+        assert!((focus.get_hold_progress() - 0.5).abs() < 1e-3);
+        binding.pump(&app, Duration::from_millis(300));
+        assert_eq!(held.borrow().as_slice(), ["hold-demo"]);
+        assert_eq!(focus.get_hold_id().as_str(), "");
+    }
+
+    #[test]
+    fn default_row_models_cover_the_specified_controls() {
+        let ids = |sections: &[SettingSection]| -> Vec<String> {
+            sections
+                .iter()
+                .flat_map(|s| s.items.iter().map(|i| i.id.to_string()).collect::<Vec<_>>())
+                .collect()
+        };
+        let find = |sections: &[SettingSection], id: &str| -> SettingItem {
+            sections
+                .iter()
+                .flat_map(|s| s.items.iter())
+                .find(|i| i.id == id)
+                .unwrap_or_else(|| panic!("missing row {id}"))
+        };
+
+        let tune = model::tune_sections(model::TuneOptions::default());
+        let tune_ids = ids(&tune);
+        for id in [
+            "tune.display-mode",
+            "tune.window-resolution",
+            "tune.fps-limit",
+            "tune.hdr",
+            "tune.peak-brightness",
+            "tune.performance",
+            "tune.shaders",
+            "tune.render-scale",
+            "tune.scaling-filter",
+            "tune.ray-tracing",
+            "tune.vsync",
+            "tune.anisotropic",
+            "tune.sharpening",
+            "tune.shadow-quality",
+            "tune.vrs",
+        ] {
+            assert!(tune_ids.iter().any(|i| i == id), "tune row {id}");
+        }
+        assert!(
+            !tune[0].collapsible && tune[1].collapsible && !tune[1].open,
+            "Advanced is collapsed"
+        );
+        let res = find(&tune, "tune.window-resolution");
+        assert!(
+            res.disabled && !res.disabled_reason.is_empty(),
+            "disabled rows always explain themselves"
+        );
+        let windowed = model::tune_sections(model::TuneOptions {
+            windowed: true,
+            hdr: true,
+        });
+        assert!(!find(&windowed, "tune.window-resolution").disabled);
+        assert!(!find(&windowed, "tune.peak-brightness").disabled);
+
+        let system = model::system_sections(model::SystemOptions {
+            leanback: true,
+            system_package: true,
+            developer: false,
+        });
+        let appearance = find(&system, "system.appearance");
+        assert!(appearance.disabled && !appearance.disabled_reason.is_empty());
+        let rollback = find(&system, "updates.rollback");
+        assert!(
+            rollback.disabled
+                && rollback.kind == SettingKind::Hold
+                && !rollback.disabled_reason.is_empty()
+        );
+        let system_ids = ids(&system);
+        assert!(
+            !system_ids
+                .iter()
+                .any(|i| i.starts_with("dev.") && i != "dev.enabled"),
+            "developer hidden by default"
+        );
+        let dev = model::system_sections(model::SystemOptions {
+            developer: true,
+            ..Default::default()
+        });
+        let dev_ids = ids(&dev);
+        for id in [
+            "dev.launch-mode",
+            "dev.live-log",
+            "dev.session-log",
+            "dev.frame-trace",
+            "dev.copy-diagnostics",
+            "dev.streaming-pool",
+            "dev.raw-gpu",
+            "dev.extra-args",
+        ] {
+            assert!(dev_ids.iter().any(|i| i == id), "developer row {id}");
+        }
+        assert_eq!(model::overlay_items().len(), 4);
+        // Row ids double as focus node ids, so each model must not repeat one.
+        for (name, mut list) in [("tune", tune_ids), ("developer", dev_ids)] {
+            let before = list.len();
+            list.sort();
+            list.dedup();
+            assert_eq!(list.len(), before, "{name} row ids are unique");
+        }
+    }
+
+    fn slint_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read ui dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                slint_files(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn machined_case_slint_token_policy_enforced() {
+        let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ui_root = crate_root.join("ui");
+        let mut files = Vec::new();
+        slint_files(&ui_root, &mut files);
+        assert!(
+            files.len() > 25,
+            "scans every kit / model / shells file, found {}",
+            files.len()
+        );
+
+        let tokens = ui_root.join("tokens");
+        let mut hex_in_palette = false;
+        for path in &files {
+            let rel = path
+                .strip_prefix(crate_root)
+                .expect("relative")
+                .display()
+                .to_string();
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            // No binary font files anywhere under the crate: families are referenced by name only.
+            assert!(
+                !matches!(ext, "ttf" | "otf" | "woff" | "woff2"),
+                "{rel}: binary fonts are banned (use family names)"
+            );
+            assert_eq!(ext, "slint", "{rel}: ui/ holds only .slint sources");
+            let text = std::fs::read_to_string(path).expect("read slint file");
+            let in_tokens = path.starts_with(&tokens);
+            for (idx, raw_line) in text.lines().enumerate() {
+                let code = raw_line.split("//").next().unwrap_or("");
+                let at = format!("{rel}:{}", idx + 1);
+                if in_tokens {
+                    hex_in_palette |= code.contains('#') && rel.ends_with("palette.slint");
+                    assert!(
+                        !code.contains('#') || rel.ends_with("palette.slint"),
+                        "{at}: only tokens/palette.slint may hold #hex colours"
+                    );
+                } else {
+                    assert!(
+                        !code.contains('#'),
+                        "{at}: raw #hex colour outside tokens/ (use Surface tokens)"
+                    );
+                }
+                assert!(
+                    !code.contains("@linear-gradient"),
+                    "{at}: gradients are banned"
+                );
+                assert!(
+                    !code.contains("@radial-gradient"),
+                    "{at}: gradients are banned"
+                );
+                assert!(
+                    !code.contains("drop-shadow"),
+                    "{at}: drop-shadow is banned (use seams)"
+                );
+                if let Some(after) = code.split("border-radius:").nth(1) {
+                    let token = after.split([';', '}']).next().unwrap_or("").trim();
+                    if let Some(px) = token.strip_suffix("px") {
+                        let px: f32 = px
+                            .trim()
+                            .parse()
+                            .unwrap_or_else(|_| panic!("{at}: border-radius must be a literal px"));
+                        assert!(px <= 2.0, "{at}: border-radius {px}px exceeds the 2px cap");
+                    } else {
+                        panic!("{at}: border-radius must be a literal 0px..=2px, found `{token}`");
+                    }
+                }
+            }
+        }
+        assert!(hex_in_palette, "palette.slint defines the colours");
+    }
+
+    #[test]
+    fn amber_is_limited_to_primary_action_lid_and_brand() {
+        // Amber (`signal` / `lid-focus`) may only appear in the primary button, the traveling Lid,
+        // the BOXON X in the spine, and the brand splash cube; never as a warning or status colour.
+        let allowed = [
+            "button.slint",
+            "lid.slint",
+            "spine.slint",
+            "brand_splash.slint",
+        ];
+        let ui_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let mut files = Vec::new();
+        slint_files(&ui_root.join("kit"), &mut files);
+        slint_files(&ui_root.join("shells"), &mut files);
+        slint_files(&ui_root.join("model"), &mut files);
+        for path in files {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let text = std::fs::read_to_string(&path).expect("read slint file");
+            let uses_amber = text.lines().any(|l| {
+                let code = l.split("//").next().unwrap_or("");
+                code.contains("Surface.signal")
+                    || code.contains("Surface.lid-focus")
+                    || code.contains("Palette.signal")
+            });
+            assert!(
+                !uses_amber || allowed.contains(&name),
+                "{name}: amber outside the allowed set"
+            );
+        }
+    }
+}

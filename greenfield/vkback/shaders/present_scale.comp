@@ -58,6 +58,8 @@ layout(push_constant) uniform P {
     vec4 ui_dst;
     vec4 ui_src;
     // #217: x = SDR reference white (203 nits, `hdr::SDR_REFERENCE_WHITE_NITS`) / 10000 (zero in an SDR frame).
+    // #339: y = scene dim fraction (0.0 = off, 0.60 = keep 0.40 in SDR, 0.75 = keep 0.25 in HDR),
+    //       z = HDR scene highlight roll-off ceiling in absolute linear BT.2020 (ui_nits / 10000, 0.0 = off).
     vec4 hdr;
 } p;
 
@@ -253,6 +255,13 @@ void main() {
             vec3 avg = 0.25 * (n + s + e + w);
             vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
             r.rgb = clamp(r.rgb + (p.sharpen * 0.65) * sqrt(amp) * (r.rgb - avg), 0.0, 1.0);
+        }
+        // Sheet dim and HDR highlight roll-off while the external menu is open (#339).
+        if (p.hdr.y > 0.0) {
+            if (p.hdr.z > 0.0 && absolute_space()) {
+                r.rgb = r.rgb * p.hdr.z / max(r.rgb, vec3(p.hdr.z));
+            }
+            r.rgb *= (1.0 - p.hdr.y);
         }
     }
     if ((p.flags & F_COMPOSITE) != 0u) {

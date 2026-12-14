@@ -1,0 +1,544 @@
+//! Lock-free shared-memory transport between the launcher overlay host (`boxon-gui` / `boxon-ui`)
+//! and the Vulkan present compositor (`vkback`) (#339).
+//!
+//! Layout (`#[repr(C, align(128))]` header followed immediately by premultiplied RGBA8 pixels):
+//! - Header atomics coordinate `open` state, swapchain `(host_width, host_height, hdr_active)`,
+//!   an SPSC 32-entry `nav_ring` (title/controller -> launcher overlay), `quit_requested` and
+//!   `shot_requested` flags, and a seqlock (`frame_seq`) protecting pixel dimensions and bytes.
+//! - Pixel buffer reserves virtual space for up to `1920 * 2160` `u32` words (`r | g<<8 | b<<16 | a<<24`),
+//!   allowing a 40%-width Machined Case overlay sheet even at 4K (`1536 * 2160`), with OS pages
+//!   only faulted in up to the active rectangle size.
+//!
+//! INVARIANT (#339): This module lives in `boxon-formats` (std-only) so `vkback` and `boxon-gui`
+//! share one wire layout without pulling `slint` into `vkback`.
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, Ordering, fence};
+
+/// Shared-memory header magic (`BXOVSHM1`).
+pub const OVERLAY_SHM_MAGIC: [u8; 8] = *b"BXOVSHM1";
+/// Wire contract version.
+pub const OVERLAY_SHM_VERSION: u32 = 1;
+/// Navigation ring capacity (must remain a power of two).
+pub const NAV_RING_CAP: usize = 32;
+/// Maximum pixel count held in the overlay buffer (fits a 40%-width sheet at 4K: 1536x2160, up to 1920x2160).
+pub const MAX_OVERLAY_PIXELS: usize = 1920 * 2160;
+/// Default UI reference white in nits (ITU-R BT.2408).
+pub const DEFAULT_UI_NITS: f32 = 203.0;
+
+/// Navigation action codes forwarded from `gameinput` / `vkback` to the overlay host.
+pub mod nav {
+    pub const TOGGLE: u32 = 1;
+    pub const UP: u32 = 2;
+    pub const DOWN: u32 = 3;
+    pub const LEFT: u32 = 4;
+    pub const RIGHT: u32 = 5;
+    pub const CONFIRM: u32 = 6;
+    pub const BACK: u32 = 7;
+    pub const PREV_TAB: u32 = 8;
+    pub const NEXT_TAB: u32 = 9;
+    pub const CONFIRM_RELEASE: u32 = 10;
+}
+
+/// Shared-memory header mapped at offset 0.
+#[repr(C, align(128))]
+pub struct OverlayShmHeader {
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub open: AtomicU32,
+    pub host_width: AtomicU32,
+    pub host_height: AtomicU32,
+    pub hdr_active: AtomicU32,
+    pub frame_seq: AtomicU32,
+    pub rect_x: AtomicU32,
+    pub rect_y: AtomicU32,
+    pub rect_w: AtomicU32,
+    pub rect_h: AtomicU32,
+    pub game_dim_bits: AtomicU32,
+    pub ui_nits_bits: AtomicU32,
+    pub quit_requested: AtomicU32,
+    pub shot_requested: AtomicU32,
+    pub nav_write_idx: AtomicU32,
+    pub nav_read_idx: AtomicU32,
+    pub nav_ring: [AtomicU32; NAV_RING_CAP],
+}
+
+/// Byte offset of the pixel region from the start of the mapping (128-byte aligned).
+pub const OVERLAY_PIXEL_OFFSET: usize = std::mem::size_of::<OverlayShmHeader>();
+/// Total mapped file size in bytes.
+pub const OVERLAY_SHM_BYTES: usize = OVERLAY_PIXEL_OFFSET + MAX_OVERLAY_PIXELS * 4;
+
+/// Metadata returned when reading a consistent overlay frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverlayFrameMeta {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub game_dim: f32,
+    pub ui_nits: f32,
+    pub seq: u32,
+}
+
+/// Read-write shared-memory mapping of the overlay header and pixel buffer.
+pub struct OverlayShm {
+    path: PathBuf,
+    ptr: NonNull<u8>,
+    len: usize,
+    _file: File,
+    #[cfg(windows)]
+    section: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// SAFETY: Every shared field inside the mapping is read/written either via immutably initialized
+// header fields (`magic`/`version`) or `AtomicU32` operations guarded by seqlock/SPSC invariants.
+unsafe impl Send for OverlayShm {}
+// SAFETY: Concurrent access is synchronized through `AtomicU32` and memory fences.
+unsafe impl Sync for OverlayShm {}
+
+impl OverlayShm {
+    /// Creates (or truncates and initializes) the shared-memory backing file at `path`.
+    pub fn create(path: &Path) -> io::Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        file.set_len(OVERLAY_SHM_BYTES as u64)?;
+        let shm = Self::map_file(path.to_path_buf(), file)?;
+        // SAFETY: `shm.ptr` is uniquely held during initialization before sharing `path` with child.
+        unsafe {
+            let hdr = &mut *shm.ptr.as_ptr().cast::<OverlayShmHeader>();
+            hdr.magic = OVERLAY_SHM_MAGIC;
+            hdr.version = OVERLAY_SHM_VERSION;
+            hdr.open = AtomicU32::new(0);
+            hdr.host_width = AtomicU32::new(1920);
+            hdr.host_height = AtomicU32::new(1080);
+            hdr.hdr_active = AtomicU32::new(0);
+            hdr.frame_seq = AtomicU32::new(0);
+            hdr.rect_x = AtomicU32::new(0);
+            hdr.rect_y = AtomicU32::new(0);
+            hdr.rect_w = AtomicU32::new(0);
+            hdr.rect_h = AtomicU32::new(0);
+            hdr.game_dim_bits = AtomicU32::new(1.0f32.to_bits());
+            hdr.ui_nits_bits = AtomicU32::new(DEFAULT_UI_NITS.to_bits());
+            hdr.quit_requested = AtomicU32::new(0);
+            hdr.shot_requested = AtomicU32::new(0);
+            hdr.nav_write_idx = AtomicU32::new(0);
+            hdr.nav_read_idx = AtomicU32::new(0);
+            for slot in &mut hdr.nav_ring {
+                *slot = AtomicU32::new(0);
+            }
+        }
+        fence(Ordering::Release);
+        Ok(shm)
+    }
+
+    /// Opens an existing shared-memory mapping at `path` and verifies magic + version.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let meta = file.metadata()?;
+        if meta.len() < OVERLAY_SHM_BYTES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "overlay SHM too small ({} < {OVERLAY_SHM_BYTES})",
+                    meta.len()
+                ),
+            ));
+        }
+        let shm = Self::map_file(path.to_path_buf(), file)?;
+        fence(Ordering::Acquire);
+        let hdr = shm.header();
+        if hdr.magic != OVERLAY_SHM_MAGIC || hdr.version != OVERLAY_SHM_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid overlay SHM magic or version",
+            ));
+        }
+        Ok(shm)
+    }
+
+    fn map_file(path: PathBuf, file: File) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: `file` is an open rw descriptor sized to at least `OVERLAY_SHM_BYTES`.
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    OVERLAY_SHM_BYTES,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            let ptr = NonNull::new(raw.cast::<u8>())
+                .ok_or_else(|| io::Error::other("mmap returned null"))?;
+            Ok(Self {
+                path,
+                ptr,
+                len: OVERLAY_SHM_BYTES,
+                _file: file,
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Memory::{
+                CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE,
+            };
+            let hi = (OVERLAY_SHM_BYTES >> 32) as u32;
+            let lo = (OVERLAY_SHM_BYTES & 0xFFFF_FFFF) as u32;
+            // SAFETY: `file` is valid rw and at least `OVERLAY_SHM_BYTES` bytes long.
+            let section = unsafe {
+                CreateFileMappingW(
+                    file.as_raw_handle() as _,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    hi,
+                    lo,
+                    std::ptr::null(),
+                )
+            };
+            if section.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `section` is valid with read-write access.
+            let view = unsafe { MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, OVERLAY_SHM_BYTES) };
+            let Some(ptr) = NonNull::new(view.Value.cast::<u8>()) else {
+                let err = io::Error::last_os_error();
+                // SAFETY: `section` was just created above.
+                unsafe { CloseHandle(section) };
+                return Err(err);
+            };
+            Ok(Self {
+                path,
+                ptr,
+                len: OVERLAY_SHM_BYTES,
+                _file: file,
+                section,
+            })
+        }
+    }
+
+    /// Backing file path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[inline]
+    fn header(&self) -> &OverlayShmHeader {
+        // SAFETY: Mapping covers `OVERLAY_SHM_BYTES >= size_of::<OverlayShmHeader>()` and
+        // `mmap`/`MapViewOfFile` base addresses are page-aligned (>= 128 bytes).
+        unsafe { &*self.ptr.as_ptr().cast::<OverlayShmHeader>() }
+    }
+
+    #[inline]
+    fn pixel_atoms(&self) -> &[AtomicU32] {
+        // SAFETY: Pixel slice starts at `OVERLAY_PIXEL_OFFSET` (multiple of 128 bytes, aligned for
+        // `AtomicU32`) and spans `MAX_OVERLAY_PIXELS` `u32` elements within `self.len`.
+        unsafe {
+            let p = self.ptr.as_ptr().add(OVERLAY_PIXEL_OFFSET).cast::<AtomicU32>();
+            std::slice::from_raw_parts(p, MAX_OVERLAY_PIXELS)
+        }
+    }
+
+    /// Returns whether the overlay sheet is currently open.
+    pub fn is_open(&self) -> bool {
+        self.header().open.load(Ordering::Acquire) != 0
+    }
+
+    /// Sets the overlay open state (`vkback` <-> launcher synchronization).
+    pub fn set_open(&self, open: bool) {
+        self.header().open.store(u32::from(open), Ordering::Release);
+    }
+
+    /// Publishes current host swapchain dimensions and HDR10 status from `vkback`.
+    pub fn publish_host_state(&self, width: u32, height: u32, hdr_active: bool) {
+        let h = self.header();
+        h.host_width.store(width, Ordering::Relaxed);
+        h.host_height.store(height, Ordering::Relaxed);
+        h.hdr_active.store(u32::from(hdr_active), Ordering::Release);
+    }
+
+    /// Reads the latest host swapchain dimensions and HDR10 status.
+    pub fn host_state(&self) -> (u32, u32, bool) {
+        let h = self.header();
+        let hdr = h.hdr_active.load(Ordering::Acquire) != 0;
+        let w = h.host_width.load(Ordering::Relaxed);
+        let h_px = h.host_height.load(Ordering::Relaxed);
+        (w, h_px, hdr)
+    }
+
+    /// Requests the running title to quit gracefully (`Quit to Boxon` action).
+    pub fn request_quit(&self) {
+        self.header().quit_requested.store(1, Ordering::Release);
+    }
+
+    /// Consumes a pending quit request if set.
+    pub fn take_quit_requested(&self) -> bool {
+        self.header().quit_requested.swap(0, Ordering::AcqRel) != 0
+    }
+
+    /// Requests `vkback` to capture a frame screenshot on the next present.
+    pub fn request_shot(&self) {
+        self.header().shot_requested.store(1, Ordering::Release);
+    }
+
+    /// Consumes a pending screenshot capture request if set.
+    pub fn take_shot_requested(&self) -> bool {
+        self.header().shot_requested.swap(0, Ordering::AcqRel) != 0
+    }
+
+    /// Pushes one navigation code into the SPSC ring buffer (`false` if ring is full).
+    pub fn push_nav(&self, code: u32) -> bool {
+        let h = self.header();
+        let w = h.nav_write_idx.load(Ordering::Relaxed);
+        let r = h.nav_read_idx.load(Ordering::Acquire);
+        if w.wrapping_sub(r) >= NAV_RING_CAP as u32 {
+            return false;
+        }
+        h.nav_ring[(w as usize) & (NAV_RING_CAP - 1)].store(code, Ordering::Relaxed);
+        h.nav_write_idx.store(w.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// Drains all pending navigation codes from the SPSC ring buffer.
+    pub fn drain_nav(&self) -> Vec<u32> {
+        let h = self.header();
+        let w = h.nav_write_idx.load(Ordering::Acquire);
+        let mut r = h.nav_read_idx.load(Ordering::Relaxed);
+        let mut out = Vec::new();
+        let mut count = 0usize;
+        while r != w && count < NAV_RING_CAP {
+            out.push(h.nav_ring[(r as usize) & (NAV_RING_CAP - 1)].load(Ordering::Relaxed));
+            r = r.wrapping_add(1);
+            count += 1;
+        }
+        if count > 0 {
+            h.nav_read_idx.store(r, Ordering::Release);
+        }
+        out
+    }
+
+    /// Writes a new overlay panel bitmap + compositing metadata guarded by `frame_seq`.
+    ///
+    /// Returns `false` if `(w * h)` exceeds [`MAX_OVERLAY_PIXELS`] or `pixels.len()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_frame(
+        &self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        game_dim: f32,
+        ui_nits: f32,
+        pixels: &[u32],
+    ) -> bool {
+        let Some(need) = (w as usize).checked_mul(h as usize) else {
+            return false;
+        };
+        if need > MAX_OVERLAY_PIXELS || pixels.len() < need {
+            return false;
+        }
+        let hdr = self.header();
+        let prev = hdr.frame_seq.load(Ordering::Relaxed);
+        let odd = (prev.wrapping_add(1)) | 1;
+        hdr.frame_seq.store(odd, Ordering::Release);
+        fence(Ordering::Release);
+
+        hdr.rect_x.store(x, Ordering::Relaxed);
+        hdr.rect_y.store(y, Ordering::Relaxed);
+        hdr.rect_w.store(w, Ordering::Relaxed);
+        hdr.rect_h.store(h, Ordering::Relaxed);
+        hdr.game_dim_bits.store(game_dim.to_bits(), Ordering::Relaxed);
+        hdr.ui_nits_bits.store(ui_nits.to_bits(), Ordering::Relaxed);
+
+        let dst = self.pixel_atoms();
+        for (slot, &px) in dst[..need].iter().zip(&pixels[..need]) {
+            slot.store(px, Ordering::Relaxed);
+        }
+
+        fence(Ordering::Release);
+        hdr.frame_seq.store(odd.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// Reads the current overlay panel into `dst` without blocking.
+    ///
+    /// Returns `None` if no frame has been written yet or a concurrent write is mid-copy.
+    pub fn read_frame_into(&self, dst: &mut Vec<u32>) -> Option<OverlayFrameMeta> {
+        let hdr = self.header();
+        for _ in 0..4 {
+            let seq1 = hdr.frame_seq.load(Ordering::Acquire);
+            if seq1 == 0 || (seq1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let x = hdr.rect_x.load(Ordering::Relaxed);
+            let y = hdr.rect_y.load(Ordering::Relaxed);
+            let w = hdr.rect_w.load(Ordering::Relaxed);
+            let h = hdr.rect_h.load(Ordering::Relaxed);
+            let game_dim = f32::from_bits(hdr.game_dim_bits.load(Ordering::Relaxed));
+            let ui_nits = f32::from_bits(hdr.ui_nits_bits.load(Ordering::Relaxed));
+            let need = (w as usize).checked_mul(h as usize)?;
+            if need > MAX_OVERLAY_PIXELS {
+                return None;
+            }
+            dst.resize(need, 0);
+            let src = self.pixel_atoms();
+            for (out, atom) in dst.iter_mut().zip(&src[..need]) {
+                *out = atom.load(Ordering::Relaxed);
+            }
+            fence(Ordering::Acquire);
+            let seq2 = hdr.frame_seq.load(Ordering::Acquire);
+            if seq1 == seq2 {
+                return Some(OverlayFrameMeta {
+                    x,
+                    y,
+                    w,
+                    h,
+                    game_dim,
+                    ui_nits,
+                    seq: seq1,
+                });
+            }
+        }
+        None
+    }
+
+    /// Returns the latest `(game_dim, ui_nits)` metadata without copying pixel data.
+    pub fn read_compositor_params(&self) -> (f32, f32) {
+        let hdr = self.header();
+        let dim = f32::from_bits(hdr.game_dim_bits.load(Ordering::Relaxed));
+        let nits = f32::from_bits(hdr.ui_nits_bits.load(Ordering::Relaxed));
+        (
+            if dim.is_finite() { dim.clamp(0.0, 1.0) } else { 0.40 },
+            if nits.is_finite() { nits.clamp(40.0, 1000.0) } else { DEFAULT_UI_NITS },
+        )
+    }
+}
+
+impl Drop for OverlayShm {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            // SAFETY: `self.ptr` and `self.len` come directly from `libc::mmap` in `map_file`.
+            unsafe {
+                libc::munmap(self.ptr.as_ptr().cast(), self.len);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Memory::{
+                MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile,
+            };
+            let _ = self.len;
+            // SAFETY: `self.ptr` and `self.section` were created together in `map_file`.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.ptr.as_ptr().cast(),
+                });
+                CloseHandle(self.section);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU32 = AtomicU32::new(1);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "boxon-shm-test-{}-{}-{n}",
+                tag,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn overlay_shm_seqlock_frame_and_nav_ring_roundtrip() {
+        let dir = TempDir::new("roundtrip");
+        let path = dir.path().join("overlay.shm");
+
+        let host = OverlayShm::create(&path).unwrap();
+        let guest = OverlayShm::open(&path).unwrap();
+
+        assert!(!guest.is_open());
+        guest.set_open(true);
+        assert!(host.is_open());
+
+        guest.publish_host_state(2560, 1440, true);
+        assert_eq!(host.host_state(), (2560, 1440, true));
+
+        // Nav ring wrap-around past NAV_RING_CAP
+        for i in 0..(NAV_RING_CAP as u32) {
+            assert!(guest.push_nav(i + 10));
+        }
+        assert!(!guest.push_nav(999), "full SPSC ring must refuse overflow cleanly");
+        let drained = host.drain_nav();
+        assert_eq!(drained.len(), NAV_RING_CAP);
+        assert_eq!(drained[0], 10);
+        assert_eq!(drained[NAV_RING_CAP - 1], 10 + NAV_RING_CAP as u32 - 1);
+        assert!(guest.push_nav(nav::CONFIRM));
+        assert_eq!(host.drain_nav(), vec![nav::CONFIRM]);
+
+        // Frame write + seqlock read
+        let pixels = vec![0xFF11_2233u32; 8 * 4];
+        assert!(host.write_frame(120, 40, 8, 4, 0.25, 250.0, &pixels));
+        let mut out = Vec::new();
+        let meta = guest.read_frame_into(&mut out).expect("read consistent frame");
+        assert_eq!(meta.x, 120);
+        assert_eq!(meta.y, 40);
+        assert_eq!(meta.w, 8);
+        assert_eq!(meta.h, 4);
+        assert!((meta.game_dim - 0.25).abs() < 1e-6);
+        assert!((meta.ui_nits - 250.0).abs() < 1e-6);
+        assert_eq!(out, pixels);
+    }
+
+    #[test]
+    fn overlay_shm_rejects_oversized_or_corrupt_mapping() {
+        let dir = TempDir::new("reject");
+        let path = dir.path().join("bad.shm");
+        std::fs::write(&path, b"short").unwrap();
+        assert!(OverlayShm::open(&path).is_err());
+
+        let ok_path = dir.path().join("good.shm");
+        let host = OverlayShm::create(&ok_path).unwrap();
+        assert!(!host.write_frame(0, 0, 4000, 3000, 0.4, 203.0, &[]));
+    }
+}

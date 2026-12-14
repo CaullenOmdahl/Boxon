@@ -235,6 +235,14 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds for the pad in host slot `slot`; see [`dispatch_rumble`].
     fn rumble(&mut self, slot: usize, motors: Motors);
+    /// Whether the system Guide / PS / Home button is currently held on any connected pad (#339).
+    ///
+    /// INVARIANT (#339): Guide state stays out-of-band from [`PadState`] so
+    /// `size_of::<PadState>() == 28` and no undocumented button bit ever leaks into
+    /// `GameInputGamepadState` delivered to titles.
+    fn guide_held(&self) -> bool {
+        false
+    }
 }
 
 impl<S: Source + ?Sized> Source for Box<S> {
@@ -246,6 +254,9 @@ impl<S: Source + ?Sized> Source for Box<S> {
     }
     fn rumble(&mut self, slot: usize, motors: Motors) {
         (**self).rumble(slot, motors);
+    }
+    fn guide_held(&self) -> bool {
+        (**self).guide_held()
     }
 }
 
@@ -599,10 +610,12 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (mut pads, mut keys) = {
+        let (mut pads, mut keys, guide_held) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            let keys = source.keys();
+            let guide = source.guide_held();
+            (pads, keys, guide)
         };
         static TRACKER: Mutex<OverlayInputTracker> = Mutex::new(OverlayInputTracker::new());
         static SENT_STORAGE: std::sync::atomic::AtomicBool =
@@ -628,7 +641,7 @@ impl Hub {
             }
         }
         let was_open = boxon_core::live_config::is_overlay_open();
-        let actions = lock(&TRACKER).step(&pads, &keys, was_open);
+        let actions = lock(&TRACKER).step_with_guide(&pads, &keys, guide_held, was_open);
         for act in actions {
             boxon_gpu_vk::overlay_nav(act);
         }
@@ -683,12 +696,14 @@ const NAV_CONFIRM: u64 = 6;
 const NAV_BACK: u64 = 7;
 const NAV_PREV_TAB: u64 = 8;
 const NAV_NEXT_TAB: u64 = 9;
+const NAV_CONFIRM_RELEASE: u64 = 10;
 
 const VIEW_MENU_HOLD: Duration = Duration::from_millis(250);
 
 struct OverlayInputTracker {
     view_menu_since: Option<Instant>,
     view_menu_fired: bool,
+    prev_guide: bool,
     prev_nav_mask: u16,
     repeat_ticks: [u16; 4],
 }
@@ -698,19 +713,43 @@ impl OverlayInputTracker {
         Self {
             view_menu_since: None,
             view_menu_fired: false,
+            prev_guide: false,
             prev_nav_mask: 0,
             repeat_ticks: [0; 4],
         }
     }
 
+    #[cfg(test)]
     fn step(&mut self, pads: &[Option<PadState>; PADS], keys: &[KeyState], open: bool) -> Vec<u64> {
-        self.step_at(pads, keys, open, Instant::now())
+        self.step_with_guide(pads, keys, false, open)
     }
 
+    fn step_with_guide(
+        &mut self,
+        pads: &[Option<PadState>; PADS],
+        keys: &[KeyState],
+        guide_held: bool,
+        open: bool,
+    ) -> Vec<u64> {
+        self.step_at_with_guide(pads, keys, guide_held, open, Instant::now())
+    }
+
+    #[cfg(test)]
     fn step_at(
         &mut self,
         pads: &[Option<PadState>; PADS],
         keys: &[KeyState],
+        open: bool,
+        now: Instant,
+    ) -> Vec<u64> {
+        self.step_at_with_guide(pads, keys, false, open, now)
+    }
+
+    fn step_at_with_guide(
+        &mut self,
+        pads: &[Option<PadState>; PADS],
+        keys: &[KeyState],
+        guide_held: bool,
         open: bool,
         now: Instant,
     ) -> Vec<u64> {
@@ -739,6 +778,13 @@ impl OverlayInputTracker {
         } else {
             self.view_menu_since = None;
             self.view_menu_fired = false;
+        }
+        // Edge-triggered Guide button toggle (#339) alongside the existing View+Menu 250 ms hold.
+        let guide_edge = guide_held && !self.prev_guide;
+        self.prev_guide = guide_held;
+        if guide_edge && !toggle {
+            toggle = true;
+            actions.push(NAV_TOGGLE);
         }
         let mut mask = 0u16;
         let has_key = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
@@ -776,6 +822,7 @@ impl OverlayInputTracker {
         }
 
         let newly = mask & !self.prev_nav_mask;
+        let released = self.prev_nav_mask & !mask;
         self.prev_nav_mask = mask;
         const NAV_BITS: [(u16, u64); 8] = [
             (1 << 0, NAV_UP),
@@ -803,6 +850,9 @@ impl OverlayInputTracker {
             } else if idx < 4 {
                 self.repeat_ticks[idx] = 0;
             }
+        }
+        if (released & (1 << 4)) != 0 {
+            actions.push(NAV_CONFIRM_RELEASE);
         }
         actions
     }
@@ -1494,6 +1544,7 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK, MapVirtualKeyW,
@@ -1569,6 +1620,28 @@ mod host {
         logical
     }
 
+    /// Undocumented Guide bit exposed by `XInputGetStateEx` (`xinput1_4.dll` ordinal 100).
+    const XINPUT_GAMEPAD_GUIDE: u16 = 0x0400;
+    type GetStateEx = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
+
+    fn xinput_get_state_ex() -> Option<GetStateEx> {
+        static FOUND: std::sync::OnceLock<Option<GetStateEx>> = std::sync::OnceLock::new();
+        *FOUND.get_or_init(|| {
+            let name: Vec<u16> = "xinput1_4.dll".encode_utf16().chain([0]).collect();
+            // SAFETY: NUL-terminated library name; XInput stays loaded for the process.
+            let module = unsafe { LoadLibraryW(name.as_ptr()) };
+            if module.is_null() {
+                return None;
+            }
+            // SAFETY: lookup by ordinal 100 (`XInputGetStateEx`).
+            let found = unsafe { GetProcAddress(module, 100 as *const u8) }?;
+            // SAFETY: ordinal 100 of `xinput1_4.dll` has signature `fn(u32, *mut XINPUT_STATE) -> u32`.
+            Some(unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, GetStateEx>(found)
+            })
+        })
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
@@ -1581,6 +1654,8 @@ mod host {
         hid: [Option<usize>; PADS],
         /// The slot's rumble went to `Windows.Gaming.Input` last time.
         wgi: [bool; PADS],
+        /// Out-of-band Guide button state per slot for overlay toggle (#339).
+        guide: [bool; PADS],
     }
 
     impl Host {
@@ -1599,13 +1674,14 @@ mod host {
 
         /// The SDL3 library's pad playing `slot` (connection order); the
         /// library is polled once per input poll, at slot 0.
-        fn sdl_slot(slot: usize) -> Option<(Family, PadState)> {
+        fn sdl_slot(slot: usize) -> Option<(Family, PadState, bool)> {
             let pads = sdl_pads::pads()?;
             if slot == 0 {
                 pads.refresh();
             }
             let (family, pad, cal) = pads.slot(slot)?;
-            Some((family, pad_state(pad_map::mapper(family).apply(pad, cal))))
+            let guide = pad.is_pressed(Control::Guide);
+            Some((family, pad_state(pad_map::mapper(family).apply(pad, cal)), guide))
         }
 
         fn slot_pad(&mut self, slot: usize) -> Option<(Family, PadState)> {
@@ -1613,15 +1689,29 @@ mod host {
             // SDL3 reads every pad and XInput / the HID reader (and so Wine's
             // `IG_` twins) are never asked, so no pad plays two slots.
             if sdl_pads::readers(sdl_pads::backend()).sdl {
-                return Self::sdl_slot(slot);
+                let Some((family, pad, guide)) = Self::sdl_slot(slot) else {
+                    self.guide[slot] = false;
+                    return None;
+                };
+                self.guide[slot] = guide;
+                return Some((family, pad));
             }
             let empty = self.empty_until[slot].is_some_and(|until| Instant::now() < until);
             if !empty {
                 let mut state = XINPUT_STATE::default();
-                // SAFETY: room for the state.
-                if unsafe { XInputGetState(slot as u32, &mut state) } == 0 {
+                // SAFETY: room for the state; prefers ordinal 100 (`XInputGetStateEx`) so Guide
+                // presses reach `self.guide[slot]` without ever leaking into `PadState`.
+                let res = unsafe {
+                    if let Some(get_ex) = xinput_get_state_ex() {
+                        get_ex(slot as u32, &mut state)
+                    } else {
+                        XInputGetState(slot as u32, &mut state)
+                    }
+                };
+                if res == 0 {
                     self.empty_until[slot] = None;
                     self.xinput[slot] = true;
+                    self.guide[slot] = state.Gamepad.wButtons & XINPUT_GAMEPAD_GUIDE != 0;
                     self.assign(slot, None);
                     // An Xbox pad may have impulse triggers (native Windows
                     // only; under Wine this only logs why not).
@@ -1645,8 +1735,15 @@ mod host {
             // slots no XInput pad answers in.
             let now = pad_map::hid_pad_for_slot(slot, &self.xinput, &hidpad::connected());
             self.assign(slot, now);
-            let index = now?;
-            let reading = hidpad::latest(index)?;
+            let Some(index) = now else {
+                self.guide[slot] = false;
+                return None;
+            };
+            let Some(reading) = hidpad::latest(index) else {
+                self.guide[slot] = false;
+                return None;
+            };
+            self.guide[slot] = reading.pad.is_pressed(Control::Guide);
             hidpad::output(index).set_player(pad_map::player_for_slot(
                 pad_map::settings().player_leds,
                 slot,
@@ -1657,6 +1754,9 @@ mod host {
     }
 
     impl Source for Host {
+        fn guide_held(&self) -> bool {
+            self.guide.iter().any(|&g| g)
+        }
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             let merge_scripted = |slot: usize, mut pad: PadState| -> PadState {
                 if slot == 0 {
@@ -2087,6 +2187,10 @@ mod replay {
 
         fn rumble(&mut self, slot: usize, motors: Motors) {
             self.inner.rumble(slot, motors);
+        }
+
+        fn guide_held(&self) -> bool {
+            self.inner.guide_held()
         }
     }
 
@@ -3896,6 +4000,71 @@ mod tests {
         assert_eq!(
             tracker.step_at(&held, &[], true, t2 + Duration::from_millis(250)),
             vec![NAV_TOGGLE]
+        );
+    }
+
+    #[test]
+    fn guide_button_toggles_overlay_once_per_press() {
+        let mut tracker = OverlayInputTracker::new();
+        let pads: [Option<PadState>; PADS] = [Some(PadState::default()), None, None, None];
+        let t0 = Instant::now();
+
+        // Idle: no toggle.
+        assert!(tracker.step_at_with_guide(&pads, &[], false, false, t0).is_empty());
+
+        // Rising edge on Guide immediately toggles overlay open once.
+        assert_eq!(
+            tracker.step_at_with_guide(&pads, &[], true, false, t0 + Duration::from_millis(8)),
+            vec![NAV_TOGGLE]
+        );
+
+        // Holding Guide does not double-toggle.
+        assert!(
+            tracker
+                .step_at_with_guide(&pads, &[], true, true, t0 + Duration::from_millis(16))
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .step_at_with_guide(&pads, &[], true, true, t0 + Duration::from_millis(300))
+                .is_empty()
+        );
+
+        // Releasing Guide emits nothing.
+        assert!(
+            tracker
+                .step_at_with_guide(&pads, &[], false, true, t0 + Duration::from_millis(320))
+                .is_empty()
+        );
+
+        // Releasing Confirm while the overlay is open emits NAV_CONFIRM_RELEASE for hold-to-confirm (#339).
+        let a_pad: [Option<PadState>; PADS] = [
+            Some(PadState {
+                buttons: A,
+                ..PadState::default()
+            }),
+            None,
+            None,
+            None,
+        ];
+        assert_eq!(
+            tracker.step_at_with_guide(&a_pad, &[], false, true, t0 + Duration::from_millis(325)),
+            vec![NAV_CONFIRM]
+        );
+        assert_eq!(
+            tracker.step_at_with_guide(&pads, &[], false, true, t0 + Duration::from_millis(333)),
+            vec![NAV_CONFIRM_RELEASE]
+        );
+
+        // Next Guide press toggles overlay closed cleanly.
+        assert_eq!(
+            tracker.step_at_with_guide(&pads, &[], true, true, t0 + Duration::from_millis(340)),
+            vec![NAV_TOGGLE]
+        );
+        assert!(
+            tracker
+                .step_at_with_guide(&pads, &[], true, false, t0 + Duration::from_millis(360))
+                .is_empty()
         );
     }
 }

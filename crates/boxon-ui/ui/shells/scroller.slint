@@ -1,0 +1,34 @@
+// Flickable that keeps the keyboard / gamepad focused control inside its viewport (#339).
+
+import { Mode } from "../tokens/mode.slint";
+import { Scale } from "../tokens/scale.slint";
+import { Motion } from "../tokens/motion.slint";
+import { Focus } from "../kit/lid.slint";
+
+export component Scroller inherits Flickable {
+    in property <bool> active: true;
+
+    property <length> focus-y: Focus.y;
+    property <length> focus-h: Focus.height;
+    property <bool> nav: root.active && Focus.visible && Mode.keyboard-nav;
+
+    animate content-y { duration: Motion.move; }
+
+    function keep-focus-visible() {
+        if (!root.nav) {
+            return;
+        }
+        let top = root.absolute-position.y;
+        let pad = Scale.u * 6;
+        let lowest = Math.min(0px, root.height - root.content-height);
+        if (Focus.y < top + pad) {
+            root.content-y = Math.min(0px, root.content-y + (top + pad - Focus.y));
+        } else if (Focus.y + Focus.height > top + root.height - pad) {
+            root.content-y = Math.max(lowest, root.content-y - (Focus.y + Focus.height - (top + root.height - pad)));
+        }
+    }
+
+    changed focus-y => { root.keep-focus-visible(); }
+    changed focus-h => { root.keep-focus-visible(); }
+    changed nav => { root.keep-focus-visible(); }
+}

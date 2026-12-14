@@ -1,0 +1,39 @@
+// Bottom action strip rendering (glyph, verb) pairs supplied by the Rust nav engine (#339).
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { Glyph, GlyphKind } from "glyph.slint";
+
+export struct ActionHint {
+    glyph: GlyphKind,
+    verb: string,
+}
+
+export component HintBar inherits Rectangle {
+    in property <[ActionHint]> hints;
+
+    height: Scale.u * 9;
+    background: Surface.well;
+
+    HorizontalLayout {
+        padding-left: Scale.safe-x;
+        padding-right: Scale.safe-x;
+        spacing: Scale.u * 6;
+        alignment: end;
+
+        for hint in root.hints: HorizontalLayout {
+            spacing: Scale.u * 2;
+            Glyph {
+                y: (parent.height - self.height) / 2;
+                kind: hint.glyph;
+            }
+            Text {
+                text: hint.verb;
+                color: Surface.muted;
+                font-size: Scale.t-caption;
+                font-weight: Scale.w-row;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

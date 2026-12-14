@@ -57,7 +57,7 @@ cp -a "$STAGE_DIR/usr/share/icons/hicolor/scalable/apps/boxon.svg" "$TAR_STAGE/b
 tar -C "$TAR_ROOT" -czf "$OUT_DIR/boxon-linux-x86_64.tar.gz" "boxon-linux-x86_64"
 
 # 1b. AppImage: the same FHS stage as an AppDir. It bundles Boxon's own files (including the
-#     SDL3 and dxil-spirv libraries) and relies on the host's GTK3 / webkit2gtk-4.1 / libsoup3 /
+#     SDL3 and dxil-spirv libraries) and relies on the host's fontconfig / XKB / EGL /
 #     Vulkan loader, like the packages do. Needs appimagetool ($APPIMAGETOOL or on PATH);
 #     BOXON_REQUIRE_APPIMAGE=1 turns a missing one into an error.
 APPIMAGETOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"

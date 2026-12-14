@@ -1,0 +1,87 @@
+// Renders `SettingItem` / `SettingSection` models as stacked SettingRows (shared by Tune, System, sheets, Overlay) (#339).
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { SettingRow, SettingKind } from "../kit/setting_row.slint";
+import { BoxonButton, ButtonKind } from "../kit/button.slint";
+import { SettingItem, SettingSection } from "../model/types.slint";
+
+export component SettingItemList inherits VerticalLayout {
+    in property <[SettingItem]> items;
+    in property <bool> active: true;
+    callback step(string, int);
+    callback activate(string);
+    callback hold-confirmed(string);
+
+    spacing: Scale.seam;
+
+    for item in root.items: SettingRow {
+        node-id: item.id;
+        active: root.active;
+        label: item.label;
+        consequence: item.consequence;
+        kind: item.kind;
+        value-label: item.value-label;
+        current-index: item.index;
+        count: item.count;
+        checked: item.checked;
+        disabled: item.disabled;
+        disabled-reason: item.disabled-reason;
+        action-label: item.action-label;
+        tone: item.tone;
+        step(d) => { root.step(item.id, d); }
+        toggled => { root.activate(item.id); }
+        pressed => { root.activate(item.id); }
+        held => { root.hold-confirmed(item.id); }
+    }
+}
+
+export component SettingsList inherits VerticalLayout {
+    in property <[SettingSection]> sections;
+    in property <bool> active: true;
+    callback step(string, int);
+    callback activate(string);
+    callback hold-confirmed(string);
+    callback toggle-section(string);
+
+    spacing: Scale.u * 4;
+
+    for section in root.sections: VerticalLayout {
+        spacing: Scale.seam;
+
+        // Section header; collapsible sections act as a focusable disclosure control.
+        Rectangle {
+            height: Scale.hit-min;
+            background: transparent;
+
+            HorizontalLayout {
+                spacing: Scale.u * 3;
+                Text {
+                    text: section.title;
+                    color: Surface.muted;
+                    font-size: Scale.t-label;
+                    font-weight: Scale.w-label;
+                    letter-spacing: Scale.u * 0.4;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                if section.collapsible: BoxonButton {
+                    label: section.open ? "Hide" : "Show";
+                    kind: ButtonKind.quiet;
+                    min-width: Scale.u * 16;
+                    node-id: "section." + section.id;
+                    active: root.active;
+                    clicked => { root.toggle-section(section.id); }
+                }
+            }
+        }
+
+        if section.open || !section.collapsible: SettingItemList {
+            items: section.items;
+            active: root.active;
+            step(id, d) => { root.step(id, d); }
+            activate(id) => { root.activate(id); }
+            hold-confirmed(id) => { root.hold-confirmed(id); }
+        }
+    }
+}

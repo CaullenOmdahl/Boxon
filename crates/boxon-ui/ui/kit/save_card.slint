@@ -1,0 +1,88 @@
+// Save slot card: title, relative timestamp + size / format tag, and Restore|Load / Export|Save here / hold-to-Delete (#339).
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { NotchedPlate } from "notched_plate.slint";
+import { BoxonButton, ButtonKind } from "button.slint";
+import { HoldButton } from "hold_button.slint";
+
+export component SaveCard inherits Rectangle {
+    in property <string> node-prefix;
+    in property <string> card-id;
+    in property <string> title;
+    in property <string> when;
+    in property <string> meta;
+    in property <string> primary-label: "Restore";
+    in property <string> secondary-label: "Export";
+    in property <bool> can-delete: true;
+    in property <bool> active: true;
+    callback primary();
+    callback secondary();
+    callback delete-save();
+
+    preferred-height: lay.preferred-height;
+    min-height: lay.min-height;
+    background: transparent;
+
+    NotchedPlate {
+        width: 100%;
+        height: 100%;
+    }
+
+    lay := VerticalLayout {
+        padding: Scale.u * 3;
+        spacing: Scale.u * 2;
+
+        HorizontalLayout {
+            spacing: Scale.u * 3;
+            Text {
+                text: root.title;
+                color: Surface.ink;
+                font-size: Scale.t-row;
+                font-weight: 700;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            Text {
+                text: root.when;
+                color: Surface.muted;
+                font-size: Scale.t-num;
+                font-family: Scale.f-mono;
+                horizontal-alignment: right;
+            }
+        }
+
+        Text {
+            text: root.meta;
+            color: Surface.muted;
+            font-size: Scale.t-caption;
+            font-family: Scale.f-mono;
+        }
+
+        HorizontalLayout {
+            spacing: Scale.seam;
+            BoxonButton {
+                label: root.primary-label;
+                min-width: Scale.u * 16;
+                node-id: root.node-prefix + ".save." + root.card-id + ".primary";
+                active: root.active;
+                clicked => { root.primary(); }
+            }
+            BoxonButton {
+                label: root.secondary-label;
+                kind: ButtonKind.quiet;
+                min-width: Scale.u * 16;
+                node-id: root.node-prefix + ".save." + root.card-id + ".secondary";
+                active: root.active;
+                clicked => { root.secondary(); }
+            }
+            if root.can-delete: HoldButton {
+                label: "Delete";
+                min-width: Scale.u * 16;
+                node-id: root.node-prefix + ".save." + root.card-id + ".delete";
+                active: root.active;
+                held => { root.delete-save(); }
+            }
+        }
+    }
+}

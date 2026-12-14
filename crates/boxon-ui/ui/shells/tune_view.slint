@@ -1,0 +1,242 @@
+// Tune surface: presets grid, Measured Auto-Tune, Everyday settings and collapsible Advanced graphics (#339).
+
+import { Mode } from "../tokens/mode.slint";
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { NotchedPlate } from "../kit/notched_plate.slint";
+import { BoxonButton, ButtonKind } from "../kit/button.slint";
+import { HoldButton } from "../kit/hold_button.slint";
+import { PresetTile } from "../kit/preset_tile.slint";
+import { SettingRow, SettingKind } from "../kit/setting_row.slint";
+import { SheetKind, PresetItem } from "../model/types.slint";
+import { AppState } from "../model/state.slint";
+import { Scroller } from "scroller.slint";
+import { SettingsList } from "settings_list.slint";
+
+component PresetGrid inherits Rectangle {
+    in property <[PresetItem]> presets;
+    in property <bool> active: true;
+
+    property <length> tw: Scale.u * 82;
+    property <length> th: Scale.u * 40;
+    // One extra cell for the + Import tile.
+    property <int> cells: root.presets.length + 1;
+    property <int> cols: Math.max(1, Math.floor((root.width + Scale.seam) / (root.tw + Scale.seam)));
+    property <int> rows: Math.ceil(root.cells / root.cols);
+
+    preferred-height: root.rows * (root.th + Scale.seam);
+    min-height: root.preferred-height;
+    background: transparent;
+
+    for p[i] in root.presets: PresetTile {
+        x: Math.mod(i, root.cols) * (root.tw + Scale.seam);
+        y: Math.floor(i / root.cols) * (root.th + Scale.seam);
+        width: root.tw;
+        height: root.th;
+        preset-id: p.id;
+        name: p.name;
+        subtitle: p.subtitle;
+        origin: p.origin;
+        selected: p.selected;
+        active: root.active;
+        apply => { AppState.activate("preset." + p.id + ".apply"); }
+        export-preset => { AppState.activate("preset." + p.id + ".export"); }
+        delete-preset => { AppState.hold-confirmed("preset." + p.id + ".delete"); }
+    }
+
+    // + Import tile
+    Rectangle {
+        x: Math.mod(root.presets.length, root.cols) * (root.tw + Scale.seam);
+        y: Math.floor(root.presets.length / root.cols) * (root.th + Scale.seam);
+        width: root.tw;
+        height: root.th;
+        background: transparent;
+
+        NotchedPlate {
+            width: 100%;
+            height: 100%;
+            fill: Surface.well;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            padding: Scale.u * 4;
+            BoxonButton {
+                label: "+ Import";
+                node-id: "preset.import";
+                active: root.active;
+                clicked => { AppState.open-sheet(SheetKind.preset-import); }
+            }
+        }
+    }
+}
+
+export component TuneView inherits Rectangle {
+    in property <bool> active: true;
+
+    background: transparent;
+
+    Scroller {
+        active: root.active;
+
+        VerticalLayout {
+            alignment: start;
+            padding-left: Scale.safe-x;
+            padding-right: Scale.safe-x;
+            padding-top: Scale.u * 4;
+            padding-bottom: Scale.u * 4;
+            spacing: Scale.u * 4;
+
+            Text {
+                text: "PRESETS";
+                color: Surface.muted;
+                font-size: Scale.t-label;
+                font-weight: Scale.w-label;
+                letter-spacing: Scale.u * 0.4;
+            }
+
+            PresetGrid {
+                presets: AppState.presets;
+                active: root.active;
+            }
+
+            // Edited-since-applied strip: Save as preset / Export / Delete
+            if AppState.preset-modified: Rectangle {
+                preferred-height: modified.preferred-height;
+                min-height: modified.min-height;
+                background: transparent;
+
+                NotchedPlate {
+                    width: 100%;
+                    height: 100%;
+                    fill: Surface.raised;
+                }
+
+                modified := HorizontalLayout {
+                    padding: Scale.u * 3;
+                    spacing: Scale.seam;
+                    Text {
+                        text: "Modified";
+                        color: Surface.ink;
+                        font-size: Scale.t-body;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    BoxonButton {
+                        label: "Modified · Save as preset";
+                        node-id: "preset.save-as";
+                        active: root.active;
+                        clicked => { AppState.activate("preset.save-as"); }
+                    }
+                    BoxonButton {
+                        label: "Export";
+                        kind: ButtonKind.quiet;
+                        node-id: "preset.modified.export";
+                        active: root.active;
+                        clicked => { AppState.activate("preset.modified.export"); }
+                    }
+                    HoldButton {
+                        label: "Delete";
+                        node-id: "preset.modified.delete";
+                        active: root.active;
+                        held => { AppState.hold-confirmed("preset.modified.delete"); }
+                    }
+                }
+            }
+
+            // Measured Auto-Tune: the one primary action of this surface
+            Text {
+                text: "AUTO-TUNE";
+                color: Surface.muted;
+                font-size: Scale.t-label;
+                font-weight: Scale.w-label;
+                letter-spacing: Scale.u * 0.4;
+            }
+
+            VerticalLayout {
+                spacing: Scale.seam;
+
+                SettingRow {
+                    node-id: "autotune.mode";
+                    active: root.active;
+                    label: "Auto-Tune goal";
+                    consequence: "Plays a short measured session, then suggests settings that hold your target.";
+                    kind: SettingKind.selector;
+                    value-label: AppState.autotune-index == 0 ? "Smoothness (60 FPS)" : "Visuals (30 FPS)";
+                    current-index: AppState.autotune-index;
+                    count: 2;
+                    step(d) => { AppState.step("autotune.mode", d); }
+                }
+
+                Rectangle {
+                    preferred-height: tune-actions.preferred-height;
+                    background: Surface.plate;
+                    tune-actions := HorizontalLayout {
+                        padding: Scale.u * 3;
+                        spacing: Scale.u * 3;
+                        alignment: start;
+                        BoxonButton {
+                            label: AppState.autotune-running ? "Measuring…" : "Run Auto-Tune";
+                            kind: ButtonKind.primary;
+                            disabled: AppState.autotune-running;
+                            node-id: "autotune.run";
+                            active: root.active;
+                            clicked => { AppState.activate("autotune.run"); }
+                        }
+                    }
+                }
+
+                // Post-session suggestion banner
+                if AppState.autotune-suggestion != "": Rectangle {
+                    preferred-height: suggestion.preferred-height;
+                    min-height: suggestion.min-height;
+                    background: transparent;
+
+                    NotchedPlate {
+                        width: 100%;
+                        height: 100%;
+                        fill: Surface.raised;
+                        selected: true;
+                    }
+
+                    suggestion := HorizontalLayout {
+                        padding: Scale.u * 3;
+                        spacing: Scale.u * 3;
+                        Text {
+                            text: AppState.autotune-suggestion;
+                            color: Surface.ink;
+                            font-size: Scale.t-body;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            wrap: word-wrap;
+                        }
+                        BoxonButton {
+                            label: "Apply";
+                            node-id: "autotune.apply";
+                            active: root.active;
+                            clicked => { AppState.activate("autotune.apply"); }
+                        }
+                        BoxonButton {
+                            label: "Dismiss";
+                            kind: ButtonKind.quiet;
+                            node-id: "autotune.dismiss";
+                            active: root.active;
+                            clicked => { AppState.activate("autotune.dismiss"); }
+                        }
+                    }
+                }
+            }
+
+            // Everyday + Advanced graphics sections
+            SettingsList {
+                sections: AppState.tune-sections;
+                active: root.active;
+                step(id, d) => { AppState.step(id, d); }
+                activate(id) => { AppState.activate(id); }
+                hold-confirmed(id) => { AppState.hold-confirmed(id); }
+                toggle-section(id) => { AppState.toggle-section(id); }
+            }
+        }
+    }
+}

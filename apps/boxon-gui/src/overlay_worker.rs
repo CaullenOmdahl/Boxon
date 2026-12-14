@@ -1,0 +1,1064 @@
+//! Offscreen in-game overlay compositor worker (`OverlayRenderer` <-> `OverlayShm`) (#339).
+//!
+//! # Ownership and data flow
+//!
+//! * Spawned once per active game session on a dedicated background thread inside `boxon-gui`.
+//! * Owns a headless Slint [`OverlayRenderer`] bound to [`NavBinding`] via
+//!   [`boxon_ui::overlay_host::install_headless_platform`] on that thread (isolated from the
+//!   main winit window's thread-local Slint platform).
+//! * Reads [`OverlayShm`] host swapchain dimensions, HDR state, open flag, and navigation ring
+//!   pushed by `vkback` and `boxon-hle::modules::gameinput`, drives UI callbacks and live config
+//!   synchronization, and writes premultiplied RGBA8 frames back through the SHM seqlock only
+//!   when Slint actually redraws (`render_if_dirty`).
+//!
+//! # Threading
+//!
+//! * Never locks [`AppCore`] mutexes across network calls or heavy disk I/O.
+//! * `vkback` toggles `OverlayShm::set_open` inside `config_overlay::toggle` before pushing
+//!   [`nav::TOGGLE`]; this worker treats `nav::TOGGLE` strictly as a state-refresh / sub-sheet
+//!   reset trigger and never flips `OverlayShm::set_open` on toggle receipt.
+
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use boxon_formats::overlay_shm::{MAX_OVERLAY_PIXELS, OverlayShm, nav as shm_nav};
+use boxon_ui::model::{selector, toggle};
+use boxon_ui::nav::NavInput;
+use boxon_ui::overlay_host::{OverlayRenderer, install_headless_platform};
+use boxon_ui::{OverlayState, OverlayWindow, SaveItem, SettingItem, StatusTone, Surface};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+
+use crate::backend::{AppCore, EventSink, SessionEvent, block_on_http};
+use crate::config::GlobalConfig;
+use crate::presets::{self, PortablePreset};
+use crate::runner::live_log_dir;
+use crate::{desktop, saves, telemetry};
+
+/// Shared FPS cap options matching `crates/boxon-ui/src/model.rs` 1:1.
+pub(crate) const FPS_LIMIT_LABELS: [&str; 9] = [
+    "Game default",
+    "30",
+    "40",
+    "45",
+    "48",
+    "60",
+    "90",
+    "120",
+    "Unlimited",
+];
+
+const FPS_LIMIT_VALUES: [(bool, u32); 9] = [
+    (true, 0),
+    (false, 30),
+    (false, 40),
+    (false, 45),
+    (false, 48),
+    (false, 60),
+    (false, 90),
+    (false, 120),
+    (false, 0),
+];
+
+/// Shared UI brightness (HDR SDR-white level in nits) matching `crates/boxon-ui/src/model.rs` 1:1.
+pub(crate) const UI_NITS_LABELS: [&str; 6] = ["80", "120", "160", "203", "300", "400"];
+pub(crate) const UI_NITS_VALUES: [u32; 6] = [80, 120, 160, 203, 300, 400];
+
+/// Wraps a selector step index cleanly modulo `count`.
+pub(crate) fn wrap_step(cur: usize, count: usize, delta: i32) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    (cur as isize + delta as isize).rem_euclid(count as isize) as usize
+}
+
+/// Maps `(fps_title_native, fps_limit)` to the selector index in [`FPS_LIMIT_LABELS`].
+pub(crate) fn fps_index_from_cfg(fps_title_native: bool, fps_limit: u32) -> usize {
+    if fps_title_native {
+        return 0;
+    }
+    if fps_limit == 0 {
+        return 8;
+    }
+    FPS_LIMIT_VALUES
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, (native, val))| !native && *val > 0)
+        .min_by_key(|(_, (_, val))| val.abs_diff(fps_limit))
+        .map(|(i, _)| i)
+        .unwrap_or(5)
+}
+
+/// Applies a [`FPS_LIMIT_LABELS`] index onto `cfg`.
+pub(crate) fn apply_fps_index(cfg: &mut GlobalConfig, idx: usize) {
+    let (native, limit) = FPS_LIMIT_VALUES[idx.min(FPS_LIMIT_VALUES.len() - 1)];
+    cfg.fps_title_native = native;
+    cfg.fps_limit = limit;
+}
+
+/// Maps `ui_nits` to the selector index in [`UI_NITS_LABELS`].
+pub(crate) fn ui_nits_index(ui_nits: u32) -> usize {
+    UI_NITS_VALUES
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, v)| v.abs_diff(ui_nits))
+        .map(|(i, _)| i)
+        .unwrap_or(3)
+}
+
+/// Applies a [`UI_NITS_LABELS`] index onto `cfg`.
+pub(crate) fn apply_ui_nits_index(cfg: &mut GlobalConfig, idx: usize) {
+    cfg.ui_nits = UI_NITS_VALUES[idx.min(UI_NITS_VALUES.len() - 1)];
+}
+
+/// Prepends a quick-symptom tag prefix (`crash`, `visual`, `perf`, `input`) to report text.
+pub(crate) fn apply_report_tag(existing: &str, tag: &str) -> String {
+    let prefix = match tag {
+        "crash" => "[Crash]",
+        "visual" => "[Visual]",
+        "perf" => "[Performance]",
+        "input" => "[Input]",
+        _ => return existing.to_owned(),
+    };
+    let trimmed = existing.trim();
+    if trimmed.contains(prefix) {
+        return trimmed.to_owned();
+    }
+    if trimmed.is_empty() {
+        format!("{prefix} ")
+    } else {
+        format!("{prefix} {trimmed}")
+    }
+}
+
+/// Infers telemetry report kind from symptom prefix tags in report text.
+pub(crate) fn infer_report_kind(notes: &str) -> &'static str {
+    if notes.contains("[Crash]") {
+        "crash"
+    } else if notes.contains("[Visual]") {
+        "visual"
+    } else if notes.contains("[Performance]") {
+        "perf"
+    } else if notes.contains("[Input]") {
+        "input"
+    } else {
+        "manual"
+    }
+}
+
+/// Returns raw bytes of the newest valid `.png` inside `dir` within the private screenshot cap.
+pub(crate) fn newest_screenshot_in_dir(dir: &Path) -> Option<Vec<u8>> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(SystemTime, std::path::PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("png") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len() as usize;
+        if len == 0 || len > telemetry::MAX_SCREENSHOT_RAW_BYTES {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
+            best = Some((mtime, path));
+        }
+    }
+    let (_, path) = best?;
+    std::fs::read(path).ok()
+}
+
+/// Reads the newest captured PNG screenshot from [`live_log_dir`] for private report intake.
+pub(crate) fn capture_live_screenshot_bytes() -> Option<Vec<u8>> {
+    newest_screenshot_in_dir(&live_log_dir())
+}
+
+/// Clamps host dimensions so `panel_w * h <= MAX_OVERLAY_PIXELS` without clipping panel layout.
+fn clamp_host_dimensions(w: u32, h: u32) -> (u32, u32) {
+    let w = w.max(640);
+    let h = h.max(360);
+    let panel_w = (w * 40).div_ceil(100).max(1);
+    let need = panel_w as usize * h as usize;
+    if need <= MAX_OVERLAY_PIXELS {
+        return (w, h);
+    }
+    let factor = (MAX_OVERLAY_PIXELS as f64 / need as f64).sqrt() * 0.99;
+    let scaled_w = ((w as f64 * factor).floor() as u32).max(640);
+    let scaled_h = ((h as f64 * factor).floor() as u32).max(360);
+    (scaled_w, scaled_h)
+}
+
+fn load_presets_for_overlay(core: &AppCore) -> Vec<PortablePreset> {
+    let mut list = presets::list_presets(&core.config_dir).unwrap_or_default();
+    if list.is_empty() {
+        list = presets::built_in_presets();
+    }
+    list
+}
+
+fn build_overlay_items(core: &AppCore) -> (Vec<SettingItem>, Vec<PortablePreset>, u32) {
+    let cfg = core.config();
+    let preset_list = load_presets_for_overlay(core);
+    let matched = presets::find_matching_preset_id(&preset_list, &cfg);
+    let preset_idx = matched
+        .as_deref()
+        .and_then(|id| preset_list.iter().position(|p| p.id == id))
+        .unwrap_or(0);
+    let preset_names: Vec<&str> = preset_list.iter().map(|p| p.name.as_str()).collect();
+    let vib_on = cfg.ui_haptics && cfg.rumble_gain_db > -29.0;
+
+    let items = vec![
+        selector(
+            "overlay.preset",
+            "Preset",
+            "Switches graphics settings right away.",
+            &preset_names,
+            preset_idx,
+        ),
+        selector(
+            "overlay.fps-limit",
+            "Frame rate limit",
+            "Lower limits keep frame times steadier.",
+            &FPS_LIMIT_LABELS,
+            fps_index_from_cfg(cfg.fps_title_native, cfg.fps_limit),
+        ),
+        selector(
+            "overlay.menu-brightness",
+            "Menu brightness",
+            "How bright this menu is, in nits.",
+            &UI_NITS_LABELS,
+            ui_nits_index(cfg.ui_nits),
+        ),
+        toggle(
+            "overlay.vibration",
+            "Controller vibration",
+            "Rumble in game.",
+            vib_on,
+        ),
+    ];
+    (items, preset_list, cfg.ui_nits)
+}
+
+fn build_overlay_saves(core: &AppCore, _title_name: &str) -> Vec<SaveItem> {
+    let data_dir = core.data_dir();
+    let containers = saves::list_containers_enriched(&data_dir, None).unwrap_or_default();
+    let mut out = Vec::new();
+    for c in containers.into_iter().take(6) {
+        let kb = c.total_bytes.div_ceil(1024);
+        out.push(SaveItem {
+            id: SharedString::from(format!("slot:{}", c.container_name)),
+            title: SharedString::from(c.display_name),
+            when: SharedString::from(c.age_label),
+            meta: SharedString::from(format!("{} files · {} KB", c.file_count, kb)),
+            primary_label: SharedString::from("Back up"),
+            secondary_label: SharedString::from("Export"),
+            can_delete: false,
+        });
+    }
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backups = saves::list_backups(&data_dir.join("backups")).unwrap_or_default();
+    for b in backups.into_iter().take(3) {
+        if let Some(dir_name) = b.path.file_name().and_then(|n| n.to_str()) {
+            out.push(SaveItem {
+                id: SharedString::from(format!("bak:{dir_name}")),
+                title: SharedString::from(format!("Backup ({})", b.label)),
+                when: SharedString::from(saves::age_label(Some(b.created_unix_secs), now_secs)),
+                meta: SharedString::from(format!("{} slots · {} files", b.slot_count, b.file_count)),
+                primary_label: SharedString::from("Restore"),
+                secondary_label: SharedString::default(),
+                can_delete: false,
+            });
+        }
+    }
+    out
+}
+
+fn refresh_overlay_models(ui: &OverlayWindow, core: &AppCore, title_name: &str) {
+    let (items, _, ui_nits) = build_overlay_items(core);
+    let saves = build_overlay_saves(core, title_name);
+    ui.global::<Surface>()
+        .set_ui_nits((ui_nits as f32).clamp(80.0, 400.0));
+    let state = ui.global::<OverlayState>();
+    state.set_items(ModelRc::new(VecModel::from(items)));
+    state.set_saves(ModelRc::new(VecModel::from(saves)));
+}
+
+fn refresh_overlay_report_preview(ui: &OverlayWindow, core: &AppCore, title_name: &str) {
+    let state = ui.global::<OverlayState>();
+    let notes = state.get_report_text().to_string();
+    let kind = infer_report_kind(&notes);
+    let summary = if notes.trim().is_empty() {
+        format!("In-game report ({title_name})")
+    } else {
+        notes
+            .lines()
+            .next()
+            .unwrap_or("In-game report")
+            .chars()
+            .take(80)
+            .collect()
+    };
+    let snap = core.snapshot_for_telemetry();
+    let data_dir = core.data_dir();
+    let channel = snap.cfg.update_channel.clone();
+    let attach = state.get_report_attach();
+    match telemetry::build_report_draft(
+        &snap,
+        &data_dir,
+        &channel,
+        Some(kind),
+        Some(&summary),
+        Some(&notes),
+        true,
+        true,
+        None,
+    ) {
+        Ok(draft) => {
+            let privacy = if attach {
+                "Private screenshot queued (included ONLY in encrypted Send upload; excluded from files and GitHub).\n\n"
+            } else {
+                "No screenshot attached.\n\n"
+            };
+            state.set_report_preview(SharedString::from(format!("{privacy}{}", draft.pretty_json)));
+        }
+        Err(e) => {
+            state.set_report_preview(SharedString::from(format!("Could not prepare draft: {e}")));
+        }
+    }
+}
+
+fn step_overlay_setting(
+    ui: &OverlayWindow,
+    core: &AppCore,
+    title_name: &str,
+    on_event: &EventSink,
+    id: &str,
+    delta: i32,
+) {
+    let mut cfg = core.config();
+    match id {
+        "overlay.preset" => {
+            let presets_list = load_presets_for_overlay(core);
+            if presets_list.is_empty() {
+                return;
+            }
+            let cur_id = presets::find_matching_preset_id(&presets_list, &cfg);
+            let cur = cur_id
+                .as_deref()
+                .and_then(|pid| presets_list.iter().position(|p| p.id == pid))
+                .unwrap_or(0);
+            let next = wrap_step(cur, presets_list.len(), delta);
+            presets::apply_preset(&mut cfg, &presets_list[next]);
+        }
+        "overlay.fps-limit" => {
+            let cur = fps_index_from_cfg(cfg.fps_title_native, cfg.fps_limit);
+            let next = wrap_step(cur, FPS_LIMIT_LABELS.len(), delta);
+            apply_fps_index(&mut cfg, next);
+        }
+        "overlay.menu-brightness" => {
+            let cur = ui_nits_index(cfg.ui_nits);
+            let next = wrap_step(cur, UI_NITS_LABELS.len(), delta);
+            apply_ui_nits_index(&mut cfg, next);
+        }
+        "overlay.vibration" => {
+            let next = !(cfg.ui_haptics && cfg.rumble_gain_db > -29.0);
+            cfg.ui_haptics = next;
+            cfg.rumble_gain_db = if next { 0.0 } else { -30.0 };
+        }
+        _ => return,
+    }
+    if let Err(e) = core.save_and_sync_overlay(cfg) {
+        on_event(SessionEvent::Notice {
+            tone: StatusTone::Fault,
+            message: format!("Could not save setting: {e}"),
+        });
+        return;
+    }
+    on_event(SessionEvent::OverlayConfigChanged);
+    refresh_overlay_models(ui, core, title_name);
+}
+
+fn handle_overlay_save_action(
+    ui: &OverlayWindow,
+    core: &AppCore,
+    title_name: &str,
+    on_event: &EventSink,
+    id: &str,
+) -> bool {
+    let Some(rest) = id.strip_prefix("overlay.save.") else {
+        return false;
+    };
+    let data_dir = core.data_dir();
+    let backups_root = data_dir.join("backups");
+    if let Some((slot_key, action)) = rest.rsplit_once('.') {
+        if let Some(container) = slot_key.strip_prefix("slot:") {
+            match action {
+                "primary" => match saves::backup_all_dated(&data_dir, &backups_root, "overlay") {
+                    Ok(snap) => on_event(SessionEvent::Notice {
+                        tone: StatusTone::Ok,
+                        message: format!("Backed up {} save slots.", snap.slot_count),
+                    }),
+                    Err(e) => on_event(SessionEvent::Notice {
+                        tone: StatusTone::Fault,
+                        message: format!("Save backup failed: {e}"),
+                    }),
+                },
+                "secondary" => {
+                    let dest = data_dir.join("exports").join(container);
+                    match saves::export_container(&data_dir, container, &dest) {
+                        Ok(files) => on_event(SessionEvent::Notice {
+                            tone: StatusTone::Ok,
+                            message: format!("Exported {} files to {}.", files.len(), dest.display()),
+                        }),
+                        Err(e) => on_event(SessionEvent::Notice {
+                            tone: StatusTone::Fault,
+                            message: format!("Save export failed: {e}"),
+                        }),
+                    }
+                }
+                _ => return false,
+            }
+            refresh_overlay_models(ui, core, title_name);
+            return true;
+        }
+        if let Some(bak_dir) = slot_key.strip_prefix("bak:")
+            && action == "primary"
+        {
+            match saves::restore_backup_safe(&data_dir, &backups_root.join(bak_dir), &backups_root)
+            {
+                Ok((n, _)) => on_event(SessionEvent::Notice {
+                    tone: StatusTone::Ok,
+                    message: format!("Restored {n} save slots from backup."),
+                }),
+                Err(e) => on_event(SessionEvent::Notice {
+                    tone: StatusTone::Fault,
+                    message: format!("Save restore failed: {e}"),
+                }),
+            }
+            refresh_overlay_models(ui, core, title_name);
+            return true;
+        }
+    }
+    false
+}
+
+fn wire_overlay_callbacks(
+    ui: &OverlayWindow,
+    core: Arc<AppCore>,
+    title_name: String,
+    shm: Arc<OverlayShm>,
+    on_event: EventSink,
+    nav_dirty: Rc<Cell<bool>>,
+) {
+    let state = ui.global::<OverlayState>();
+    let ui_weak = ui.as_weak();
+
+    {
+        let core = Arc::clone(&core);
+        let title_name = title_name.clone();
+        let on_event = Arc::clone(&on_event);
+        let ui_weak = ui_weak.clone();
+        state.on_step(move |id, delta| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            step_overlay_setting(&ui, &core, &title_name, &on_event, id.as_str(), delta);
+        });
+    }
+
+    {
+        let core = Arc::clone(&core);
+        let title_name = title_name.clone();
+        let shm = Arc::clone(&shm);
+        let on_event = Arc::clone(&on_event);
+        let nav_dirty = Rc::clone(&nav_dirty);
+        let ui_weak = ui_weak.clone();
+        state.on_activate(move |id| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let id_str = id.as_str();
+            if id_str == "overlay.vibration" {
+                step_overlay_setting(&ui, &core, &title_name, &on_event, id_str, 1);
+                return;
+            }
+            if handle_overlay_save_action(&ui, &core, &title_name, &on_event, id_str) {
+                nav_dirty.set(true);
+                return;
+            }
+            let os = ui.global::<OverlayState>();
+            match id_str {
+                "overlay.report" => {
+                    // INVARIANT (#339, Rule #1): Screenshot attach is OFF by default on every open.
+                    os.set_report_attach(false);
+                    refresh_overlay_report_preview(&ui, &core, &title_name);
+                    os.set_report_open(true);
+                    nav_dirty.set(true);
+                }
+                "overlay.report.close" => {
+                    os.set_report_open(false);
+                    nav_dirty.set(true);
+                }
+                "overlay.report.attach" => {
+                    let next = !os.get_report_attach();
+                    os.set_report_attach(next);
+                    if next {
+                        shm.request_shot();
+                    }
+                    refresh_overlay_report_preview(&ui, &core, &title_name);
+                }
+                "overlay.report.send" => os.invoke_report_send(),
+                "overlay.report.save-file" => os.invoke_report_save_file(),
+                "overlay.report.github" => os.invoke_report_github(),
+                "overlay.resume" => os.invoke_resume(),
+                _ => {
+                    if let Some(tag) = id_str.strip_prefix("overlay.report.tag.") {
+                        let next = apply_report_tag(os.get_report_text().as_str(), tag);
+                        os.set_report_text(SharedString::from(next));
+                        refresh_overlay_report_preview(&ui, &core, &title_name);
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let shm = Arc::clone(&shm);
+        let nav_dirty = Rc::clone(&nav_dirty);
+        let ui_weak = ui_weak.clone();
+        state.on_resume(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let os = ui.global::<OverlayState>();
+                os.set_report_open(false);
+                os.set_report_attach(false);
+            }
+            shm.set_open(false);
+            nav_dirty.set(true);
+        });
+    }
+
+    {
+        let shm = Arc::clone(&shm);
+        let nav_dirty = Rc::clone(&nav_dirty);
+        let ui_weak = ui_weak.clone();
+        state.on_hold_confirmed(move |id| {
+            if id.as_str() == "overlay.quit" {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.global::<OverlayState>().set_report_open(false);
+                }
+                shm.set_open(false);
+                shm.request_quit();
+                nav_dirty.set(true);
+            }
+        });
+    }
+
+    {
+        let core = Arc::clone(&core);
+        let title_name = title_name.clone();
+        let on_event = Arc::clone(&on_event);
+        let nav_dirty = Rc::clone(&nav_dirty);
+        let ui_weak = ui_weak.clone();
+        state.on_report_send(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let os = ui.global::<OverlayState>();
+            let notes = os.get_report_text().to_string();
+            let kind = infer_report_kind(&notes);
+            let summary = if notes.trim().is_empty() {
+                format!("In-game report ({title_name})")
+            } else {
+                notes
+                    .lines()
+                    .next()
+                    .unwrap_or("In-game report")
+                    .chars()
+                    .take(80)
+                    .collect()
+            };
+            let screenshot = if os.get_report_attach() {
+                capture_live_screenshot_bytes()
+            } else {
+                None
+            };
+            let snap = core.snapshot_for_telemetry();
+            let data_dir = core.data_dir();
+            let channel = snap.cfg.update_channel.clone();
+            match block_on_http(telemetry::submit_report_pure(
+                &snap,
+                &data_dir,
+                &channel,
+                kind,
+                &summary,
+                &notes,
+                true,
+                true,
+                None,
+                screenshot.as_deref(),
+            )) {
+                Ok(Ok(res)) => {
+                    os.set_report_open(false);
+                    os.set_report_attach(false);
+                    nav_dirty.set(true);
+                    on_event(SessionEvent::Notice {
+                        tone: StatusTone::Ok,
+                        message: format!("Sent problem report {}.", res.report_id),
+                    });
+                }
+                Ok(Err(e)) | Err(e) => {
+                    os.set_report_preview(SharedString::from(format!("Send failed: {e}")));
+                    on_event(SessionEvent::Notice {
+                        tone: StatusTone::Fault,
+                        message: format!("Report send failed: {e}"),
+                    });
+                }
+            }
+        });
+    }
+
+    {
+        let core = Arc::clone(&core);
+        let title_name = title_name.clone();
+        let on_event = Arc::clone(&on_event);
+        let nav_dirty = Rc::clone(&nav_dirty);
+        let ui_weak = ui_weak.clone();
+        state.on_report_save_file(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let os = ui.global::<OverlayState>();
+            let notes = os.get_report_text().to_string();
+            let kind = infer_report_kind(&notes);
+            let summary = if notes.trim().is_empty() {
+                format!("In-game report ({title_name})")
+            } else {
+                notes
+                    .lines()
+                    .next()
+                    .unwrap_or("In-game report")
+                    .chars()
+                    .take(80)
+                    .collect()
+            };
+            let snap = core.snapshot_for_telemetry();
+            let data_dir = core.data_dir();
+            let channel = snap.cfg.update_channel.clone();
+            let dest_dir = data_dir.join("reports");
+            // INVARIANT (#339, Rule #1): Exported local bundles never include screenshots.
+            match telemetry::export_report_bundle_pure(
+                &snap, &data_dir, &channel, kind, &summary, &notes, true, true, None, &dest_dir,
+            ) {
+                Ok(res) => {
+                    os.set_report_open(false);
+                    os.set_report_attach(false);
+                    nav_dirty.set(true);
+                    on_event(SessionEvent::Notice {
+                        tone: StatusTone::Ok,
+                        message: format!("Saved bundle to {}.", res.path),
+                    });
+                }
+                Err(e) => {
+                    os.set_report_preview(SharedString::from(format!("Save failed: {e}")));
+                }
+            }
+        });
+    }
+
+    {
+        let core = Arc::clone(&core);
+        let on_event = Arc::clone(&on_event);
+        let nav_dirty = Rc::clone(&nav_dirty);
+        let ui_weak = ui_weak.clone();
+        state.on_report_github(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let os = ui.global::<OverlayState>();
+            let notes = os.get_report_text().to_string();
+            let kind = infer_report_kind(&notes);
+            let summary = if notes.trim().is_empty() {
+                format!("In-game report ({title_name})")
+            } else {
+                notes
+                    .lines()
+                    .next()
+                    .unwrap_or("In-game report")
+                    .chars()
+                    .take(80)
+                    .collect()
+            };
+            let snap = core.snapshot_for_telemetry();
+            let data_dir = core.data_dir();
+            let channel = snap.cfg.update_channel.clone();
+            // INVARIANT (#339, Rule #1): Public GitHub issue drafts never include screenshots.
+            match telemetry::build_report_draft(
+                &snap,
+                &data_dir,
+                &channel,
+                Some(kind),
+                Some(&summary),
+                Some(&notes),
+                true,
+                true,
+                None,
+            ) {
+                Ok(draft) => {
+                    if let Err(e) = desktop::open_external_url(&draft.github_issue_url) {
+                        os.set_report_preview(SharedString::from(format!(
+                            "Could not open browser: {e}\n\n{}",
+                            draft.github_issue_url
+                        )));
+                    } else {
+                        os.set_report_open(false);
+                        os.set_report_attach(false);
+                        nav_dirty.set(true);
+                        on_event(SessionEvent::Notice {
+                            tone: StatusTone::Ok,
+                            message: "Opened pre-filled GitHub issue draft.".to_owned(),
+                        });
+                    }
+                }
+                Err(e) => {
+                    os.set_report_preview(SharedString::from(format!("Draft failed: {e}")));
+                }
+            }
+        });
+    }
+}
+
+fn map_shm_nav(code: u32) -> Option<NavInput> {
+    match code {
+        shm_nav::UP => Some(NavInput::Up),
+        shm_nav::DOWN => Some(NavInput::Down),
+        shm_nav::LEFT => Some(NavInput::Left),
+        shm_nav::RIGHT => Some(NavInput::Right),
+        shm_nav::CONFIRM => Some(NavInput::Confirm),
+        shm_nav::BACK => Some(NavInput::Back),
+        shm_nav::PREV_TAB => Some(NavInput::PrevTab),
+        shm_nav::NEXT_TAB => Some(NavInput::NextTab),
+        shm_nav::CONFIRM_RELEASE => Some(NavInput::ReleaseHold),
+        _ => None,
+    }
+}
+
+struct SnapshotFrame {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    game_dim: f32,
+    ui_nits: f32,
+    pixels: Vec<u32>,
+}
+
+/// Renders one deterministic Quick Menu snapshot directly into `shm` on a worker thread.
+///
+/// Used by live overlay smoke tests (`VKB_OVERLAY_SHM`) to pre-populate the composited frame
+/// with the menu open (#339).
+#[cfg_attr(not(test), allow(dead_code))] // Consumed by live smoke-gate tooling & integration tests.
+pub fn render_snapshot_to_shm(
+    core: &Arc<AppCore>,
+    title_name: &str,
+    shm: &OverlayShm,
+) -> Result<(), String> {
+    let core = Arc::clone(core);
+    let title_name = title_name.to_owned();
+    let (host_w, host_h, hdr) = shm.host_state();
+    let (w, h) = if host_w > 0 && host_h > 0 {
+        clamp_host_dimensions(host_w, host_h)
+    } else {
+        (1920, 1080)
+    };
+    let handle = std::thread::Builder::new()
+        .name("overlay-snapshot".to_owned())
+        .spawn(move || -> Result<SnapshotFrame, String> {
+            install_headless_platform();
+            let mut renderer = OverlayRenderer::new(w, h).map_err(|e| e.to_string())?;
+            renderer.set_hdr(hdr);
+            let title_text = if title_name.trim().is_empty() {
+                "Paused".to_owned()
+            } else {
+                format!("Paused · {title_name}")
+            };
+            renderer
+                .ui()
+                .global::<OverlayState>()
+                .set_title(SharedString::from(title_text));
+            refresh_overlay_models(renderer.ui(), &core, &title_name);
+            renderer.binding().invalidate();
+            let mut latest: Option<SnapshotFrame> = None;
+            for _ in 0..40 {
+                let _ = renderer.tick(Duration::from_millis(16));
+                if let Some(f) = renderer.render_if_dirty() {
+                    latest = Some(SnapshotFrame {
+                        x: f.x.max(0) as u32,
+                        y: f.y.max(0) as u32,
+                        w: f.w,
+                        h: f.h,
+                        game_dim: f.game_dim,
+                        ui_nits: f.ui_nits,
+                        pixels: f.pixels.to_vec(),
+                    });
+                }
+                if latest.is_some() && !renderer.has_active_animations() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            latest.ok_or_else(|| "OverlayRenderer did not emit a frame".to_owned())
+        })
+        .map_err(|e| format!("Failed spawning snapshot thread: {e}"))?;
+    let snap = handle
+        .join()
+        .map_err(|_| "Overlay snapshot thread panicked".to_owned())??;
+    if !shm.write_frame(
+        snap.x,
+        snap.y,
+        snap.w,
+        snap.h,
+        snap.game_dim,
+        snap.ui_nits,
+        &snap.pixels,
+    ) {
+        return Err("OverlayShm rejected rendered frame dimensions".to_owned());
+    }
+    shm.set_open(true);
+    Ok(())
+}
+
+/// Spawns the per-session offscreen Slint Quick Menu compositor worker attached to `shm` (#339).
+pub fn spawn_overlay_worker(
+    core: Arc<AppCore>,
+    title_name: String,
+    shm: OverlayShm,
+    stop: Arc<AtomicBool>,
+    on_event: EventSink,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("boxon-overlay".to_owned())
+        .spawn(move || run_overlay_worker(core, title_name, Arc::new(shm), stop, on_event))
+        .expect("spawn boxon-overlay thread")
+}
+
+fn run_overlay_worker(
+    core: Arc<AppCore>,
+    title_name: String,
+    shm: Arc<OverlayShm>,
+    stop: Arc<AtomicBool>,
+    on_event: EventSink,
+) {
+    install_headless_platform();
+
+    let (init_w, init_h, init_hdr) = shm.host_state();
+    let (mut cur_w, mut cur_h) = if init_w > 0 && init_h > 0 {
+        clamp_host_dimensions(init_w, init_h)
+    } else {
+        (1920, 1080)
+    };
+    let mut cur_hdr = init_hdr;
+
+    let Ok(mut renderer) = OverlayRenderer::new(cur_w, cur_h) else {
+        return;
+    };
+    renderer.set_hdr(cur_hdr);
+    let title_text = if title_name.trim().is_empty() {
+        "Paused".to_owned()
+    } else {
+        format!("Paused · {title_name}")
+    };
+    renderer
+        .ui()
+        .global::<OverlayState>()
+        .set_title(SharedString::from(title_text));
+    refresh_overlay_models(renderer.ui(), &core, &title_name);
+
+    let nav_dirty = Rc::new(Cell::new(true));
+    wire_overlay_callbacks(
+        renderer.ui(),
+        Arc::clone(&core),
+        title_name.clone(),
+        Arc::clone(&shm),
+        Arc::clone(&on_event),
+        Rc::clone(&nav_dirty),
+    );
+    renderer.binding().invalidate();
+
+    let mut last_tick = Instant::now();
+    let mut last_open = shm.is_open();
+    let mut last_report_open = false;
+
+    while !stop.load(Ordering::Acquire) {
+        let (hw, hh, hdr) = shm.host_state();
+        if hw > 0 && hh > 0 {
+            let (cw, ch) = clamp_host_dimensions(hw, hh);
+            if cw != cur_w || ch != cur_h {
+                cur_w = cw;
+                cur_h = ch;
+                renderer.resize(cur_w, cur_h);
+                nav_dirty.set(true);
+            }
+        }
+        if hdr != cur_hdr {
+            cur_hdr = hdr;
+            renderer.set_hdr(cur_hdr);
+        }
+
+        let mut toggled = false;
+        for code in shm.drain_nav() {
+            if code == shm_nav::TOGGLE {
+                toggled = true;
+                continue;
+            }
+            if let Some(input) = map_shm_nav(code) {
+                let _ = renderer.handle_input(input);
+            }
+        }
+
+        let is_open = shm.is_open();
+        if toggled || (is_open && !last_open) {
+            // INVARIANT (#339): vkback already toggled shm open state in config_overlay::toggle;
+            // never flip shm.set_open here. Reset report sub-sheet & attach state on open/toggle.
+            let os = renderer.ui().global::<OverlayState>();
+            os.set_report_open(false);
+            os.set_report_attach(false);
+            refresh_overlay_models(renderer.ui(), &core, &title_name);
+            nav_dirty.set(true);
+        }
+        last_open = is_open;
+
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(last_tick);
+        last_tick = now;
+        let _ = renderer.tick(dt);
+
+        let cur_report_open = renderer.ui().global::<OverlayState>().get_report_open();
+        if cur_report_open != last_report_open {
+            last_report_open = cur_report_open;
+            nav_dirty.set(true);
+        }
+        if nav_dirty.replace(false) {
+            renderer.binding().invalidate();
+        }
+
+        if is_open && let Some(frame) = renderer.render_if_dirty() {
+            let _ = shm.write_frame(
+                frame.x.max(0) as u32,
+                frame.y.max(0) as u32,
+                frame.w,
+                frame.h,
+                frame.game_dim,
+                frame.ui_nits,
+                frame.pixels,
+            );
+        }
+
+        std::thread::sleep(Duration::from_millis(if is_open { 8 } else { 16 }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_worker_writes_dirty_frames_and_handles_nav_and_hold_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let shm_path = dir.path().join("test-overlay.shm");
+        let shm = OverlayShm::create(&shm_path).unwrap();
+        shm.publish_host_state(1280, 720, false);
+        shm.set_open(true);
+        shm.push_nav(shm_nav::TOGGLE);
+
+        let worker_shm = OverlayShm::open(&shm_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let sink: EventSink = Arc::new(|_| {});
+        let handle = spawn_overlay_worker(
+            Arc::clone(&core),
+            "Test Title".to_owned(),
+            worker_shm,
+            Arc::clone(&stop),
+            sink,
+        );
+
+        let mut pixels = Vec::new();
+        let mut got_frame = None;
+        for _ in 0..100 {
+            if let Some(meta) = shm.read_frame_into(&mut pixels) {
+                got_frame = Some(meta);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let meta = got_frame.expect("worker writes first rendered Quick Menu frame");
+        assert!(meta.w > 0 && meta.h > 0);
+        assert!(pixels.iter().any(|&px| px != 0), "rendered overlay pixels must be non-empty");
+
+        // Navigate down past the 4 setting rows + Report + Resume, then right to Hold-to-Quit.
+        for _ in 0..6 {
+            assert!(shm.push_nav(shm_nav::DOWN));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(shm.push_nav(shm_nav::RIGHT));
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Short press (< 600ms) followed by CONFIRM_RELEASE must cancel the hold without quitting.
+        assert!(shm.push_nav(shm_nav::CONFIRM));
+        std::thread::sleep(Duration::from_millis(160));
+        assert!(shm.push_nav(shm_nav::CONFIRM_RELEASE));
+        std::thread::sleep(Duration::from_millis(520));
+        assert!(
+            !shm.take_quit_requested(),
+            "releasing Confirm before 600ms must cancel Quit to Boxon hold"
+        );
+
+        // Full hold (> 600ms) must trigger quit_requested.
+        assert!(shm.push_nav(shm_nav::CONFIRM));
+        let mut quit_fired = false;
+        for _ in 0..50 {
+            if shm.take_quit_requested() {
+                quit_fired = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(quit_fired, "holding Confirm for >600ms on Quit must trigger request_quit()");
+
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires live Vulkan ICD and /tmp/boxon-smoke-gate.lock"]
+    fn live_gpu_probe_and_overlay_shm_snapshot() {
+        let probe = crate::gpu::probe_gpu_throughput(None);
+        assert!(probe.measured, "live Vulkan GPU probe must measure real device throughput");
+        assert!(probe.compute_gflops > 0.0, "expected positive compute GFLOP/s");
+        assert!(probe.bandwidth_gbps > 0.0, "expected positive bandwidth GB/s");
+
+        if let Ok(out_path) = std::env::var("BOXON_LIVE_SHM_OUT")
+            && !out_path.trim().is_empty()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+            let shm = OverlayShm::create(Path::new(out_path.trim())).unwrap();
+            shm.publish_host_state(1920, 1080, false);
+            render_snapshot_to_shm(&core, "Quick Menu", &shm).unwrap();
+            assert!(shm.is_open());
+            if std::env::var_os("BOXON_LIVE_SHM_CLOSED").is_some() {
+                shm.set_open(false);
+            }
+        }
+    }
+}

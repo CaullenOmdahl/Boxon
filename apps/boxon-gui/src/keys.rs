@@ -311,9 +311,8 @@ pub fn edit(overrides: &Overrides, setting: &str, host: &HostLabels, op: &EditOp
     }
 }
 
-/// The Settings page's key table for the saved bindings. `host` is the page's
+/// The Settings page's key table for the saved bindings. `host` is the host's
 /// layout probe (`KeyboardEvent.code` -> typed character), empty if it has none.
-#[tauri::command]
 pub fn key_bindings_view(
     overrides: Overrides,
     layout: String,
@@ -322,8 +321,7 @@ pub fn key_bindings_view(
     view(&overrides, &layout, &host.unwrap_or_default())
 }
 
-/// One rebinding edit; the page saves `overrides` when `status` is `ok`.
-#[tauri::command]
+/// One rebinding edit; the caller saves `overrides` when `status` is `ok`.
 pub fn key_bindings_edit(
     overrides: Overrides,
     layout: String,

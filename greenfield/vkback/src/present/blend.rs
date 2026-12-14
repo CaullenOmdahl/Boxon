@@ -102,6 +102,26 @@ impl Blend {
     /// left so.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn record(&self, cb: vk::CommandBuffer, idx: usize, dst: vk::Image, (ew, eh): (u32, u32), addr: u64, (x, y, pw, ph): (u32, u32, u32, u32)) {
+        // SAFETY: forwarded directly to `record_with_pq_white` with default paper white.
+        unsafe {
+            self.record_with_pq_white(cb, idx, dst, (ew, eh), addr, (x, y, pw, ph), None);
+        }
+    }
+
+    /// Like [`Blend::record`], overriding `pq_white` when `pq_white_override` is `Some` on an
+    /// HDR10 swapchain (`self.pq_white > 0.0`) so external overlays honor user-configured `ui_nits`
+    /// (#339). Built-in overlays pass `None` to keep `self.pq_white`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn record_with_pq_white(
+        &self,
+        cb: vk::CommandBuffer,
+        idx: usize,
+        dst: vk::Image,
+        (ew, eh): (u32, u32),
+        addr: u64,
+        (x, y, pw, ph): (u32, u32, u32, u32),
+        pq_white_override: Option<f32>,
+    ) {
         let d = &self.dev;
         let range = super::color_range();
         let to_att = vk::ImageMemoryBarrier::default()
@@ -122,12 +142,19 @@ impl Blend {
         let att = vk::RenderingAttachmentInfo::default().image_view(self.views[idx]).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
         let ri = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(std::slice::from_ref(&att));
         let ndc = |v: u32, size: u32| v as f32 / size as f32 * 2.0 - 1.0;
+        let eff_pq_white = if self.pq_white > 0.0 {
+            pq_white_override
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(self.pq_white)
+        } else {
+            0.0
+        };
         let push = Push {
             rect: [ndc(x, ew), ndc(y, eh), ndc(x + pw, ew), ndc(y + ph, eh)],
             addr: [addr as u32, (addr >> 32) as u32],
             origin: [x as i32, y as i32],
             width: pw,
-            pq_white: self.pq_white,
+            pq_white: eff_pq_white,
         };
         // SAFETY: `Push` is repr(C), plain data.
         let bytes = unsafe { std::slice::from_raw_parts((&push as *const Push).cast::<u8>(), std::mem::size_of::<Push>()) };

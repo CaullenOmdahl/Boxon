@@ -1,0 +1,92 @@
+// Preset tile: notched plate with origin badge, subtitle and Apply / Export / hold-to-Delete actions (#339).
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { NotchedPlate } from "notched_plate.slint";
+import { Badge, BadgeTone } from "badge.slint";
+import { BoxonButton, ButtonKind } from "button.slint";
+import { HoldButton } from "hold_button.slint";
+
+export enum PresetOrigin {
+    built-in,
+    yours,
+    measured,
+}
+
+export component PresetTile inherits Rectangle {
+    in property <string> preset-id;
+    in property <string> name;
+    in property <string> subtitle;
+    in property <PresetOrigin> origin: PresetOrigin.built-in;
+    in property <bool> selected: false;
+    in property <bool> active: true;
+    callback apply();
+    callback export-preset();
+    callback delete-preset();
+
+    min-height: Scale.u * 38;
+    background: transparent;
+
+    NotchedPlate {
+        width: 100%;
+        height: 100%;
+        selected: root.selected;
+    }
+
+    VerticalLayout {
+        padding: Scale.u * 4;
+        spacing: Scale.u * 2;
+
+        HorizontalLayout {
+            spacing: Scale.u * 2;
+            Text {
+                text: root.name;
+                color: Surface.ink;
+                font-size: Scale.t-row;
+                font-weight: 700;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            Badge {
+                y: 0px;
+                text: root.origin == PresetOrigin.yours ? "Yours" : (root.origin == PresetOrigin.measured ? "Measured" : "Built-in");
+                tone: root.origin == PresetOrigin.yours ? BadgeTone.silver : (root.origin == PresetOrigin.measured ? BadgeTone.ok : BadgeTone.slate);
+            }
+        }
+
+        Text {
+            text: root.subtitle;
+            color: Surface.muted;
+            font-size: Scale.t-caption;
+            wrap: word-wrap;
+            vertical-stretch: 1;
+        }
+
+        HorizontalLayout {
+            spacing: Scale.seam;
+            BoxonButton {
+                label: root.selected ? "Applied" : "Apply";
+                min-width: Scale.u * 16;
+                disabled: root.selected;
+                node-id: "preset." + root.preset-id + ".apply";
+                active: root.active;
+                clicked => { root.apply(); }
+            }
+            BoxonButton {
+                label: "Export";
+                kind: ButtonKind.quiet;
+                min-width: Scale.u * 16;
+                node-id: "preset." + root.preset-id + ".export";
+                active: root.active;
+                clicked => { root.export-preset(); }
+            }
+            if root.origin == PresetOrigin.yours: HoldButton {
+                label: "Delete";
+                min-width: Scale.u * 16;
+                node-id: "preset." + root.preset-id + ".delete";
+                active: root.active;
+                held => { root.delete-preset(); }
+            }
+        }
+    }
+}

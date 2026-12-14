@@ -1,10 +1,13 @@
-//! Opt-in sanitized telemetry and crash/session report builder for `boxon-gui` (#318).
+//! Opt-in sanitized telemetry and crash/session report builder for `boxon-gui` (#318, #339).
 //!
-//! Collects hardware capabilities, session configuration, parsed `vk.log` / frame-time metrics,
-//! and redacted tail logs strictly after the user reviews and submits (or exports) a report.
-//! Crash/non-zero exit detection emits `"session-report-ready"` with `auto_prompt = true` so the
-//! UI opens the preview dialog automatically, while background uploads never happen without an
-//! explicit user action.
+//! Collects hardware capabilities, update channel (`"stable"` | `"beta"`), session configuration,
+//! parsed `vk.log` / frame-time metrics, and redacted tail logs strictly after the user reviews
+//! and submits (or exports) a report.
+//! Crash/non-zero exit or GPU fault detection ([`should_auto_prompt`]) flags `auto_prompt = true`
+//! so the UI opens the preview dialog automatically, while background uploads never happen without
+//! an explicit user action. Optional per-report screenshots (`screenshot_png_b64`) are strictly
+//! gated to the private intake (`submit_report_http`) and never included in GitHub issue URLs,
+//! public/offline Markdown summaries, or exported `.tar.gz` bundles (Rule #1).
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -14,9 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
 
-use crate::backend::{AppState, default_data_dir};
+use crate::backend::default_data_dir;
 use crate::config::{EffectiveConfig, GlobalConfig};
 use crate::gpu::HardwareReport;
 use crate::library::DiscoveryReport;
@@ -26,6 +28,21 @@ pub const DEFAULT_TELEMETRY_ENDPOINT: &str = "https://boxon.dumawtf.com/v1/repor
 pub const MAX_VK_LOG_BYTES: usize = 256 * 1024;
 pub const MAX_SESSION_LOG_BYTES: usize = 128 * 1024;
 pub const MAX_LOCAL_REPORTS: usize = 20;
+/// Maximum raw PNG size (`1.2 MiB`) permitted for opt-in private intake screenshot attachments so
+/// base64 + JSON stays well under the telemetry worker's `2 MiB` compressed / `4 MiB` raw caps (#339).
+pub const MAX_SCREENSHOT_RAW_BYTES: usize = 1_258_291;
+
+fn default_update_channel() -> String {
+    "stable".to_owned()
+}
+
+fn normalize_update_channel(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("beta") {
+        "beta".to_owned()
+    } else {
+        "stable".to_owned()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemTelemetry {
@@ -36,6 +53,8 @@ pub struct SystemTelemetry {
     pub cpu_threads: usize,
     pub has_sse4a: bool,
     pub ram_mb: Option<u64>,
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +133,12 @@ pub struct TelemetryReport {
     pub metrics: SessionMetrics,
     pub session: SessionInfoTelemetry,
     pub logs: LogsTelemetry,
+    /// Opt-in base64-encoded PNG screenshot strictly for private telemetry intake (#339).
+    ///
+    /// INVARIANT (#339, Rule #1): Enforced `None` on every new draft and MUST NEVER be included
+    /// in `build_github_issue_url`, public/offline Markdown summaries, or exported bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_png_b64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,7 +183,7 @@ pub struct SessionReportReadyEvent {
 }
 
 /// Snapshot of launcher context gathered without holding `AppState` mutexes across I/O.
-pub(crate) struct CaptureSnapshot {
+pub struct CaptureSnapshot {
     pub cfg: GlobalConfig,
     pub hw: HardwareReport,
     pub library: DiscoveryReport,
@@ -167,43 +192,113 @@ pub(crate) struct CaptureSnapshot {
 }
 
 /// Title metadata used only for local redaction tokens before saving or previewing a report.
-pub(crate) struct CaptureTitle<'a> {
+pub struct CaptureTitle<'a> {
     pub name: Option<&'a str>,
     pub root: Option<&'a Path>,
     pub exe: Option<&'a Path>,
 }
 
-/// Captures, redacts, and saves a session/crash report on subprocess finish, then emits
-/// `"session-report-ready"` (`auto_prompt: true` only on failures / non-zero exits).
-// INVARIANT (#318): Never auto-upload reports in the background, and only set `auto_prompt = true`
-// on `LaunchStatus::Failed(_)` or non-zero `LaunchStatus::Exited(code)`.
-pub(crate) fn capture_session_report(
-    app: &AppHandle,
-    cfg: GlobalConfig,
-    hw: HardwareReport,
-    library: DiscoveryReport,
-    status: &LaunchStatus,
-    session_logs: &[String],
-    title: CaptureTitle<'_>,
-) {
-    let (kind, auto_prompt, reason) = match status {
-        LaunchStatus::Failed(msg) => ("crash", true, msg.clone()),
-        LaunchStatus::Exited(code) if *code != 0 => {
-            ("crash", true, format!("Process exited with code {code}."))
+/// Determines whether the launcher should auto-prompt the user with a report preview after a
+/// session exits (#339).
+///
+/// Returns `false` whenever `user_stopped` is `true` or on a clean `exit_code == Some(0)` with
+/// no GPU/exception markers. Returns `true` on launch failure, non-zero exit code, or when
+/// `vk_log_tail` contains `"VK_ERROR_DEVICE_LOST"`, `"GPU fault"`, or `"Unhandled exception"`.
+pub fn should_auto_prompt(
+    exit_failed: bool,
+    exit_code: Option<i32>,
+    user_stopped: bool,
+    vk_log_tail: &str,
+) -> bool {
+    if user_stopped {
+        return false;
+    }
+    if exit_failed || exit_code.is_some_and(|c| c != 0) {
+        return true;
+    }
+    vk_log_tail.contains("VK_ERROR_DEVICE_LOST")
+        || vk_log_tail.contains("GPU fault")
+        || vk_log_tail.contains("Unhandled exception")
+}
+
+/// Encodes arbitrary bytes into standard RFC 4648 base64 (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`).
+#[allow(dead_code)] // Stage 3 Slint private-screenshot consumer
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
         }
-        LaunchStatus::Exited(0) => ("session", false, "Exited cleanly.".to_owned()),
-        _ => return,
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Attaches an opt-in PNG screenshot strictly for private telemetry intake (`submit_report_http`),
+/// enforcing the `1.2 MiB` raw byte ceiling so compressed JSON stays under the worker's `2 MiB` cap (#339).
+#[allow(dead_code)] // Stage 3 Slint private-screenshot consumer
+pub fn attach_private_screenshot(
+    report: &mut TelemetryReport,
+    png_bytes: &[u8],
+) -> Result<(), String> {
+    if png_bytes.is_empty() {
+        return Err("Screenshot attachment is empty.".to_owned());
+    }
+    if png_bytes.len() > MAX_SCREENSHOT_RAW_BYTES {
+        return Err(format!(
+            "Screenshot exceeds the {:.1} MiB private intake limit ({} bytes).",
+            MAX_SCREENSHOT_RAW_BYTES as f64 / (1024.0 * 1024.0),
+            png_bytes.len()
+        ));
+    }
+    report.screenshot_png_b64 = Some(encode_base64(png_bytes));
+    Ok(())
+}
+
+/// Pure-Rust session report capture decoupled from Tauri (`AppHandle` / `State`) (#339).
+///
+/// Captures, redacts, and persists a local report, returning `Some(SessionReportReadyEvent)` for
+/// finished sessions (`Failed`, `Exited`, or `Stopped`). Never uploads automatically.
+pub fn capture_session_report_pure(
+    snap: &CaptureSnapshot,
+    data_dir: &Path,
+    update_channel: &str,
+    user_stopped: bool,
+    title: CaptureTitle<'_>,
+) -> Option<SessionReportReadyEvent> {
+    let (exit_failed, exit_code, base_reason) = match &snap.launch_status {
+        LaunchStatus::Failed(msg) => (true, None, msg.clone()),
+        LaunchStatus::Exited(code) if *code != 0 => {
+            (false, Some(*code), format!("Process exited with code {code}."))
+        }
+        LaunchStatus::Exited(0) => (false, Some(0), "Exited cleanly.".to_owned()),
+        LaunchStatus::Stopped => (false, None, "Stopped by user.".to_owned()),
+        _ => return None,
     };
 
-    let data_dir = resolve_reports_base_dir(&cfg);
-    let snap = CaptureSnapshot {
-        cfg,
-        hw,
-        library,
-        launch_status: status.clone(),
-        session_logs: session_logs.to_vec(),
+    let vk_tail = read_tail_text(&live_log_dir().join("vk.log"), MAX_VK_LOG_BYTES).unwrap_or_default();
+    let auto_prompt = should_auto_prompt(exit_failed, exit_code, user_stopped, &vk_tail);
+    let kind = if auto_prompt { "crash" } else { "session" };
+    let reason = if auto_prompt && !exit_failed && exit_code == Some(0) {
+        "GPU fault or unhandled exception detected in vk.log.".to_owned()
+    } else {
+        base_reason
     };
-    let mut extras = collect_redaction_tokens(&snap);
+
+    let mut extras = collect_redaction_tokens(snap);
     if let Some(n) = title.name
         && !n.trim().is_empty()
     {
@@ -217,7 +312,8 @@ pub(crate) fn capture_session_report(
     }
 
     let report = build_report_from_snapshot(
-        &snap,
+        snap,
+        update_channel,
         kind,
         &reason,
         "",
@@ -227,137 +323,113 @@ pub(crate) fn capture_session_report(
         &extras,
     );
     let report_id = report.local_id.clone();
-    if let Err(err) = save_local_report(&data_dir, &report) {
+    if let Err(err) = save_local_report(data_dir, &report) {
         eprintln!("[boxon-gui] could not persist local telemetry report: {err}");
     }
-    let _ = app.emit(
-        "session-report-ready",
-        SessionReportReadyEvent {
-            report_id,
-            kind: kind.to_owned(),
-            auto_prompt,
-            reason: report.summary,
-        },
-    );
-}
-
-#[tauri::command]
-pub async fn prepare_telemetry_report(
-    state: State<'_, AppState>,
-    kind: Option<String>,
-    summary: Option<String>,
-    user_notes: Option<String>,
-    include_vk_log: Option<bool>,
-    include_session_log: Option<bool>,
-    local_report_id: Option<String>,
-) -> Result<ReportDraftDto, String> {
-    let snap = snapshot_app_state(&state);
-    let data_dir = resolve_reports_base_dir(&snap.cfg);
-    tauri::async_runtime::spawn_blocking(move || {
-        build_draft_sync(
-            &snap,
-            &data_dir,
-            kind.as_deref(),
-            summary.as_deref(),
-            user_notes.as_deref(),
-            include_vk_log.unwrap_or(true),
-            include_session_log.unwrap_or(true),
-            local_report_id.as_deref(),
-        )
+    Some(SessionReportReadyEvent {
+        report_id,
+        kind: kind.to_owned(),
+        auto_prompt,
+        reason: report.summary,
     })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub async fn submit_telemetry_report(
-    state: State<'_, AppState>,
-    kind: String,
-    summary: String,
-    user_notes: String,
+/// Pure-Rust report draft builder decoupled from Tauri (`screenshot_png_b64` is always `None`) (#339).
+#[allow(clippy::too_many_arguments)]
+pub fn build_report_draft(
+    snap: &CaptureSnapshot,
+    data_dir: &Path,
+    update_channel: &str,
+    kind: Option<&str>,
+    summary: Option<&str>,
+    user_notes: Option<&str>,
     include_vk_log: bool,
     include_session_log: bool,
-    local_report_id: Option<String>,
-) -> Result<SubmitReportResult, String> {
-    let snap = snapshot_app_state(&state);
-    let data_dir = resolve_reports_base_dir(&snap.cfg);
-    let endpoint = validate_telemetry_endpoint(&snap.cfg.telemetry_endpoint)?;
-    let report = tauri::async_runtime::spawn_blocking(move || {
-        finalize_report_sync(
-            &snap,
-            &data_dir,
-            &kind,
-            &summary,
-            &user_notes,
-            include_vk_log,
-            include_session_log,
-            local_report_id.as_deref(),
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    local_report_id: Option<&str>,
+) -> Result<ReportDraftDto, String> {
+    build_draft_sync(
+        snap,
+        data_dir,
+        update_channel,
+        kind,
+        summary,
+        user_notes,
+        include_vk_log,
+        include_session_log,
+        local_report_id,
+    )
+}
 
+/// Pure-Rust report submission decoupled from Tauri, optionally attaching an opt-in private
+/// PNG screenshot (`screenshot_png: Option<&[u8]>`) strictly to the private intake upload (#339).
+#[allow(dead_code, clippy::too_many_arguments)] // Stage 3 Slint report consumer
+pub async fn submit_report_pure(
+    snap: &CaptureSnapshot,
+    data_dir: &Path,
+    update_channel: &str,
+    kind: &str,
+    summary: &str,
+    user_notes: &str,
+    include_vk_log: bool,
+    include_session_log: bool,
+    local_report_id: Option<&str>,
+    screenshot_png: Option<&[u8]>,
+) -> Result<SubmitReportResult, String> {
+    let endpoint = validate_telemetry_endpoint(&snap.cfg.telemetry_endpoint)?;
+    let mut report = finalize_report_sync(
+        snap,
+        data_dir,
+        update_channel,
+        kind,
+        summary,
+        user_notes,
+        include_vk_log,
+        include_session_log,
+        local_report_id,
+    )?;
+    if let Some(png) = screenshot_png {
+        attach_private_screenshot(&mut report, png)?;
+    }
     submit_report_http(&endpoint, &report).await
 }
 
-#[tauri::command]
+/// Pure-Rust offline `.tar.gz` bundle exporter decoupled from Tauri (#339).
 #[allow(clippy::too_many_arguments)]
-pub async fn export_telemetry_bundle(
-    state: State<'_, AppState>,
-    kind: String,
-    summary: String,
-    user_notes: String,
+pub fn export_report_bundle_pure(
+    snap: &CaptureSnapshot,
+    data_dir: &Path,
+    update_channel: &str,
+    kind: &str,
+    summary: &str,
+    user_notes: &str,
     include_vk_log: bool,
     include_session_log: bool,
-    local_report_id: Option<String>,
-    dest_dir: String,
+    local_report_id: Option<&str>,
+    dest_dir: &Path,
 ) -> Result<ExportBundleResult, String> {
-    let snap = snapshot_app_state(&state);
-    let data_dir = resolve_reports_base_dir(&snap.cfg);
-    let out_dir = PathBuf::from(dest_dir.trim());
-    if out_dir.as_os_str().is_empty() {
+    if dest_dir.as_os_str().is_empty() {
         return Err("Choose a destination directory for the telemetry bundle.".to_owned());
     }
-    tauri::async_runtime::spawn_blocking(move || {
-        let report = finalize_report_sync(
-            &snap,
-            &data_dir,
-            &kind,
-            &summary,
-            &user_notes,
-            include_vk_log,
-            include_session_log,
-            local_report_id.as_deref(),
-        )?;
-        let path = export_report_bundle(&report, &out_dir)?;
-        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        Ok(ExportBundleResult {
-            path: path.display().to_string(),
-            bytes,
-        })
+    let report = finalize_report_sync(
+        snap,
+        data_dir,
+        update_channel,
+        kind,
+        summary,
+        user_notes,
+        include_vk_log,
+        include_session_log,
+        local_report_id,
+    )?;
+    let path = export_report_bundle(&report, dest_dir)?;
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    Ok(ExportBundleResult {
+        path: path.display().to_string(),
+        bytes,
     })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub fn list_local_reports(state: State<'_, AppState>) -> Vec<LocalReportSummary> {
-    let cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let data_dir = resolve_reports_base_dir(&cfg);
-    list_local_reports_in(&reports_dir(&data_dir))
-}
-
-fn snapshot_app_state(state: &AppState) -> CaptureSnapshot {
-    CaptureSnapshot {
-        cfg: state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        hw: state.hardware.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        library: state.report.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        launch_status: state.launch_state.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        session_logs: state.session_logs.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-    }
-}
-
-fn resolve_reports_base_dir(cfg: &GlobalConfig) -> PathBuf {
+pub(crate) fn resolve_reports_base_dir(cfg: &GlobalConfig) -> PathBuf {
     if cfg.data_dir.trim().is_empty() {
         default_data_dir()
     } else {
@@ -435,6 +507,7 @@ fn active_user_name() -> Option<String> {
 fn build_draft_sync(
     snap: &CaptureSnapshot,
     data_dir: &Path,
+    update_channel: &str,
     kind_opt: Option<&str>,
     summary_opt: Option<&str>,
     user_notes_opt: Option<&str>,
@@ -455,6 +528,7 @@ fn build_draft_sync(
             });
         build_report_from_snapshot(
             snap,
+            update_channel,
             &default_kind,
             "",
             "",
@@ -464,6 +538,8 @@ fn build_draft_sync(
             &extras,
         )
     };
+    // INVARIANT (#339, Rule #1): New drafts always start with `screenshot_png_b64 = None`.
+    report.screenshot_png_b64 = None;
     if let Some(k) = kind_opt {
         report.kind = normalize_kind(k);
     }
@@ -502,6 +578,7 @@ fn build_draft_sync(
 fn finalize_report_sync(
     snap: &CaptureSnapshot,
     data_dir: &Path,
+    update_channel: &str,
     kind: &str,
     summary: &str,
     user_notes: &str,
@@ -517,6 +594,7 @@ fn finalize_report_sync(
     } else {
         build_report_from_snapshot(
             snap,
+            update_channel,
             &normalize_kind(kind),
             summary,
             user_notes,
@@ -526,6 +604,7 @@ fn finalize_report_sync(
             &extras,
         )
     };
+    report.screenshot_png_b64 = None;
     report.kind = normalize_kind(kind);
     let clean_summary = sanitize_telemetry_text(summary.trim(), home.as_deref(), user.as_deref(), &extras);
     if !clean_summary.is_empty() {
@@ -545,6 +624,7 @@ fn finalize_report_sync(
 #[allow(clippy::too_many_arguments)]
 fn build_report_from_snapshot(
     snap: &CaptureSnapshot,
+    update_channel: &str,
     kind: &str,
     summary_raw: &str,
     user_notes_raw: &str,
@@ -634,7 +714,7 @@ fn build_report_from_snapshot(
         created_at,
         summary: truncate_chars(&clean_summary, 2000),
         user_notes: truncate_chars(&clean_notes, 8000),
-        system: collect_system_info(),
+        system: collect_system_info_with_channel(update_channel),
         gpu: GpuTelemetry {
             name: gpu_name,
             vendor,
@@ -672,6 +752,7 @@ fn build_report_from_snapshot(
             vk_log,
             session_log,
         },
+        screenshot_png_b64: None,
     }
 }
 
@@ -1072,7 +1153,13 @@ fn extract_u64_after(line: &str, key: &str) -> Option<u64> {
 }
 
 /// Probes host OS, distro, CPU model/threads/SSE4a, and system RAM without unsafe blocks.
+#[allow(dead_code)] // Preserved public helper
 pub fn collect_system_info() -> SystemTelemetry {
+    collect_system_info_with_channel("stable")
+}
+
+/// Probes host system telemetry tagged with the active `update_channel` (`"stable"` | `"beta"`) (#339).
+pub fn collect_system_info_with_channel(update_channel: &str) -> SystemTelemetry {
     SystemTelemetry {
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
@@ -1083,6 +1170,7 @@ pub fn collect_system_info() -> SystemTelemetry {
             .unwrap_or(1),
         has_sse4a: detect_sse4a(),
         ram_mb: read_ram_mb(),
+        update_channel: normalize_update_channel(update_channel),
     }
 }
 
@@ -1264,7 +1352,10 @@ pub fn export_report_bundle(report: &TelemetryReport, dest_dir: &Path) -> Result
         let file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
         let enc = GzEncoder::new(file, Compression::default());
         let mut tar = tar::Builder::new(enc);
-        let json_bytes = serde_json::to_vec_pretty(report).map_err(|e| e.to_string())?;
+        // INVARIANT (#339, Rule #1): Offline/public bundles never include private screenshots.
+        let mut clean_report = report.clone();
+        clean_report.screenshot_png_b64 = None;
+        let json_bytes = serde_json::to_vec_pretty(&clean_report).map_err(|e| e.to_string())?;
         append_tar_bytes(&mut tar, "report.json", &json_bytes)?;
         if let Some(ref vk) = report.logs.vk_log {
             append_tar_bytes(&mut tar, "vk.log", vk.as_bytes())?;
@@ -1366,13 +1457,11 @@ pub async fn submit_report_http(
     }
 }
 
-pub fn build_github_issue_url(report: &TelemetryReport, report_id: Option<&str>) -> String {
-    let title = format!(
-        "[{} v{}] {}",
-        report.kind,
-        report.app_version,
-        truncate_chars(&report.summary, 80)
-    );
+/// Formats a public/offline Markdown summary for `report`.
+///
+/// INVARIANT (#339, Rule #1): MUST NEVER include `screenshot_png_b64` or image data — screenshots
+/// are strictly limited to the private intake upload (`submit_report_http`).
+pub fn build_markdown_summary(report: &TelemetryReport, report_id: Option<&str>) -> String {
     let id_line = report_id
         .map(|id| format!("- **Telemetry Report ID:** `{id}`\n"))
         .unwrap_or_default();
@@ -1386,9 +1475,9 @@ pub fn build_github_issue_url(report: &TelemetryReport, report_id: Option<&str>)
     } else {
         report.user_notes.clone()
     };
-    let body = format!(
+    format!(
         "### Environment\n\
-         {id_line}- **Boxon:** v{}\n\
+         {id_line}- **Boxon:** v{} ({})\n\
          - **OS / Arch:** {} ({}) / {}\n\
          - **CPU:** {} ({} threads, SSE4a: {})\n\
          - **GPU:** {} ({} MB VRAM)\n\
@@ -1398,6 +1487,7 @@ pub fn build_github_issue_url(report: &TelemetryReport, report_id: Option<&str>)
          ### Summary / Notes\n\
          {}\n",
         report.app_version,
+        report.system.update_channel,
         report.system.os,
         report.system.distro.as_deref().unwrap_or("unknown"),
         report.system.arch,
@@ -1413,7 +1503,20 @@ pub fn build_github_issue_url(report: &TelemetryReport, report_id: Option<&str>)
         report.session.exit_kind,
         report.session.exit_code,
         notes,
+    )
+}
+
+/// Builds a pre-filled GitHub issue URL for `report`.
+///
+/// INVARIANT (#339, Rule #1): Never includes `screenshot_png_b64` or raw image data.
+pub fn build_github_issue_url(report: &TelemetryReport, report_id: Option<&str>) -> String {
+    let title = format!(
+        "[{} v{}] {}",
+        report.kind,
+        report.app_version,
+        truncate_chars(&report.summary, 80)
     );
+    let body = build_markdown_summary(report, report_id);
     let url = reqwest::Url::parse_with_params(
         "https://github.com/CaullenOmdahl/Boxon/issues/new",
         &[("title", title.as_str()), ("body", body.as_str())],
@@ -1592,6 +1695,7 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
         let draft = build_draft_sync(
             &snap,
             &data_dir,
+            "stable",
             None,
             Some("Edited crash summary"),
             Some("Step 1: boot title"),
@@ -1660,6 +1764,7 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
                 cpu_threads: 16,
                 has_sse4a: true,
                 ram_mb: Some(32768),
+                update_channel: "stable".to_owned(),
             },
             gpu: GpuTelemetry {
                 name: "AMD Radeon RX 6800 (RADV NAVI21)".to_owned(),
@@ -1694,6 +1799,80 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
                 vk_log: Some("vk.log line".to_owned()),
                 session_log: Some("session line".to_owned()),
             },
+            screenshot_png_b64: None,
         }
+    }
+
+    #[test]
+    fn update_channel_is_recorded_and_defaults_to_stable_on_legacy_json() {
+        let info_beta = collect_system_info_with_channel("beta");
+        assert_eq!(info_beta.update_channel, "beta");
+        let info_default = collect_system_info_with_channel("unknown-channel");
+        assert_eq!(info_default.update_channel, "stable");
+
+        // Legacy saved SystemTelemetry JSON without `update_channel` deserializes as `"stable"`.
+        let legacy = r#"{"os":"linux","arch":"x86_64","distro":null,"cpu_model":"CPU","cpu_threads":8,"has_sse4a":true,"ram_mb":16384}"#;
+        let parsed: SystemTelemetry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.update_channel, "stable");
+    }
+
+    #[test]
+    fn screenshot_attachment_is_private_only_and_excluded_from_github_markdown_and_exports() {
+        let mut r = sample_test_report("shot01");
+        assert!(r.screenshot_png_b64.is_none());
+
+        // Over-limit PNG (> 1.2 MiB) is rejected.
+        let too_big = vec![0u8; MAX_SCREENSHOT_RAW_BYTES + 1];
+        assert!(attach_private_screenshot(&mut r, &too_big).is_err());
+        assert!(r.screenshot_png_b64.is_none());
+
+        // Valid PNG payload attaches base64 for private intake serialization.
+        let sample_png = b"\x89PNG\r\n\x1a\nFAKE_PRIVATE_FRAME_BYTES_123456";
+        attach_private_screenshot(&mut r, sample_png).unwrap();
+        let b64 = r.screenshot_png_b64.as_ref().unwrap().clone();
+        assert_eq!(b64, encode_base64(sample_png));
+        let private_json = serde_json::to_string(&r).unwrap();
+        assert!(private_json.contains("screenshot_png_b64"));
+        assert!(private_json.contains(&b64));
+
+        // INVARIANT (#339, Rule #1): GitHub issue URL, Markdown summary, and offline export bundle
+        // MUST NEVER contain `screenshot_png_b64` or image data.
+        let md = build_markdown_summary(&r, Some("srv-1"));
+        assert!(!md.contains(&b64), "Markdown summary leaked screenshot data");
+        assert!(!md.contains("screenshot_png_b64"));
+        let gh_url = build_github_issue_url(&r, Some("srv-1"));
+        assert!(!gh_url.contains(&b64), "GitHub URL leaked screenshot data");
+        assert!(!gh_url.contains("screenshot_png_b64"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tar_gz = export_report_bundle(&r, tmp.path()).unwrap();
+        let f = std::fs::File::open(&tar_gz).unwrap();
+        let mut ar = tar::Archive::new(GzDecoder::new(f));
+        for entry in ar.entries().unwrap() {
+            let mut e = entry.unwrap();
+            let mut content = String::new();
+            std::io::Read::read_to_string(&mut e, &mut content).unwrap();
+            assert!(!content.contains(&b64), "Offline bundle leaked screenshot data");
+            assert!(!content.contains("screenshot_png_b64"));
+        }
+    }
+
+    #[test]
+    fn should_auto_prompt_handles_user_stop_clean_exit_and_gpu_fault_markers() {
+        // User-initiated stop never auto-prompts, even with error markers in tail.
+        assert!(!should_auto_prompt(true, Some(1), true, "VK_ERROR_DEVICE_LOST"));
+        assert!(!should_auto_prompt(false, Some(0), true, "GPU fault detected"));
+
+        // Clean exit with no fault markers does not auto-prompt.
+        assert!(!should_auto_prompt(false, Some(0), false, "vkback live: 60.0 fps"));
+
+        // Failure or non-zero exit code auto-prompts.
+        assert!(should_auto_prompt(true, None, false, ""));
+        assert!(should_auto_prompt(false, Some(139), false, ""));
+
+        // Fault markers in vk.log auto-prompt even on exit code 0.
+        assert!(should_auto_prompt(false, Some(0), false, "fatal: VK_ERROR_DEVICE_LOST on submit"));
+        assert!(should_auto_prompt(false, Some(0), false, "vkback: GPU fault ring hang"));
+        assert!(should_auto_prompt(false, Some(0), false, "wine: Unhandled exception 0xc0000005"));
     }
 }

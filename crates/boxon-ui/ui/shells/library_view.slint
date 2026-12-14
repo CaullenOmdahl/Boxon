@@ -1,0 +1,277 @@
+// Library surface: hero featured plate, shader status, quick links and the title grid (#339).
+
+import { Mode } from "../tokens/mode.slint";
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { NotchedPlate } from "../kit/notched_plate.slint";
+import { BoxonButton, ButtonKind } from "../kit/button.slint";
+import { Badge, BadgeTone } from "../kit/badge.slint";
+import { ProgressBar } from "../kit/progress_bar.slint";
+import { GlyphKind } from "../kit/glyph.slint";
+import { Focus, NodeKind } from "../kit/lid.slint";
+import { FocusAnchor } from "../kit/focus_anchor.slint";
+import { UiRoute, SheetKind, ShaderState, LibraryTitle } from "../model/types.slint";
+import { AppState } from "../model/state.slint";
+import { Scroller } from "scroller.slint";
+import { UpdateBanner } from "update_banner.slint";
+
+component TitleTile inherits Rectangle {
+    in property <LibraryTitle> title;
+    in property <bool> active: true;
+
+    background: transparent;
+
+    NotchedPlate {
+        width: 100%;
+        height: 100%;
+        selected: root.title.selected;
+        fill: ta.has-hover ? Surface.raised : Surface.plate;
+    }
+
+    VerticalLayout {
+        padding: Scale.u * 3;
+        spacing: Scale.u;
+        alignment: center;
+        Text {
+            text: root.title.title;
+            color: Surface.ink;
+            font-size: Scale.t-row;
+            font-weight: 700;
+            overflow: elide;
+        }
+        Text {
+            text: root.title.status;
+            color: Surface.muted;
+            font-size: Scale.t-caption;
+            overflow: elide;
+        }
+    }
+
+    ta := TouchArea {
+        clicked => {
+            Focus.current = "title." + root.title.id;
+            Focus.pointer-focus("title." + root.title.id);
+            AppState.activate("title." + root.title.id);
+        }
+    }
+
+    FocusAnchor {
+        node-id: "title." + root.title.id;
+        kind: NodeKind.button;
+        active: root.active;
+    }
+}
+
+component TitleGrid inherits Rectangle {
+    in property <[LibraryTitle]> titles;
+    in property <bool> active: true;
+
+    property <length> tw: Scale.u * 56;
+    property <length> th: Scale.u * 22;
+    property <int> cols: Math.max(1, Math.floor((root.width + Scale.seam) / (root.tw + Scale.seam)));
+    property <int> rows: Math.ceil(root.titles.length / root.cols);
+
+    preferred-height: root.rows * (root.th + Scale.seam);
+    min-height: root.preferred-height;
+    background: transparent;
+
+    for t[i] in root.titles: TitleTile {
+        x: Math.mod(i, root.cols) * (root.tw + Scale.seam);
+        y: Math.floor(i / root.cols) * (root.th + Scale.seam);
+        width: root.tw;
+        height: root.th;
+        title: t;
+        active: root.active;
+    }
+}
+
+export component LibraryView inherits Rectangle {
+    in property <bool> active: true;
+
+    background: transparent;
+
+    Scroller {
+        active: root.active;
+
+        VerticalLayout {
+            alignment: start;
+            padding-left: Scale.safe-x;
+            padding-right: Scale.safe-x;
+            padding-top: Scale.u * 4;
+            padding-bottom: Scale.u * 4;
+            spacing: Scale.seam;
+
+            if AppState.update-visible: UpdateBanner {
+                active: root.active;
+            }
+
+            // Hero featured plate
+            NotchedPlate {
+                selected: true;
+                preferred-height: hero.preferred-height;
+                min-height: hero.min-height;
+
+                hero := VerticalLayout {
+                    padding: Scale.u * 6;
+                    spacing: Scale.u * 2;
+
+                    Text {
+                        text: "CONTINUE";
+                        color: Surface.muted;
+                        font-size: Scale.t-label;
+                        font-weight: Scale.w-label;
+                        letter-spacing: Scale.u * 0.4;
+                    }
+
+                    Text {
+                        text: AppState.hero-title;
+                        color: Surface.ink;
+                        font-size: Scale.t-display;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+
+                    HorizontalLayout {
+                        spacing: Scale.u * 3;
+                        Text {
+                            text: "Preset";
+                            color: Surface.muted;
+                            font-size: Scale.t-body;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: AppState.hero-preset;
+                            color: Surface.ink;
+                            font-size: Scale.t-body;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                    }
+
+                    // Shader status: Ready (green), Needed (silver), Preparing (progress bar)
+                    HorizontalLayout {
+                        spacing: Scale.u * 3;
+                        Text {
+                            text: "Shaders";
+                            color: Surface.muted;
+                            font-size: Scale.t-body;
+                            vertical-alignment: center;
+                        }
+                        Badge {
+                            text: AppState.hero-shader == ShaderState.ready ? "Ready"
+                                : (AppState.hero-shader == ShaderState.needed ? "Need preparing" : "Preparing");
+                            tone: AppState.hero-shader == ShaderState.ready ? BadgeTone.ok : BadgeTone.silver;
+                        }
+                        if AppState.hero-shader == ShaderState.preparing: ProgressBar {
+                            y: (parent.height - self.height) / 2;
+                            value: AppState.hero-progress;
+                            horizontal-stretch: 1;
+                            min-width: Scale.u * 40;
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Scale.u * 3;
+                        visible: AppState.hero-fps-band != "";
+                        Text {
+                            text: "Measured";
+                            color: Surface.muted;
+                            font-size: Scale.t-body;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: AppState.hero-fps-band;
+                            color: Surface.ink;
+                            font-size: Scale.t-num;
+                            font-family: Scale.f-mono;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                    }
+
+                    // One primary action only: Prepare shaders / Skip to launch / Continue
+                    HorizontalLayout {
+                        spacing: Scale.seam;
+                        alignment: start;
+                        padding-top: Scale.u * 2;
+
+                        BoxonButton {
+                            label: AppState.hero-shader == ShaderState.needed ? "Prepare shaders"
+                                : (AppState.hero-shader == ShaderState.preparing ? "Skip to launch" : "Continue");
+                            kind: ButtonKind.primary;
+                            node-id: "library.primary";
+                            active: root.active;
+                            clicked => {
+                                AppState.activate(AppState.hero-shader == ShaderState.needed ? "library.prepare"
+                                    : (AppState.hero-shader == ShaderState.preparing ? "library.skip" : "library.continue"));
+                            }
+                        }
+                        if AppState.hero-shader == ShaderState.needed: BoxonButton {
+                            label: "Continue";
+                            node-id: "library.continue";
+                            active: root.active;
+                            clicked => { AppState.activate("library.continue"); }
+                        }
+                        BoxonButton {
+                            label: "Presets";
+                            node-id: "library.presets";
+                            active: root.active;
+                            clicked => { AppState.navigate(UiRoute.tune); }
+                        }
+                        BoxonButton {
+                            label: "Saves";
+                            node-id: "library.saves";
+                            active: root.active;
+                            clicked => { AppState.open-sheet(SheetKind.saves); }
+                        }
+                        BoxonButton {
+                            label: "Title overrides";
+                            node-id: "library.overrides";
+                            active: root.active;
+                            clicked => { AppState.open-sheet(SheetKind.title-overrides); }
+                        }
+                    }
+                }
+            }
+
+            // Library shelf header
+            HorizontalLayout {
+                spacing: Scale.seam;
+                padding-top: Scale.u * 4;
+                Text {
+                    text: "LIBRARY  " + AppState.library-folder;
+                    color: Surface.muted;
+                    font-size: Scale.t-label;
+                    font-weight: Scale.w-label;
+                    letter-spacing: Scale.u * 0.4;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                BoxonButton {
+                    label: "Change folder";
+                    kind: ButtonKind.quiet;
+                    node-id: "library.change-folder";
+                    active: root.active;
+                    clicked => { AppState.activate("library.change-folder"); }
+                }
+                BoxonButton {
+                    label: "Rescan";
+                    kind: ButtonKind.quiet;
+                    node-id: "library.rescan";
+                    active: root.active;
+                    clicked => { AppState.activate("library.rescan"); }
+                }
+            }
+
+            TitleGrid {
+                titles: AppState.library-titles;
+                active: root.active;
+            }
+        }
+    }
+}

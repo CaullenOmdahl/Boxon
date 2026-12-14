@@ -1,0 +1,14 @@
+// Motion and easing tokens (#339).
+
+import { Mode } from "mode.slint";
+
+export global Motion {
+    out property <duration> instant: Mode.reduced-motion ? 0ms : 90ms;
+    out property <duration> move: Mode.reduced-motion ? 0ms : 140ms;
+    out property <duration> expand: Mode.reduced-motion ? 0ms : 160ms;
+    out property <duration> sheet: Mode.reduced-motion ? 0ms : 220ms;
+    out property <duration> brand: Mode.reduced-motion ? 0ms : 280ms;
+    // Hold-to-confirm duration is a safety interval and never shortened by reduced motion.
+    out property <duration> hold: 600ms;
+    out property <duration> fade: Mode.reduced-motion ? 80ms : 140ms;
+}

@@ -33,6 +33,7 @@ pub const NAV_CONFIRM: u64 = 6;
 pub const NAV_BACK: u64 = 7;
 pub const NAV_PREV_TAB: u64 = 8;
 pub const NAV_NEXT_TAB: u64 = 9;
+pub const NAV_CONFIRM_RELEASE: u64 = 10;
 
 pub const OUTPUT_MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
 pub const FPS_CHOICES: [u32; 9] = [30, 40, 45, 48, 60, 90, 120, 0, u32::MAX];
@@ -724,6 +725,11 @@ pub fn init_once() {
 
 #[inline]
 pub fn is_open() -> bool {
+    if crate::present::ext_overlay::is_active() {
+        let open = crate::present::ext_overlay::is_open();
+        OPEN.store(open, Ordering::Relaxed);
+        return open;
+    }
     OPEN.load(Ordering::Relaxed)
 }
 
@@ -734,12 +740,18 @@ pub fn set_open(open: bool) {
         ensure_external_loaded(&mut g);
     }
     OPEN.store(open, Ordering::Relaxed);
+    if crate::present::ext_overlay::is_active() {
+        crate::present::ext_overlay::sync_open(open);
+    }
     UI_EPOCH.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn toggle() -> bool {
-    let next = !OPEN.load(Ordering::Relaxed);
+    let next = !is_open();
     set_open(next);
+    if crate::present::ext_overlay::is_active() {
+        crate::present::ext_overlay::push_nav(NAV_TOGGLE);
+    }
     next
 }
 
@@ -1042,6 +1054,18 @@ pub fn set_storage_hint(hint: &str) {
 }
 
 pub fn nav(action: u64) {
+    // INVARIANT (#339): When an external Slint overlay SHM is active (`VKB_OVERLAY_SHM`),
+    // forward toggle and navigation events directly to the SHM ring instead of mutating
+    // the built-in F10 bitmap menu; keep standalone CLI bitmap menu behavior 100% identical
+    // when `ext_overlay::is_active()` is false.
+    if crate::present::ext_overlay::is_active() {
+        if action == NAV_TOGGLE {
+            toggle();
+        } else if is_open() {
+            crate::present::ext_overlay::push_nav(action);
+        }
+        return;
+    }
     let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
     ensure_init(&mut g);
     if action == NAV_TOGGLE {

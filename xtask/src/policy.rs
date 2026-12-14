@@ -18,6 +18,8 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     "comp", "vert", "frag", "glsl", "cpp", "c", "h", "in", "py", "css", "html", "js", "svg",
     // services/telemetry-worker/: Cloudflare Worker TypeScript source & D1 SQL migrations (#318).
     "ts", "sql",
+    // crates/boxon-ui/: declarative Machined Case Slint UI sources (#339).
+    "slint",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -38,10 +40,6 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     (
         "crates/boxon-formats/src/bcpack-tables.bin",
         "DirectStorage BCPack codec constant tables (128 rANS models, 5 rank tables, 512 BC7 control words, BCn dictionaries; 77,982 bytes, zero target binary or asset data): required to decode BCPack streams and cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-    ),
-    (
-        "apps/boxon-gui/icons/icon.png",
-        "Boxon launcher app icon required by Tauri (tauri.conf.json); generated project artwork, zero external/target assets",
     ),
 ];
 
@@ -209,6 +207,50 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         {
             problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
         }
+        problems.extend(machined_case_slint_problems(path, content));
+    }
+    problems
+}
+
+/// Enforces Machined Case token discipline on `.slint` files outside `crates/boxon-ui/ui/tokens/` (#339).
+fn machined_case_slint_problems(path: &str, content: &[u8]) -> Vec<String> {
+    if !path.starts_with("crates/boxon-ui/ui/")
+        || !path.ends_with(".slint")
+        || path.starts_with("crates/boxon-ui/ui/tokens/")
+    {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(content);
+    let mut problems = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or("");
+        let line_no = idx + 1;
+        if code.contains('#') {
+            problems.push(format!(
+                "line {line_no}: raw `#hex` colour outside `tokens/` (use Surface/Palette tokens)"
+            ));
+        }
+        if code.contains("@linear-gradient") || code.contains("@radial-gradient") {
+            problems.push(format!(
+                "line {line_no}: gradients are banned in Machined Case"
+            ));
+        }
+        if code.contains("drop-shadow") {
+            problems.push(format!(
+                "line {line_no}: drop-shadow is banned in Machined Case (use seams)"
+            ));
+        }
+        if let Some(after) = code.split("border-radius:").nth(1) {
+            let token = after.split([';', '}']).next().unwrap_or("").trim();
+            if let Some(px_str) = token.strip_suffix("px")
+                && let Ok(px) = px_str.trim().parse::<f32>()
+                && px > 2.0
+            {
+                problems.push(format!(
+                    "line {line_no}: border-radius {px}px exceeds Machined Case 2px cap"
+                ));
+            }
+        }
     }
     problems
 }
@@ -332,5 +374,51 @@ mod tests {
     fn rejects_data_smuggled_into_text() {
         let blob = format!("const DATA: &str = \"{}\";", "A1".repeat(400));
         assert!(!check("src/blob.rs", blob.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn enforces_machined_case_slint_token_rules() {
+        assert!(
+            check(
+                "crates/boxon-ui/ui/tokens/palette.slint",
+                b"out property <color> signal: #f59e0b;\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            check(
+                "crates/boxon-ui/ui/kit/card.slint",
+                b"// #f59e0b in comment is fine\nRectangle { background: Surface.plate; border-radius: 2px; }\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            !check(
+                "crates/boxon-ui/ui/kit/bad.slint",
+                b"Rectangle { background: #11151e; }\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            !check(
+                "crates/boxon-ui/ui/shells/bad.slint",
+                b"Rectangle { background: @linear-gradient(90deg, Surface.plate 0%, Surface.ground 100%); }\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            !check(
+                "crates/boxon-ui/ui/kit/shadow.slint",
+                b"Rectangle { drop-shadow-blur: 12px; }\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            !check(
+                "crates/boxon-ui/ui/kit/round.slint",
+                b"Rectangle { border-radius: 8px; }\n"
+            )
+            .is_empty()
+        );
     }
 }
