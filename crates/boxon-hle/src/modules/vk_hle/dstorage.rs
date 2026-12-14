@@ -1639,7 +1639,7 @@ fn into_destination(
         let written = timed(Stage::Notice, || {
             let ok = super::xmem::write_title(at, &data[..n]);
             if super::xmem::stream_notice() {
-                boxon_gpu_vk::kernel_will_write(at, len);
+                boxon_gpu_vk::title_memory_streamed(at, len);
             } else {
                 boxon_gpu_vk::title_memory_written(at, len, false);
             }
@@ -1684,7 +1684,7 @@ fn into_destination(
             // Again now that the bytes are there: a texture looked at in between
             // was uploaded without them (`xmem::pages_written`).
             if super::xmem::stream_notice() {
-                boxon_gpu_vk::kernel_will_write(request.destination as usize, len);
+                boxon_gpu_vk::title_memory_streamed(request.destination as usize, len);
             } else {
                 boxon_gpu_vk::title_memory_written(request.destination as usize, len, false);
             }

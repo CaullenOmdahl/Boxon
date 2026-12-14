@@ -438,6 +438,7 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             }
             if cover(&mut g, block, block + 1) {
                 g.clean.insert(block);
+                CLEAN.set(block);
             }
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
@@ -537,6 +538,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         if !covered {
             all = false;
             g.clean.remove(block);
+            CLEAN.clear(block);
         }
     }
     all
@@ -634,7 +636,7 @@ pub(super) fn protect_unlocked(
     to: usize,
 ) -> std::sync::MutexGuard<'static, Guards> {
     // 1. Decided.
-    (from..to).for_each(|block| PROTECTED.set(block));
+    (from..to).for_each(|block| { PROTECTED.set(block); CLEAN.set(block); });
     g.protected.insert_all(from..to);
     g.clean.insert_all(from..to);
     let flight = std::sync::Arc::new(Flight {
@@ -662,6 +664,7 @@ pub(super) fn protect_unlocked(
             }
             g.protected.remove(block);
             g.clean.remove(block);
+            CLEAN.clear(block);
             PUBLISHED.clear(block);
             PROTECTED.clear(block);
             if block >= uncommitted_until {
@@ -688,6 +691,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.insert_all(from..to);
         g.clean.insert_all(from..to);
+        (from..to).for_each(|block| CLEAN.set(block));
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
@@ -753,6 +757,7 @@ pub(super) fn open(g: &mut Guards, start: usize, end: usize) -> usize {
                 let other = other / BLOCK;
                 // Before the first can be written.
                 g.clean.remove(other);
+                CLEAN.clear(other);
                 PUBLISHED.clear(other);
             }
         }
@@ -779,22 +784,49 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     for &block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
+        CLEAN.clear(block);
         PUBLISHED.clear(block);
     }
-    for &block in blocks {
+    let restore_one = |block: usize| {
+        if gpu_only_blocks(block, block + 1) { return; }
         let mut old = 0;
-        // SAFETY: a block we made read-only (a GPU-only one was never protected: nothing to give back).
+        // SAFETY: a block we made read-only (a GPU-only one was never protected).
         unsafe {
-            if !gpu_only_blocks(block, block + 1) && VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
+            if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
                 && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
             {
-                // Not what we left there: the address is other memory's
-                // (code's, say), which keeps its protection.
                 VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
             }
         }
-        PROTECTED.clear(block);
-        live_note(block * BLOCK, BLOCK);
+    };
+    let mut i = 0;
+    while i < blocks.len() {
+        let mut k = i + 1;
+        while k < blocks.len() && blocks[k] == blocks[k - 1] + 1 { k += 1; }
+        let (from, to) = (blocks[i], blocks[k - 1] + 1);
+        let run_ok = if gpu_only_blocks(from, to) {
+            true
+        } else if k - i == 1 {
+            restore_one(from);
+            true
+        } else {
+            let mut old = 0;
+            // SAFETY: contiguous blocks we made read-only; falls back per-block on failure or non-RW/RO old prot.
+            let done = unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READWRITE, &mut old) != 0 };
+            if done && matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+                true
+            } else {
+                if done {
+                    // SAFETY: restores unexpected protection on the run before per-block fallback.
+                    unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old); }
+                }
+                false
+            }
+        };
+        if !run_ok { for &b in &blocks[i..k] { restore_one(b); } }
+        for &b in &blocks[i..k] { PROTECTED.clear(b); }
+        live_note(from * BLOCK, (to - from) * BLOCK);
+        i = k;
     }
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
@@ -820,6 +852,40 @@ pub fn writing(at: usize, len: usize) {
     }
     live_note(at, len);
     // A placed texture there changes with no descriptor written.
+}
+
+/// Post-write notification for DirectStorage streaming writes whose bytes are already in memory
+/// (`xmem::pages_written`, `dstorage::into_destination`, `#231`).
+///
+/// INVARIANT (#231): `CLEAN` mirrors `Guards::clean` (D3D12 / placed descriptor-heap blocks)
+/// lock-free. For `vkback`-only streaming textures (`!CLEAN.any(first, last)`), pushing to
+/// `LIVE_WRITTEN` while leaving `at` `PAGE_READONLY` eliminates the `GUARDS` + `VirtualProtect`
+/// unprotect/re-protect storm (~10.6 s DirectStorage `GuardWait` / 40s cutscene). Blocks in
+/// `CLEAN` are opened under `GUARDS` identically to [`writing`].
+pub fn title_memory_streamed(at: usize, len: usize) {
+    title_memory_streamed_batch(&[(at, len)]);
+}
+
+/// Batched form of [`title_memory_streamed`] (`#231`).
+pub fn title_memory_streamed_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() { return; }
+    if ranges.len() == 1 {
+        if ranges[0].1 == 0 { return; }
+        live_note(ranges[0].0, ranges[0].1);
+    } else {
+        live_note_batch(ranges);
+    }
+    if ranges.iter().any(|&(at, len)| len != 0 && CLEAN.any(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK))) {
+        let mut g = guards_timed();
+        for &(at, len) in ranges {
+            if len != 0 {
+                let opened = open(&mut g, at, at.saturating_add(len));
+                #[cfg(feature = "diagnostics")]
+                tally(6, opened as u64);
+                let _ = opened;
+            }
+        }
+    }
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
@@ -994,6 +1060,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     // all of them told as written before the first is writable.)
     for &other in &others {
         g.clean.remove(other / BLOCK);
+        CLEAN.clear(other / BLOCK);
         PUBLISHED.clear(other / BLOCK);
     }
     open(&mut g, at, at.saturating_add(len));
@@ -1281,6 +1348,7 @@ pub fn title_memory_unmapping_batch(ranges: &[(usize, usize)]) {
         if last == first + 1 {
             if g.protected.remove(first) {
                 g.clean.remove(first);
+                CLEAN.clear(first);
                 PUBLISHED.clear(first);
                 PROTECTED.clear(first);
             }
@@ -1289,6 +1357,7 @@ pub fn title_memory_unmapping_batch(ranges: &[(usize, usize)]) {
             for block in blocks {
                 g.protected.remove(block);
                 g.clean.remove(block);
+                CLEAN.clear(block);
                 PUBLISHED.clear(block);
                 PROTECTED.clear(block);
             }

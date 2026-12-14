@@ -159,6 +159,7 @@ impl Drop for MigrationFreeze {
             } else {
                 PROTECTED.clear(block);
                 g.clean.remove(block);
+                CLEAN.clear(block);
                 PUBLISHED.clear(block);
                 // SAFETY: restores read/write on a block this module protected.
                 unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
