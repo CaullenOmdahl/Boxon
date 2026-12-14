@@ -23,7 +23,11 @@ static SITES_PATCHED: AtomicBool = AtomicBool::new(false);
 /// `overlay.conf` `fps_limit` if the env switch is unset.
 pub fn asked_interval_ms() -> Option<f64> {
     if let Ok(spec) = boxon_core::env::var_result("BOXON_FRAME_INTERVAL_MS") {
-        let ms = parse_interval_ms(&spec);
+        let trimmed = spec.trim();
+        if trimmed.eq_ignore_ascii_case("native") || trimmed.eq_ignore_ascii_case("title") {
+            return None;
+        }
+        let ms = parse_interval_ms(trimmed);
         if ms.is_none() {
             eprintln!(
                 "Boxon: BOXON_FRAME_INTERVAL_MS={spec}: expected milliseconds from 0 (no wait) to 1000"
@@ -667,5 +671,12 @@ mod tests {
     fn sim_rate_rejects_usize_max_offset() {
         assert!(replacement(Kind::SimRate, 60, usize::MAX).is_none());
         assert!(sim_rate_live_code_at(0x1000, usize::MAX).is_none());
+    }
+
+    #[test]
+    fn parse_interval_ms_accepts_bounds_and_rejects_non_numeric() {
+        assert_eq!(parse_interval_ms("0"), Some(0.0));
+        assert_eq!(parse_interval_ms("16.667"), Some(16.667));
+        assert_eq!(parse_interval_ms("native"), None);
     }
 }

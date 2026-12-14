@@ -315,6 +315,10 @@ pub fn run(
             .map(|(sites, frame_us_rva, default_fps)| {
                 (sites.as_slice(), *frame_us_rva, *default_fps)
             });
+        let console_native_output = match console {
+            Console::SeriesX => (3840, 2160),
+            Console::SeriesS => (1920, 1080),
+        };
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe {
             boxon_loader::resolution::apply_asked(
@@ -322,6 +326,7 @@ pub fn run(
                 image_size,
                 res_spec.as_ref(),
                 fr_arg,
+                console_native_output,
             );
         }
     }
