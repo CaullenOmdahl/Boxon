@@ -715,6 +715,10 @@ mod tests {
             system_package: true,
             developer: false,
         });
+        assert!(
+            !ids(&system).iter().any(|i| i == "system.sounds"),
+            "#382: no-op system.sounds toggle must remain absent (Rule 15)"
+        );
         let appearance = find(&system, "system.appearance");
         assert!(appearance.disabled && !appearance.disabled_reason.is_empty());
         let rollback = find(&system, "updates.rollback");

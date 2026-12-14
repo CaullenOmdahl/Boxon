@@ -104,8 +104,6 @@ pub struct GlobalConfig {
     /// Launcher shell (#339): `auto` (leanback when a gamepad drives and the window is a TV-sized
     /// fullscreen, else desktop), `desktop` or `leanback`. Normalized by [`normalize_shell_mode`].
     pub shell_mode: String,
-    /// Launcher UI sounds (#339).
-    pub ui_sounds: bool,
     /// Launcher UI controller haptics (#339).
     pub ui_haptics: bool,
     /// Launcher reduced motion (#339): no slide / scale animations.
@@ -222,7 +220,6 @@ impl Default for GlobalConfig {
             skipped_update_version: String::new(),
             telemetry_endpoint: String::new(),
             shell_mode: "auto".to_owned(),
-            ui_sounds: true,
             ui_haptics: true,
             reduced_motion: false,
             ui_nits: UI_NITS_DEFAULT,
@@ -1851,12 +1848,11 @@ mod tests {
         assert_eq!(
             (
                 d.shell_mode.as_str(),
-                d.ui_sounds,
                 d.ui_haptics,
                 d.reduced_motion,
                 d.ui_nits
             ),
-            ("auto", true, true, false, 203)
+            ("auto", true, false, 203)
         );
         assert_eq!(
             (
@@ -1869,6 +1865,8 @@ mod tests {
         assert!(d.skipped_update_version.is_empty());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("boxon-gui.toml");
+        // INVARIANT (#382): legacy `ui_sounds` key in pre-fix configs is ignored cleanly on load
+        // and omitted on re-save now that the no-op toggle is removed (Rule 15).
         std::fs::write(
             &path,
             "shell_mode = \"Leanback\"\nui_nits = 9000\nupdate_channel = \"nightly\"\n\
@@ -1879,9 +1877,14 @@ mod tests {
         assert_eq!(cfg.shell_mode, "leanback");
         assert_eq!(cfg.ui_nits, 400);
         assert_eq!(cfg.update_channel, "stable");
-        assert!(!cfg.ui_sounds && cfg.ui_haptics && cfg.reduced_motion);
+        assert!(cfg.ui_haptics && cfg.reduced_motion);
         assert_eq!(cfg.active_preset_id, "mine");
         save_global_config(&path, &cfg).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !saved.contains("ui_sounds"),
+            "legacy ui_sounds key must not be re-written: {saved}"
+        );
         assert_eq!(load_global_config(&path).unwrap(), cfg);
         for (raw, want) in [
             ("desktop", "desktop"),
