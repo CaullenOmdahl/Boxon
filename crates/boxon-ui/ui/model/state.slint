@@ -1,0 +1,105 @@
+// `AppState` (Desktop + Leanback) and `OverlayState` (in-game Quick Menu): the full Rust <-> Slint contract (#339).
+// `boxon-gui` writes every property and implements every callback; Slint never owns settings state.
+
+import { UiRoute, SheetKind, ShaderState, SettingItem, SettingSection, PresetItem, SaveItem, LibraryTitle } from "types.slint";
+import { ActionHint } from "../kit/hint_bar.slint";
+
+export global AppState {
+    in-out property <UiRoute> route: UiRoute.library;
+    in-out property <SheetKind> sheet: SheetKind.none;
+    in property <string> sheet-title;
+    in property <string> sheet-body;
+    in property <[SettingSection]> sheet-sections;
+    // Text entry shared by the import sheets (path) and diagnostics.
+    in-out property <string> input-text;
+
+    // Update banner (Library): visible when an update is ready / available.
+    in property <bool> update-visible: false;
+    in property <string> update-channel: "Stable";
+    in property <string> update-version;
+    in property <bool> update-reprep: false;
+    in property <bool> update-can-restart: true;
+
+    // Library hero plate
+    in property <string> hero-title;
+    in property <string> hero-preset;
+    in property <ShaderState> hero-shader: ShaderState.ready;
+    in property <float> hero-progress: 0.0;
+    in property <string> hero-fps-band;
+    in property <[LibraryTitle]> library-titles;
+    in property <string> library-folder;
+
+    // Tune view
+    in property <[PresetItem]> presets;
+    in property <bool> preset-modified: false;
+    in property <int> autotune-index: 0;
+    in property <bool> autotune-running: false;
+    in property <string> autotune-suggestion;
+    in property <[SettingSection]> tune-sections;
+
+    // System view
+    in property <[SettingSection]> system-sections;
+
+    // Saves sheet
+    in property <[SaveItem]> saves;
+
+    // Report a problem
+    in-out property <string> report-text;
+    in property <bool> report-attach: false;
+    in property <string> report-preview;
+
+    // Toast + splash + hint bar
+    in-out property <bool> toast-shown: false;
+    in property <string> toast-message;
+    in property <bool> toast-undoable: false;
+    in-out property <bool> splash-visible: false;
+    in property <[ActionHint]> hints;
+
+    // One activation / step / hold contract for pointer, keyboard and gamepad alike.
+    callback activate(string);
+    callback step(string, int);
+    callback hold-confirmed(string);
+    callback toggle-section(string);
+    callback route-changed(UiRoute);
+    callback sheet-changed(SheetKind);
+    callback toast-undo();
+    // Raw key forwarding: (key text, shift held) -> accepted. Mapped by `nav_input_from_key`.
+    callback key-pressed(string, bool) -> bool;
+    callback key-released(string);
+
+    public function navigate(r: UiRoute) {
+        self.route = r;
+        self.route-changed(r);
+    }
+
+    public function open-sheet(k: SheetKind) {
+        self.sheet = k;
+        self.sheet-changed(k);
+    }
+
+    public function close-sheet() {
+        self.sheet = SheetKind.none;
+        self.sheet-changed(SheetKind.none);
+    }
+}
+
+export global OverlayState {
+    in property <string> title: "Paused";
+    in property <[SettingItem]> items;
+    in property <[SaveItem]> saves;
+    in-out property <bool> report-open: false;
+    in-out property <string> report-text;
+    in property <bool> report-attach: false;
+    in property <string> report-preview;
+    in property <[ActionHint]> hints;
+
+    callback activate(string);
+    callback step(string, int);
+    callback hold-confirmed(string);
+    callback resume();
+    callback report-send();
+    callback report-save-file();
+    callback report-github();
+    callback key-pressed(string, bool) -> bool;
+    callback key-released(string);
+}

@@ -1,0 +1,62 @@
+// Bottom-left notched notification with an optional Undo action (#339).
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { Motion } from "../tokens/motion.slint";
+import { NotchedPlate } from "notched_plate.slint";
+import { BoxonButton, ButtonKind } from "button.slint";
+
+export component Toast inherits Rectangle {
+    in property <bool> shown: false;
+    in property <string> message;
+    in property <bool> has-undo: false;
+    callback undo();
+    callback dismissed();
+
+    width: Scale.u * 100;
+    height: Scale.u * 14;
+    opacity: root.shown ? 1.0 : 0.0;
+    visible: root.opacity > 0.0;
+    background: transparent;
+    animate opacity { duration: Motion.fade; }
+
+    Timer {
+        interval: 5s;
+        running: root.shown;
+        triggered => { root.dismissed(); }
+    }
+
+    NotchedPlate {
+        width: 100%;
+        height: 100%;
+        notch-left: true;
+        fill: Surface.raised;
+    }
+
+    HorizontalLayout {
+        padding-left: Scale.u * 5;
+        padding-right: Scale.u * 3;
+        padding-top: Scale.u * 2;
+        padding-bottom: Scale.u * 4;
+        spacing: Scale.u * 3;
+
+        Text {
+            text: root.message;
+            color: Surface.ink;
+            font-size: Scale.t-body;
+            font-weight: Scale.w-row;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            wrap: word-wrap;
+        }
+
+        if root.has-undo: BoxonButton {
+            label: "Undo";
+            kind: ButtonKind.quiet;
+            min-width: Scale.u * 16;
+            node-id: "toast.undo";
+            active: root.shown;
+            clicked => { root.undo(); }
+        }
+    }
+}

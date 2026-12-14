@@ -1,0 +1,28 @@
+// Reactive shell & presentation mode tokens (#339).
+
+export enum Shell {
+    desktop,
+    leanback,
+}
+
+export enum UiPromptStyle {
+    xbox,
+    playstation,
+    nintendo,
+}
+
+export global Mode {
+    in-out property <Shell> shell: Shell.desktop;
+    in-out property <bool> overlay: false;
+    in-out property <bool> keyboard-nav: false;
+    in-out property <bool> gamepad-nav: false;
+    in-out property <UiPromptStyle> prompt-style: UiPromptStyle.xbox;
+    in-out property <bool> nintendo-labels: false;
+    in-out property <bool> reduced-motion: false;
+    in-out property <bool> hdr: false;
+    in-out property <bool> light: false;
+
+    out property <bool> lean: shell == Shell.leanback;
+    // INVARIANT (#339): Leanback and In-Game Overlay are always dark.
+    out property <bool> dark: !light || lean || overlay;
+}

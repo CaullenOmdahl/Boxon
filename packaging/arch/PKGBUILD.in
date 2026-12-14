@@ -6,7 +6,7 @@ pkgdesc='Custom Xbox Series X|S Software Runtime & Vulkan Backend'
 arch=('x86_64')
 url='https://github.com/CaullenOmdahl/Boxon'
 license=('GPL-3.0-or-later')
-depends=('gtk3' 'webkit2gtk-4.1' 'libsoup3' 'dbus' 'vulkan-icd-loader')
+depends=('fontconfig' 'libxkbcommon' 'libglvnd' 'dbus' 'vulkan-icd-loader')
 optdepends=(
   'wine: run under the system Wine (not needed with Steam / UMU Proton)'
   'gamescope: microcompositor window isolation'

@@ -1,0 +1,29 @@
+// Typography and spatial scale tables for Desktop (2-ft) and Leanback (10-ft) (#339).
+
+import { Mode } from "mode.slint";
+
+export global Scale {
+    out property <string> f-ui: "Archivo";
+    out property <string> f-mono: "JetBrains Mono";
+    out property <float> k: Mode.lean ? 1.75 : 1.0;
+    out property <length> u: 4px * k;
+    out property <length> seam: Mode.lean ? 4px : 2px;
+    out property <length> lid: Mode.lean ? 6px : 3px;
+    out property <length> notch: 2 * u;
+    out property <length> row: Mode.lean ? 72px : 40px;
+    out property <length> hit-min: Mode.lean ? 64px : 28px;
+    out property <length> safe-x: Mode.lean ? 96px : 24px;
+    out property <length> safe-y: Mode.lean ? 54px : 20px;
+
+    out property <length> t-label: Mode.lean ? 18px : 11px;
+    out property <length> t-caption: Mode.lean ? 20px : 12px;
+    out property <length> t-body: Mode.lean ? 26px : 14px;
+    out property <length> t-row: Mode.lean ? 28px : 15px;
+    out property <length> t-title: Mode.lean ? 34px : 20px;
+    out property <length> t-display: Mode.lean ? 48px : 30px;
+    out property <length> t-num: Mode.lean ? 24px : 13px;
+
+    out property <int> w-body: Mode.lean || Mode.overlay ? 500 : 400;
+    out property <int> w-row: Mode.lean ? 600 : 500;
+    out property <int> w-label: Mode.lean ? 650 : 600;
+}

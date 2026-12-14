@@ -145,7 +145,7 @@ Download the package for your distro from the GitHub Releases page: `.pkg.tar.zs
 - `/usr/bin/{boxon,boxon-gui,boxon-bench,boxon-save-tool}`
 - `/usr/lib/boxon/{boxon-release.exe,libvkback_unix.so,libboxon_input_unix.so,vk-store,translate-dir,rect-gs,dxil-probe,libdxil-spirv-c-shared.so.2}` (plus a bundled `libSDL3.so.0` when the build host had one) and the Wine builtin unixlib stub (`/usr/lib/boxon/wine/`)
 
-The GTK 3, webkit2gtk-4.1, libsoup 3 and Vulkan loader libraries come from your distro (package dependencies; the AppImage uses the host's). Launch **`boxon-gui`**, point it at your user-supplied D3D12.X executable, pick a console profile (`Series S`, `Series X`, or `Custom`), and click **Launch**.
+Fontconfig, XKB (`libxkbcommon`), EGL (`libglvnd`), D-Bus, and Vulkan loader libraries come from your distro (package dependencies; the AppImage uses the host's). Launch **`boxon-gui`** (or pass `--leanback` for a 10-foot TV/controller shell), point it at your user-supplied D3D12.X executable, pick a preset (`Series S`, `Series X`, or `Custom`) or run **Auto-Tune**, and click **Continue**.
 
 ### Option B — Build & Run from Source
 

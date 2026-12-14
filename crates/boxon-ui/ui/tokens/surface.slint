@@ -1,0 +1,32 @@
+// Surface, elevation, and HDR/SDR overlay compositing tokens (#339).
+
+import { Mode } from "mode.slint";
+import { Palette } from "palette.slint";
+
+export global Surface {
+    out property <color> ground: Mode.dark ? Palette.d-ground : Palette.l-ground;
+    out property <color> well: Mode.dark ? Palette.d-well : Palette.l-well;
+    out property <color> plate: Mode.overlay
+        ? Palette.d-plate.with-alpha(Mode.hdr ? 0.97 : 0.94)
+        : (Mode.dark ? Palette.d-plate : Palette.l-plate);
+    out property <color> raised: Mode.dark ? Palette.d-raised : Palette.l-plate;
+    out property <color> edge: Mode.dark ? Palette.d-edge : Palette.l-edge;
+    out property <color> ink: Mode.dark ? Palette.d-ink : Palette.l-ink;
+    out property <color> muted: Mode.overlay
+        ? Palette.d-muted-hi
+        : (Mode.dark ? Palette.d-muted : Palette.l-muted);
+
+    out property <color> signal: Palette.signal;
+    out property <color> on-signal: Palette.on-signal;
+    // Dark ink for text on solid silver / status fills (never amber).
+    out property <color> on-solid: Palette.d-ground;
+    out property <color> lid-focus: Palette.signal;
+    out property <color> lid-selected: Palette.cube-left;
+    out property <color> structure: Palette.cube-right;
+    out property <color> ok: Palette.ok;
+    out property <color> fault: Palette.fault;
+
+    // Read by vkback present pass when Mode.overlay is active.
+    out property <float> game-dim: Mode.hdr ? 0.25 : 0.40;
+    in-out property <float> ui-nits: 203.0;
+}

@@ -1,0 +1,41 @@
+// Two-cell square track in a well with a square knob; silver top cap when checked (#339).
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { Motion } from "../tokens/motion.slint";
+
+export component Toggle inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> disabled: false;
+    callback toggled();
+
+    width: Scale.u * 13;
+    height: Scale.u * 6.5;
+    background: Surface.well;
+    border-width: 1px;
+    border-color: Surface.edge;
+
+    // Silver top cap marks the checked state (never amber)
+    Rectangle {
+        visible: root.checked;
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: Scale.lid;
+        background: Surface.lid-selected;
+    }
+
+    Rectangle {
+        width: parent.height - Scale.u * 2;
+        height: self.width;
+        y: Scale.u;
+        x: root.checked ? parent.width - self.width - Scale.u : Scale.u;
+        background: root.checked ? Surface.ink : Surface.structure;
+        animate x { duration: Motion.move; }
+    }
+
+    TouchArea {
+        enabled: !root.disabled;
+        clicked => { root.toggled(); }
+    }
+}

@@ -46,9 +46,12 @@ pub struct GlobalConfig {
     pub use_gamescope: bool,
     pub window_mode: String,
     pub launch_mode: String,
-    #[serde(deserialize_with = "deserialize_upscaler")]
-    pub upscaler: String,
-    pub render_scale_auto: bool,
+    /// Unified present-scaling filter (#339, replaces the old `upscaler` + `present_filter` pair):
+    /// `scale` (Linear Area / Catmull-Rom, the console-native filter the Series S/X profiles lock),
+    /// `spatial` (Catmull-Rom + RCAS sharpening) or `blit` (Bilinear Blit). Unknown values read as
+    /// `scale`. Legacy `upscaler` / `present_filter` keys are migrated by [`GlobalConfig::migrate`].
+    #[serde(deserialize_with = "deserialize_scaling_filter")]
+    pub scaling_filter: String,
     pub mip_drop: u8,
     /// Texture streaming budget in MiB; `0` is `auto` (sized from the card's VRAM tier by
     /// `vkback`, #272). `auto` is accepted in the TOML as well as `0`.
@@ -58,6 +61,8 @@ pub struct GlobalConfig {
     pub rt_enabled: bool,
     /// Variable Rate Shading (#214): `native` (the title's own rates) or `off` (forced 1x1). Series profiles lock `native`.
     pub vrs_mode: String,
+    /// Closed-loop Dynamic Profile governor (#211): `off`, `30`, `45`, or `60` (Target FPS). Series profiles lock `off`.
+    pub dynamic_profile: String,
     /// `LOD Dither Fades (Quad Mask)`: the title's 2x2 quad sample masks (`OMSetSampleMaskX`, #215)
     /// apply. On is the console's behaviour and what the locked Series S/X profiles require;
     /// Custom may turn it off. Written to `overlay.conf` and `VKB_QUAD_SAMPLE_FADES`.
@@ -78,10 +83,6 @@ pub struct GlobalConfig {
     /// require) or output silence, a dry mix (`false`, Custom only). Exported as
     /// `BOXON_XDSP=on|bypass`, read by `boxon-hle::modules::dsp` when the title connects.
     pub xdsp_reverb: bool,
-    /// Present scaling filter (#216): `scale` (linear-light area / Catmull-Rom, the console-authentic
-    /// default the Series S/X profiles lock) or `blit` (bilinear). Written to `overlay.conf`
-    /// `present_filter`, read by vkback at every present (also settable live from F10, Renderer).
-    pub present_filter: String,
     /// Dynamic range (#217): `auto` (HDR10 when the display offers it: what Series S / X lock),
     /// `hdr10` (HDR10 (ST.2084 PQ) whenever the display offers it, refused otherwise) or `sdr` (Force
     /// SDR; PortWatch). Exported as `BOXON_HDR` and written to `overlay.conf` `hdr_mode`.
@@ -95,10 +96,46 @@ pub struct GlobalConfig {
     pub rumble_gain_db: f32,
     /// Whether `boxon-gui` automatically checks GitHub Releases for newer versions on startup (#318).
     pub auto_check_updates: bool,
-    /// Release tag skipped by the user (empty when none; `#318`).
+    /// Release tag skipped by the user (empty when none; `#318`). Host-local: never part of a
+    /// portable preset.
     pub skipped_update_version: String,
     /// Optional override URL for telemetry report submission; empty uses the built-in endpoint (#318).
     pub telemetry_endpoint: String,
+    /// Launcher shell (#339): `auto` (leanback when a gamepad drives and the window is a TV-sized
+    /// fullscreen, else desktop), `desktop` or `leanback`. Normalized by [`normalize_shell_mode`].
+    pub shell_mode: String,
+    /// Launcher UI sounds (#339).
+    pub ui_sounds: bool,
+    /// Launcher UI controller haptics (#339).
+    pub ui_haptics: bool,
+    /// Launcher reduced motion (#339): no slide / scale animations.
+    pub reduced_motion: bool,
+    /// UI white level in nits on an HDR display (#339), `80..=400`; `203` is the SDR reference white.
+    pub ui_nits: u32,
+    /// Update channel (#339): `stable` or `beta`. Normalized by [`normalize_update_channel`].
+    pub update_channel: String,
+    /// Id of the preset last applied (#339, `presets.rs`): `series-s`, `series-x` or a user slug.
+    /// Informational: the preset in force is whichever one matches the live tuning fields.
+    pub active_preset_id: String,
+    /// Legacy `upscaler` key of pre-#339 files, read once by [`GlobalConfig::migrate`] and never
+    /// written (always `None` after a load). Not a setting.
+    #[serde(
+        rename = "upscaler",
+        default,
+        deserialize_with = "deserialize_legacy_text",
+        skip_serializing
+    )]
+    #[doc(hidden)]
+    pub legacy_upscaler: Option<String>,
+    /// Legacy `present_filter` key of pre-#339 files; see [`GlobalConfig::legacy_upscaler`].
+    #[serde(
+        rename = "present_filter",
+        default,
+        deserialize_with = "deserialize_legacy_text",
+        skip_serializing
+    )]
+    #[doc(hidden)]
+    pub legacy_present_filter: Option<String>,
     /// Keyboard layout (`auto`, `qwerty`, `azerty`, `qwertz`, #274): picks the
     /// keycap labels and which physical keys the *mnemonic* defaults (X, Y, left
     /// trigger) use; the positional defaults (WASD, IJKL, ...) and everything
@@ -122,6 +159,19 @@ pub struct GlobalConfig {
 /// setting (fixed 203 nits, `hdr::SDR_REFERENCE_WHITE_NITS`); a `hdr_paper_white_nits` key left in an
 /// older `boxon-gui.toml` is ignored on load (serde skips unknown fields) and dropped at the next save.
 pub const HDR_PEAK_NITS_DEFAULT: u32 = 1000;
+
+/// Default launcher UI white level (#339): the SDR reference white, matching vkback
+/// `hdr::SDR_REFERENCE_WHITE_NITS`.
+pub const UI_NITS_DEFAULT: u32 = 203;
+
+/// Internal render scale the locked Series S/X profiles require: the title's FSR Quality mode
+/// (1.5x upscale = 0.67 internal).
+pub const LOCKED_RENDER_SCALE: f32 = 0.67;
+
+/// The locked console profiles and the external output mode each one requires. Single source of
+/// truth for [`locked_profile`], [`canonical_profile_summary`] and
+/// [`GlobalConfig::apply_locked_profile`].
+const LOCKED_PROFILES: [(&str, &str); 2] = [("series-s", "1920x1080"), ("series-x", "3840x2160")];
 
 impl Default for GlobalConfig {
     fn default() -> Self {
@@ -154,24 +204,32 @@ impl Default for GlobalConfig {
             use_gamescope: false,
             window_mode: "borderless".to_owned(),
             launch_mode: "normal".to_owned(),
-            upscaler: "auto".to_owned(),
-            render_scale_auto: false,
+            scaling_filter: "scale".to_owned(),
             mip_drop: 0,
             streaming_budget_mb: 0,
             shadow_scale: "native".to_owned(),
             rt_enabled: true,
             vrs_mode: "native".to_owned(),
+            dynamic_profile: "off".to_owned(),
             quad_sample_fades: true,
             trigger_haptics: "medium".to_owned(),
             controller_lightbar: "dynamic".to_owned(),
             xdsp_reverb: true,
-            present_filter: "scale".to_owned(),
             hdr_mode: "auto".to_owned(),
             hdr_peak_nits: HDR_PEAK_NITS_DEFAULT,
             rumble_gain_db: 0.0,
             auto_check_updates: true,
             skipped_update_version: String::new(),
             telemetry_endpoint: String::new(),
+            shell_mode: "auto".to_owned(),
+            ui_sounds: true,
+            ui_haptics: true,
+            reduced_motion: false,
+            ui_nits: UI_NITS_DEFAULT,
+            update_channel: "stable".to_owned(),
+            active_preset_id: "series-s".to_owned(),
+            legacy_upscaler: None,
+            legacy_present_filter: None,
             key_layout: "auto".to_owned(),
             key_bindings: Overrides::new(),
             controller: ControllerSettings::default(),
@@ -201,6 +259,72 @@ impl GlobalConfig {
         self.migrate_key_bindings();
         self.controller = self.controller.normalized();
         self.rumble_gain_db = normalize_rumble_gain(self.rumble_gain_db);
+        self.migrate_scaling_filter();
+        self.shell_mode = normalize_shell_mode(&self.shell_mode).to_owned();
+        self.update_channel = normalize_update_channel(&self.update_channel).to_owned();
+        self.ui_nits = normalize_ui_nits(self.ui_nits);
+        self.dynamic_profile = normalize_dynamic_profile(&self.dynamic_profile).to_owned();
+    }
+
+    /// Folds the legacy `upscaler` / `present_filter` keys (read into [`Self::legacy_upscaler`] /
+    /// [`Self::legacy_present_filter`]) into `scaling_filter` and clears them. Idempotent.
+    ///
+    /// INVARIANT (#339): an explicit non-default `scaling_filter` always wins over legacy keys, so
+    /// a file saved by this version (which never writes the legacy keys) is never rewritten by a
+    /// stale key.
+    pub fn migrate_scaling_filter(&mut self) {
+        self.scaling_filter = self.resolved_scaling_filter().to_owned();
+        self.legacy_upscaler = None;
+        self.legacy_present_filter = None;
+    }
+
+    /// The canonical scaling filter (`scale`, `spatial`, `blit`) this configuration means, folding
+    /// in legacy keys that [`Self::migrate`] has not consumed yet (a config built by
+    /// `toml::from_str` rather than [`load_global_config`]).
+    pub fn resolved_scaling_filter(&self) -> &'static str {
+        let own = normalize_scaling_filter(&self.scaling_filter);
+        if own != "scale"
+            || (self.legacy_upscaler.is_none() && self.legacy_present_filter.is_none())
+        {
+            return own;
+        }
+        migrate_legacy_scaling_filter(
+            self.legacy_upscaler.as_deref(),
+            self.legacy_present_filter.as_deref(),
+        )
+    }
+
+    /// Sets every tuning field a locked console profile fixes (`series-s` / `series-x`), leaving
+    /// host-local paths, GPU choice and launcher preferences alone. Returns `false` (and changes
+    /// nothing) for any other id. The result satisfies [`Self::locked_profile`].
+    pub fn apply_locked_profile(&mut self, profile: &str) -> bool {
+        let Some(&(id, output)) = LOCKED_PROFILES.iter().find(|(id, _)| *id == profile.trim())
+        else {
+            return false;
+        };
+        self.console_profile = id.to_owned();
+        self.output_resolution = output.to_owned();
+        self.render_scale = LOCKED_RENDER_SCALE;
+        self.fps_title_native = true;
+        self.present_mode = "mailbox".to_owned();
+        self.shadow_scale = "native".to_owned();
+        self.mip_drop = 0;
+        self.streaming_budget_mb = 0;
+        self.sharpen = 0.0;
+        self.aniso = "off".to_owned();
+        self.scaling_filter = "scale".to_owned();
+        self.legacy_upscaler = None;
+        self.legacy_present_filter = None;
+        self.rt_enabled = true;
+        self.vrs_mode = "native".to_owned();
+        self.dynamic_profile = "off".to_owned();
+        self.quad_sample_fades = true;
+        self.trigger_haptics = "medium".to_owned();
+        self.controller_lightbar = "dynamic".to_owned();
+        self.xdsp_reverb = true;
+        self.hdr_mode = "auto".to_owned();
+        self.hdr_peak_nits = HDR_PEAK_NITS_DEFAULT;
+        true
     }
 
     /// Rewrites `key_bindings` as plain scancodes, resolving legacy label-based
@@ -224,10 +348,12 @@ impl GlobalConfig {
     /// no present sharpening or forced anisotropy, and native mips/shadows. Any
     /// tuning knob moved from those values means the user is in Custom.
     pub fn locked_profile(&self) -> Option<&'static str> {
+        if normalize_dynamic_profile(&self.dynamic_profile) != "off" {
+            return None;
+        }
         locked_profile(
             &self.console_profile,
             self.rt_enabled,
-            self.render_scale_auto,
             self.render_scale,
             self.fps_title_native,
             &self.present_mode,
@@ -236,13 +362,12 @@ impl GlobalConfig {
             self.streaming_budget_mb,
             self.sharpen,
             &self.aniso,
-            &self.upscaler,
+            self.resolved_scaling_filter(),
             &self.output_resolution,
             &self.vrs_mode,
             self.quad_sample_fades,
             controller_native(&self.trigger_haptics, &self.controller_lightbar),
             self.xdsp_reverb,
-            &self.present_filter,
             HdrChoice::of(&self.hdr_mode, self.hdr_peak_nits),
         )
     }
@@ -255,7 +380,11 @@ impl GlobalConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TitleOverrideConfig {
-    #[serde(default, deserialize_with = "deserialize_ignored_backend", skip_serializing)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_ignored_backend",
+        skip_serializing
+    )]
     pub backend: Option<String>,
     pub console_profile: Option<String>,
     pub render_scale: Option<f32>,
@@ -287,8 +416,9 @@ pub struct EffectiveConfig {
     pub use_gamescope: bool,
     pub window_mode: String,
     pub launch_mode: String,
-    pub upscaler: String,
-    pub render_scale_auto: bool,
+    /// Global-only (no per-title override): the unified present scaling filter (#339):
+    /// `scale`, `spatial` or `blit`, normalized.
+    pub scaling_filter: String,
     /// Global-only (no per-title override): present sharpening and anisotropy.
     pub sharpen: f32,
     pub aniso: String,
@@ -297,6 +427,8 @@ pub struct EffectiveConfig {
     pub shadow_scale: String,
     pub rt_enabled: bool,
     pub vrs_mode: String,
+    /// Global-only (no per-title override): closed-loop Dynamic Profile governor (#211).
+    pub dynamic_profile: String,
     /// Global-only (no per-title override): the 2x2 quad sample fades (#215).
     pub quad_sample_fades: bool,
     /// Global-only (no per-title override): controller trigger haptics and lightbar (#222).
@@ -304,8 +436,6 @@ pub struct EffectiveConfig {
     pub controller_lightbar: String,
     /// Global-only (no per-title override): the audio DSP's convolution reverb (#219).
     pub xdsp_reverb: bool,
-    /// Global-only (no per-title override): the present scaling filter (#216).
-    pub present_filter: String,
     /// Global-only: `BOXON_KEY_BINDINGS` for the run (#274), empty for the defaults.
     pub key_bindings_env: String,
     /// Global-only: the controller variables for the run (#284, `ControllerSettings::to_env`).
@@ -327,11 +457,6 @@ impl EffectiveConfig {
     /// Always normalizes `backend` to `"vulkan"`.
     pub fn resolve(global: &GlobalConfig, per_title: Option<&TitleOverrideConfig>) -> Self {
         let ov = per_title.cloned().unwrap_or_default();
-        let render_scale_auto = if ov.render_scale.is_some() {
-            false
-        } else {
-            global.render_scale_auto
-        };
         let fps_title_native = if ov.fps_limit.is_some() {
             ov.fps_title_native.unwrap_or(false)
         } else {
@@ -343,7 +468,10 @@ impl EffectiveConfig {
                 .console_profile
                 .unwrap_or_else(|| global.console_profile.clone()),
             gpu_selector: global.gpu_selector.clone(),
-            render_scale: ov.render_scale.unwrap_or(global.render_scale).clamp(0.5, 1.0),
+            render_scale: ov
+                .render_scale
+                .unwrap_or(global.render_scale)
+                .clamp(0.5, 1.0),
             fps_limit: ov.fps_limit.unwrap_or(global.fps_limit),
             fps_title_native,
             cache_dir: ov.cache_dir.unwrap_or_else(|| global.cache_dir.clone()),
@@ -357,8 +485,7 @@ impl EffectiveConfig {
             use_gamescope: global.use_gamescope,
             window_mode: global.window_mode.clone(),
             launch_mode: global.launch_mode.clone(),
-            upscaler: normalize_upscaler(&global.upscaler),
-            render_scale_auto,
+            scaling_filter: global.resolved_scaling_filter().to_owned(),
             sharpen: global.sharpen,
             aniso: global.aniso.clone(),
             mip_drop: global.mip_drop.min(2),
@@ -366,12 +493,12 @@ impl EffectiveConfig {
             shadow_scale: global.shadow_scale.clone(),
             rt_enabled: global.rt_enabled,
             vrs_mode: normalize_vrs_mode(&global.vrs_mode).to_owned(),
+            dynamic_profile: normalize_dynamic_profile(&global.dynamic_profile).to_owned(),
             quad_sample_fades: global.quad_sample_fades,
             trigger_haptics: normalize_trigger_haptics(&global.trigger_haptics).to_owned(),
             controller_lightbar: normalize_controller_lightbar(&global.controller_lightbar)
                 .to_owned(),
             xdsp_reverb: global.xdsp_reverb,
-            present_filter: normalize_present_filter(&global.present_filter).to_owned(),
             key_bindings_env: global.key_bindings_env(),
             controller_env: global.controller.to_env(),
             rumble_gain_db: normalize_rumble_gain(global.rumble_gain_db),
@@ -386,10 +513,12 @@ impl EffectiveConfig {
 impl EffectiveConfig {
     /// The locked console profile this configuration represents, or `None` for Custom.
     pub fn locked_profile(&self) -> Option<&'static str> {
+        if normalize_dynamic_profile(&self.dynamic_profile) != "off" {
+            return None;
+        }
         locked_profile(
             &self.console_profile,
             self.rt_enabled,
-            self.render_scale_auto,
             self.render_scale,
             self.fps_title_native,
             &self.present_mode,
@@ -398,13 +527,12 @@ impl EffectiveConfig {
             self.streaming_budget_mb,
             self.sharpen,
             &self.aniso,
-            &self.upscaler,
+            &self.scaling_filter,
             &self.output_resolution,
             &self.vrs_mode,
             self.quad_sample_fades,
             controller_native(&self.trigger_haptics, &self.controller_lightbar),
             self.xdsp_reverb,
-            &self.present_filter,
             HdrChoice::of(&self.hdr_mode, self.hdr_peak_nits),
         )
     }
@@ -421,19 +549,20 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
     out.backend = default_vulkan_backend();
     out.console_profile = eff.console_profile.clone();
     out.render_scale = eff.render_scale;
-    out.render_scale_auto = eff.render_scale_auto;
     out.fps_limit = eff.fps_limit;
     out.fps_title_native = eff.fps_title_native;
     out.cache_dir = eff.cache_dir.clone();
     out.data_dir = eff.data_dir.clone();
     out.extra_args = eff.extra_args.clone();
-    out.upscaler = eff.upscaler.clone();
+    out.scaling_filter = eff.scaling_filter.clone();
+    out.legacy_upscaler = None;
+    out.legacy_present_filter = None;
     out.mip_drop = eff.mip_drop;
     out.streaming_budget_mb = eff.streaming_budget_mb;
     out.vrs_mode = eff.vrs_mode.clone();
+    out.dynamic_profile = eff.dynamic_profile.clone();
     out.trigger_haptics = eff.trigger_haptics.clone();
     out.controller_lightbar = eff.controller_lightbar.clone();
-    out.present_filter = eff.present_filter.clone();
     out.hdr_mode = eff.hdr_mode.clone();
     out.hdr_peak_nits = eff.hdr_peak_nits;
     if eff.launch_mode.eq_ignore_ascii_case("diagnostic") {
@@ -443,14 +572,10 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
     {
         out.console_profile = "series-x".to_owned();
         out.output_resolution = "3840x2160".to_owned();
-        out.render_scale = 0.67;
-        out.render_scale_auto = false;
+        out.render_scale = LOCKED_RENDER_SCALE;
         out.present_mode = "immediate".to_owned();
-        out.upscaler = if eff.upscaler.eq_ignore_ascii_case("fsr") {
-            "fsr".to_owned()
-        } else {
-            "auto".to_owned()
-        };
+        // ... and the console's own present scaling (#216, #339).
+        out.scaling_filter = "scale".to_owned();
         out.sharpen = 0.0;
         out.aniso = "off".to_owned();
         out.mip_drop = 0;
@@ -459,12 +584,12 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
         out.rt_enabled = eff.launch_mode.eq_ignore_ascii_case("portwatch_rt_on");
         // PortWatch measures the console's own shading (#214): VRS stays native.
         out.vrs_mode = "native".to_owned();
+        // INVARIANT (#211): Dynamic Profile governor is force-disabled in PortWatch runs.
+        out.dynamic_profile = "off".to_owned();
         out.quad_sample_fades = true;
         out.trigger_haptics = "medium".to_owned();
         out.controller_lightbar = "dynamic".to_owned();
         out.xdsp_reverb = true;
-        // ... and the console's own present scaling (#216).
-        out.present_filter = "scale".to_owned();
         // INVARIANT (#217): PortWatch captures stay deterministic 8-bit sRGB on every host.
         out.hdr_mode = "sdr".to_owned();
         // INVARIANT (#218): PortWatch benchmark runs execute uncapped (`fps_limit = 0`) so guest
@@ -512,13 +637,54 @@ impl<'a> HdrChoice<'a> {
     }
 }
 
-/// Returns the canonical present filter id (`scale`, `blit`); unknown values become `scale`.
-pub fn normalize_present_filter(raw: &str) -> &'static str {
-    if raw.trim().eq_ignore_ascii_case("blit") {
-        "blit"
-    } else {
-        "scale"
+/// Returns the canonical scaling filter id (`scale`, `spatial`, `blit`); unknown values (including
+/// the retired `fsr`) become `scale`, the console-native filter. `bilinear` reads as `blit`.
+pub fn normalize_scaling_filter(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "spatial" => "spatial",
+        "blit" | "bilinear" => "blit",
+        _ => "scale",
     }
+}
+
+/// Maps the pre-#339 `upscaler` / `present_filter` pair to the unified `scaling_filter`:
+/// `upscaler = spatial` -> `spatial`; `upscaler = bilinear` or `present_filter = blit` -> `blit`;
+/// everything else (`auto`, the retired `fsr`, missing) -> `scale`.
+pub fn migrate_legacy_scaling_filter(
+    upscaler: Option<&str>,
+    present_filter: Option<&str>,
+) -> &'static str {
+    let up = upscaler.map(|u| u.trim().to_ascii_lowercase());
+    let pf = present_filter.map(|p| p.trim().to_ascii_lowercase());
+    match (up.as_deref(), pf.as_deref()) {
+        (Some("spatial"), _) => "spatial",
+        (Some("bilinear" | "blit"), _) | (_, Some("blit" | "bilinear")) => "blit",
+        _ => "scale",
+    }
+}
+
+/// Returns the canonical launcher shell mode (`auto`, `desktop`, `leanback`); unknown values become
+/// `auto`.
+pub fn normalize_shell_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "desktop" => "desktop",
+        "leanback" => "leanback",
+        _ => "auto",
+    }
+}
+
+/// Returns the canonical update channel (`stable`, `beta`); unknown values become `stable`.
+pub fn normalize_update_channel(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case("beta") {
+        "beta"
+    } else {
+        "stable"
+    }
+}
+
+/// Clamps the launcher UI white level to `80..=400` nits.
+pub fn normalize_ui_nits(v: u32) -> u32 {
+    v.clamp(80, 400)
 }
 
 /// Returns the canonical VRS mode id (`native`, `off`); unknown values become `native`.
@@ -527,6 +693,16 @@ pub fn normalize_vrs_mode(raw: &str) -> &'static str {
         "off"
     } else {
         "native"
+    }
+}
+
+/// Returns the canonical closed-loop Dynamic Profile governor mode (`off`, `30`, `45`, `60`).
+pub fn normalize_dynamic_profile(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "30" => "30",
+        "45" => "45",
+        "60" | "on" | "true" | "1" => "60",
+        _ => "off",
     }
 }
 
@@ -571,15 +747,18 @@ pub fn controller_native(trigger_haptics: &str, controller_lightbar: &str) -> bo
         && normalize_controller_lightbar(controller_lightbar) == "dynamic"
 }
 
-/// Returns the canonical upscaler id (`auto`, `fsr`, `spatial`, `bilinear`); unknown values become `auto`.
-pub fn normalize_upscaler(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "fsr" => "fsr",
-        "spatial" => "spatial",
-        "bilinear" => "bilinear",
-        _ => "auto",
-    }
-    .to_owned()
+/// Human-readable summary of a locked console profile, derived from the same invariants
+/// [`locked_profile`] checks (output mode, [`LOCKED_RENDER_SCALE`], title-native pacing, RT on,
+/// HDR10 auto at [`HDR_PEAK_NITS_DEFAULT`], mailbox present). `None` for anything that is not a
+/// locked profile (`custom`, unknown ids).
+pub fn canonical_profile_summary(profile: &str) -> Option<String> {
+    let (_, output) = LOCKED_PROFILES
+        .iter()
+        .find(|(id, _)| *id == profile.trim())?;
+    Some(format!(
+        "{output} · {LOCKED_RENDER_SCALE:.2}× scale · Title Native pacing · RT On · \
+         HDR10 Auto ({HDR_PEAK_NITS_DEFAULT} nits) · Mailbox"
+    ))
 }
 
 /// Largest explicit `streaming_budget_mb` (mirrors `vkback::streambudget::MAX_EXPLICIT_MB`).
@@ -592,11 +771,15 @@ fn parse_streaming_budget_mb(v: &str) -> Option<u32> {
     if v.eq_ignore_ascii_case("auto") {
         Some(0)
     } else {
-        v.parse::<u32>().ok().map(|mb| mb.min(MAX_STREAMING_BUDGET_MB))
+        v.parse::<u32>()
+            .ok()
+            .map(|mb| mb.min(MAX_STREAMING_BUDGET_MB))
     }
 }
 
-fn deserialize_streaming_budget_mb<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+pub(crate) fn deserialize_streaming_budget_mb<'de, D>(
+    deserializer: D,
+) -> std::result::Result<u32, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -607,8 +790,9 @@ where
         Text(String),
     }
     match Repr::deserialize(deserializer)? {
-        Repr::Num(n) => Ok(u32::try_from(n.clamp(0, i64::from(MAX_STREAMING_BUDGET_MB)))
-            .unwrap_or(0)),
+        Repr::Num(n) => {
+            Ok(u32::try_from(n.clamp(0, i64::from(MAX_STREAMING_BUDGET_MB))).unwrap_or(0))
+        }
         Repr::Text(t) => parse_streaming_budget_mb(&t).ok_or_else(|| {
             serde::de::Error::custom(format!(
                 "streaming_budget_mb must be `auto` or a number of MiB, got `{t}`"
@@ -617,12 +801,30 @@ where
     }
 }
 
-fn deserialize_upscaler<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+fn deserialize_scaling_filter<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let raw = Option::<String>::deserialize(deserializer)?;
-    Ok(normalize_upscaler(raw.as_deref().unwrap_or("auto")))
+    Ok(normalize_scaling_filter(raw.as_deref().unwrap_or("scale")).to_owned())
+}
+
+/// Reads a retired string key (`upscaler`, `present_filter`) without ever failing the whole file:
+/// anything that is not a string is ignored.
+fn deserialize_legacy_text<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Legacy {
+        Text(String),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Legacy::deserialize(deserializer)? {
+        Legacy::Text(text) => Some(text),
+        Legacy::Other(_) => None,
+    })
 }
 
 /// Reads `[key_bindings]` without ever failing the whole file (#274).
@@ -890,7 +1092,7 @@ fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_text_atomic(path, &text)
 }
 
-fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -912,7 +1114,6 @@ fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
 pub fn locked_profile(
     console: &str,
     rt_enabled: bool,
-    render_scale_auto: bool,
     render_scale: f32,
     fps_title_native: bool,
     present_mode: &str,
@@ -921,13 +1122,12 @@ pub fn locked_profile(
     streaming_budget_mb: u32,
     sharpen: f32,
     aniso: &str,
-    upscaler: &str,
+    scaling_filter: &str,
     output_resolution: &str,
     vrs_mode: &str,
     quad_sample_fades: bool,
     controller_native: bool,
     xdsp_reverb: bool,
-    present_filter: &str,
     hdr: HdrChoice<'_>,
 ) -> Option<&'static str> {
     let native = rt_enabled
@@ -935,7 +1135,7 @@ pub fn locked_profile(
         && controller_native
         && hdr.native()
         && xdsp_reverb
-        && normalize_present_filter(present_filter) == "scale"
+        && normalize_scaling_filter(scaling_filter) == "scale"
         && fps_title_native
         && present_mode.trim().eq_ignore_ascii_case("mailbox")
         && shadow_scale.trim().eq_ignore_ascii_case("native")
@@ -943,7 +1143,6 @@ pub fn locked_profile(
         && streaming_budget_mb == 0
         && sharpen <= 0.05
         && aniso.trim().eq_ignore_ascii_case("off")
-        && upscaler.trim().eq_ignore_ascii_case("auto")
         && normalize_vrs_mode(vrs_mode) == "native";
     if !native {
         return None;
@@ -952,12 +1151,12 @@ pub fn locked_profile(
     // FSR DLL measures Quality as a 1.5x upscale (0.67 internal): 1280x720 ->
     // 1920x1080 on Series S, 2560x1440 -> 3840x2160 on Series X. The `max`
     // preset (4K internal) is a benchmark, not the console's native mode.
-    let quality = !render_scale_auto && (render_scale - 0.67).abs() <= 0.015;
-    match (console.trim(), output_resolution.trim()) {
-        ("series-s", "1920x1080") if quality => Some("series-s"),
-        ("series-x", "3840x2160") if quality => Some("series-x"),
-        _ => None,
-    }
+    let quality = (render_scale - LOCKED_RENDER_SCALE).abs() <= 0.015;
+    LOCKED_PROFILES
+        .iter()
+        .find(|(id, output)| *id == console.trim() && *output == output_resolution.trim())
+        .filter(|_| quality)
+        .map(|(id, _)| *id)
 }
 
 /// Atomically writes `<config_dir>/overlay.conf` in the `vkback` overlay format.
@@ -1005,11 +1204,7 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
         cfg.fps_limit.to_string()
     };
     let profile_mode = cfg.locked_profile().unwrap_or("custom");
-    let scale = if cfg.render_scale_auto {
-        "auto".to_owned()
-    } else {
-        format!("{:.2}", cfg.render_scale.clamp(0.5, 1.0))
-    };
+    let scale = format!("{:.2}", cfg.render_scale.clamp(0.5, 1.0));
     let mip_drop = cfg.mip_drop.min(2);
     let streaming_budget_mb = match cfg.streaming_budget_mb.min(16384) {
         0 => "auto".to_owned(),
@@ -1023,9 +1218,25 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
     let rt_enabled = if cfg.rt_enabled { "true" } else { "false" };
     let vrs_mode = normalize_vrs_mode(&cfg.vrs_mode);
     let quad_sample_fades = if cfg.quad_sample_fades { "on" } else { "off" };
-    let present_filter = normalize_present_filter(&cfg.present_filter);
+    // INVARIANT (#339): vkback only reads `present_filter` (`scale` | `blit`) from `overlay.conf`;
+    // `spatial` (Catmull-Rom + RCAS) is the `scale` present plus the `VKB_UPSCALER` env the
+    // launcher exports, so it is written as `scale`.
+    let present_filter = if cfg.resolved_scaling_filter() == "blit" {
+        "blit"
+    } else {
+        "scale"
+    };
     let hdr_mode = normalize_hdr_mode(&cfg.hdr_mode);
     let hdr_peak_nits = normalize_hdr_peak_nits(cfg.hdr_peak_nits);
+    let dyn_norm = if profile_mode != "custom" {
+        "off"
+    } else {
+        normalize_dynamic_profile(&cfg.dynamic_profile)
+    };
+    let (dynamic_profile, dynamic_target_line) = match dyn_norm {
+        "30" | "45" | "60" => ("on", format!("dynamic_target_fps = {dyn_norm}\n")),
+        _ => ("off", String::new()),
+    };
     let body = format!(
         "# Boxon in-game overlay configuration\n\
          present_mode = {present_mode}\n\
@@ -1046,6 +1257,8 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
          vrs_mode = {vrs_mode}\n\
          quad_sample_fades = {quad_sample_fades}\n\
          present_filter = {present_filter}\n\
+         dynamic_profile = {dynamic_profile}\n\
+         {dynamic_target_line}\
          hdr_mode = {hdr_mode}\n\
          hdr_peak_nits = {hdr_peak_nits}\n"
     );
@@ -1107,7 +1320,6 @@ mod tests {
             sharpen: 0.4,
             refresh_mb: 128,
             fps_limit: 0,
-            render_scale_auto: false,
             render_scale: 0.85,
             console_profile: "series-s".to_owned(),
             ..GlobalConfig::default()
@@ -1147,12 +1359,10 @@ mod tests {
             output_resolution: "1920x1080".to_owned(),
             present_mode: "mailbox".to_owned(),
             shadow_scale: "native".to_owned(),
-            render_scale_auto: false,
             render_scale: 0.67,
             fps_title_native: true,
             sharpen: 0.0,
             aniso: "off".to_owned(),
-            upscaler: "auto".to_owned(),
             ..GlobalConfig::default()
         };
         assert_eq!(cfg.locked_profile(), Some("series-s"));
@@ -1178,7 +1388,11 @@ mod tests {
         cfg.console_profile = "series-x".to_owned();
         assert_eq!(cfg.locked_profile(), Some("series-x"));
         cfg.render_scale = 1.0;
-        assert_eq!(cfg.locked_profile(), None, "4K internal is the max preset, not native");
+        assert_eq!(
+            cfg.locked_profile(),
+            None,
+            "4K internal is the max preset, not native"
+        );
         cfg.render_scale = 0.67;
         assert_eq!(cfg.locked_profile(), Some("series-x"));
         write_overlay_conf(dir.path(), &cfg).unwrap();
@@ -1194,13 +1408,21 @@ mod tests {
         let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
         assert!(body.contains("vrs_mode = off") && body.contains("profile_mode = custom"));
         cfg.vrs_mode = "bogus".to_owned();
-        assert_eq!(cfg.locked_profile(), Some("series-x"), "an unknown value is native");
+        assert_eq!(
+            cfg.locked_profile(),
+            Some("series-x"),
+            "an unknown value is native"
+        );
         assert_eq!(normalize_vrs_mode(" OFF "), "off");
     }
 
     #[test]
     fn portwatch_forces_vrs_native() {
-        let global = GlobalConfig { launch_mode: "portwatch_rt_on".to_owned(), vrs_mode: "off".to_owned(), ..GlobalConfig::default() };
+        let global = GlobalConfig {
+            launch_mode: "portwatch_rt_on".to_owned(),
+            vrs_mode: "off".to_owned(),
+            ..GlobalConfig::default()
+        };
         let eff = EffectiveConfig::resolve(&global, None);
         assert_eq!(eff.vrs_mode, "off");
         assert_eq!(effective_overlay_config(&global, &eff).vrs_mode, "native");
@@ -1216,12 +1438,10 @@ mod tests {
             output_resolution: "1920x1080".to_owned(),
             present_mode: "mailbox".to_owned(),
             shadow_scale: "native".to_owned(),
-            render_scale_auto: false,
             render_scale: 0.67,
             fps_title_native: true,
             sharpen: 0.0,
             aniso: "off".to_owned(),
-            upscaler: "auto".to_owned(),
             ..GlobalConfig::default()
         };
         assert!(cfg.quad_sample_fades, "on by default");
@@ -1245,7 +1465,6 @@ mod tests {
             console_profile: "series-x".to_owned(),
             output_resolution: "3840x2160".to_owned(),
             present_mode: "mailbox".to_owned(),
-            render_scale_auto: false,
             render_scale: 0.67,
             fps_title_native: true,
             ..GlobalConfig::default()
@@ -1413,12 +1632,10 @@ mod tests {
             output_resolution: "3840x2160".to_owned(),
             present_mode: "mailbox".to_owned(),
             shadow_scale: "native".to_owned(),
-            render_scale_auto: false,
             render_scale: 0.67,
             fps_title_native: true,
             sharpen: 0.0,
             aniso: "off".to_owned(),
-            upscaler: "auto".to_owned(),
             ..GlobalConfig::default()
         };
         assert!(cfg.xdsp_reverb, "on by default");
@@ -1437,8 +1654,6 @@ mod tests {
         assert!(!saved.xdsp_reverb, "the choice round-trips");
     }
 
-    /// `present_filter` (#216): `scale` by default and locked by the Series profiles (and
-    /// PortWatch), `blit` means Custom, written to `overlay.conf` for vkback's present.
     /// #217: `hdr_mode` / peak: `auto` / 1000 by default and locked by the Series profiles, anything
     /// else is Custom, PortWatch forces SDR, both go to `overlay.conf` normalized, and an older config
     /// file without the keys loads as the defaults. The retired paper-white key is ignored on load and
@@ -1450,7 +1665,6 @@ mod tests {
             console_profile: "series-x".to_owned(),
             output_resolution: "3840x2160".to_owned(),
             present_mode: "mailbox".to_owned(),
-            render_scale_auto: false,
             render_scale: 0.67,
             fps_title_native: true,
             ..GlobalConfig::default()
@@ -1509,39 +1723,217 @@ mod tests {
         );
     }
 
+    /// `scaling_filter` (#216, #339): `scale` by default and locked by the Series profiles (and
+    /// PortWatch); `spatial` / `blit` mean Custom. `overlay.conf` carries only what vkback reads:
+    /// `present_filter = scale` for `scale` and `spatial`, `blit` for `blit`.
     #[test]
-    fn present_filter_is_locked_scale_by_a_profile_and_written_to_overlay_conf() {
+    fn scaling_filter_is_locked_scale_by_a_profile_and_written_to_overlay_conf() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = GlobalConfig {
-            console_profile: "series-x".to_owned(),
-            output_resolution: "3840x2160".to_owned(),
-            present_mode: "mailbox".to_owned(),
-            render_scale_auto: false,
-            render_scale: 0.67,
-            fps_title_native: true,
-            ..GlobalConfig::default()
-        };
-        assert_eq!(cfg.present_filter, "scale");
+        let mut cfg = GlobalConfig::default();
+        assert!(cfg.apply_locked_profile("series-x"));
+        assert_eq!(cfg.scaling_filter, "scale");
         assert_eq!(cfg.locked_profile(), Some("series-x"));
         write_overlay_conf(dir.path(), &cfg).unwrap();
         let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
-        assert!(body.contains("present_filter = scale\n") && body.contains("profile_mode = series-x"));
-        cfg.present_filter = "blit".to_owned();
+        assert!(
+            body.contains("present_filter = scale\n") && body.contains("profile_mode = series-x")
+        );
+        assert!(!body.contains("upscaler"), "{body}");
+
+        cfg.scaling_filter = "blit".to_owned();
         assert_eq!(cfg.locked_profile(), None, "bilinear is a Custom choice");
-        assert_eq!(EffectiveConfig::resolve(&cfg, None).present_filter, "blit");
+        assert_eq!(EffectiveConfig::resolve(&cfg, None).scaling_filter, "blit");
         write_overlay_conf(dir.path(), &cfg).unwrap();
         let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
         assert!(body.contains("present_filter = blit\n") && body.contains("profile_mode = custom"));
-        cfg.present_filter = "nonsense".to_owned();
-        assert_eq!(EffectiveConfig::resolve(&cfg, None).present_filter, "scale");
+
+        cfg.scaling_filter = "spatial".to_owned();
+        assert_eq!(cfg.locked_profile(), None, "RCAS is a Custom choice");
+        assert_eq!(
+            EffectiveConfig::resolve(&cfg, None).scaling_filter,
+            "spatial"
+        );
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(
+            body.contains("present_filter = scale\n") && body.contains("profile_mode = custom")
+        );
+
+        cfg.scaling_filter = "nonsense".to_owned();
+        assert_eq!(EffectiveConfig::resolve(&cfg, None).scaling_filter, "scale");
+        cfg.scaling_filter = "fsr".to_owned();
+        assert_eq!(
+            EffectiveConfig::resolve(&cfg, None).scaling_filter,
+            "scale",
+            "the retired FSR upscaler is dropped"
+        );
+
         // PortWatch runs the console's own present scaling.
-        cfg.present_filter = "blit".to_owned();
+        cfg.scaling_filter = "blit".to_owned();
         cfg.launch_mode = "portwatch_rt_on".to_owned();
         let eff = EffectiveConfig::resolve(&cfg, None);
-        assert_eq!(effective_overlay_config(&cfg, &eff).present_filter, "scale");
+        assert_eq!(effective_overlay_config(&cfg, &eff).scaling_filter, "scale");
         // An older config file without the key loads as scale.
         let old: GlobalConfig = toml::from_str("console_profile = \"series-s\"\n").unwrap();
-        assert_eq!(old.present_filter, "scale");
+        assert_eq!(old.scaling_filter, "scale");
+    }
+
+    /// #339: pre-#339 `upscaler` / `present_filter` keys fold into `scaling_filter` on load, a
+    /// re-saved file drops them, and `render_scale_auto` is silently ignored.
+    #[test]
+    fn legacy_upscaler_and_present_filter_migrate_to_scaling_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boxon-gui.toml");
+        for (text, want) in [
+            ("upscaler = \"spatial\"\n", "spatial"),
+            (
+                "upscaler = \"spatial\"\npresent_filter = \"blit\"\n",
+                "spatial",
+            ),
+            ("upscaler = \"bilinear\"\n", "blit"),
+            ("present_filter = \"blit\"\n", "blit"),
+            ("upscaler = \"auto\"\npresent_filter = \"scale\"\n", "scale"),
+            ("upscaler = \"fsr\"\n", "scale"),
+            ("upscaler = 7\npresent_filter = true\n", "scale"),
+            ("", "scale"),
+            // An explicit new key wins over stale legacy ones.
+            (
+                "scaling_filter = \"blit\"\nupscaler = \"spatial\"\n",
+                "blit",
+            ),
+            ("scaling_filter = \"bilinear\"\n", "blit"),
+            ("scaling_filter = \"fsr\"\n", "scale"),
+        ] {
+            // Not yet migrated: the resolved value is already right for `EffectiveConfig`.
+            let raw: GlobalConfig = toml::from_str(text).unwrap();
+            assert_eq!(raw.resolved_scaling_filter(), want, "{text:?}");
+            assert_eq!(
+                EffectiveConfig::resolve(&raw, None).scaling_filter,
+                want,
+                "{text:?}"
+            );
+
+            std::fs::write(&path, text).unwrap();
+            let cfg = load_global_config(&path).unwrap();
+            assert_eq!(cfg.scaling_filter, want, "{text:?}");
+            assert!(cfg.legacy_upscaler.is_none() && cfg.legacy_present_filter.is_none());
+            save_global_config(&path, &cfg).unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(!saved.contains("upscaler"), "{saved}");
+            assert!(!saved.contains("present_filter"), "{saved}");
+            assert!(
+                saved.contains(&format!("scaling_filter = \"{want}\"")),
+                "{saved}"
+            );
+            assert_eq!(load_global_config(&path).unwrap(), cfg, "{text:?}");
+        }
+
+        std::fs::write(&path, "render_scale_auto = true\nrender_scale = 0.8\n").unwrap();
+        let cfg = load_global_config(&path).unwrap();
+        assert_eq!(cfg.render_scale, 0.8);
+        save_global_config(&path, &cfg).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("render_scale_auto")
+        );
+
+        assert_eq!(migrate_legacy_scaling_filter(None, None), "scale");
+        assert_eq!(normalize_scaling_filter(" Spatial "), "spatial");
+        assert_eq!(normalize_scaling_filter("BILINEAR"), "blit");
+    }
+
+    /// #339: the persisted shell / update / UI fields default cleanly, normalize on load and
+    /// survive a save; the existing updater fields are kept.
+    #[test]
+    fn shell_ui_and_update_fields_default_normalize_and_round_trip() {
+        let d = GlobalConfig::default();
+        assert_eq!(
+            (
+                d.shell_mode.as_str(),
+                d.ui_sounds,
+                d.ui_haptics,
+                d.reduced_motion,
+                d.ui_nits
+            ),
+            ("auto", true, true, false, 203)
+        );
+        assert_eq!(
+            (
+                d.update_channel.as_str(),
+                d.auto_check_updates,
+                d.active_preset_id.as_str()
+            ),
+            ("stable", true, "series-s")
+        );
+        assert!(d.skipped_update_version.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boxon-gui.toml");
+        std::fs::write(
+            &path,
+            "shell_mode = \"Leanback\"\nui_nits = 9000\nupdate_channel = \"nightly\"\n\
+             ui_sounds = false\nreduced_motion = true\nactive_preset_id = \"mine\"\n",
+        )
+        .unwrap();
+        let cfg = load_global_config(&path).unwrap();
+        assert_eq!(cfg.shell_mode, "leanback");
+        assert_eq!(cfg.ui_nits, 400);
+        assert_eq!(cfg.update_channel, "stable");
+        assert!(!cfg.ui_sounds && cfg.ui_haptics && cfg.reduced_motion);
+        assert_eq!(cfg.active_preset_id, "mine");
+        save_global_config(&path, &cfg).unwrap();
+        assert_eq!(load_global_config(&path).unwrap(), cfg);
+        for (raw, want) in [
+            ("desktop", "desktop"),
+            ("LEANBACK", "leanback"),
+            ("x", "auto"),
+        ] {
+            assert_eq!(normalize_shell_mode(raw), want);
+        }
+        assert_eq!(normalize_update_channel(" Beta "), "beta");
+        assert_eq!(
+            (
+                normalize_ui_nits(0),
+                normalize_ui_nits(203),
+                normalize_ui_nits(999)
+            ),
+            (80, 203, 400)
+        );
+    }
+
+    /// #339: a configuration matching the built-in Series S / X preset is the locked profile, and
+    /// its summary is derived from the same invariants (never an FPS claim).
+    #[test]
+    fn locked_profiles_match_their_canonical_summary() {
+        for (id, res) in [("series-s", "1920x1080"), ("series-x", "3840x2160")] {
+            let mut cfg = GlobalConfig::default();
+            assert!(cfg.apply_locked_profile(id));
+            assert_eq!(cfg.locked_profile(), Some(id));
+            assert_eq!(
+                EffectiveConfig::resolve(&cfg, None).locked_profile(),
+                Some(id)
+            );
+            let summary = canonical_profile_summary(id).unwrap();
+            assert_eq!(
+                summary,
+                format!(
+                    "{res} · 0.67× scale · Title Native pacing · RT On · HDR10 Auto (1000 nits) · Mailbox"
+                )
+            );
+            assert!(
+                !summary.contains("60 FPS") && !summary.contains("FPS"),
+                "{summary}"
+            );
+        }
+        assert_eq!(canonical_profile_summary("custom"), None);
+        assert_eq!(canonical_profile_summary(""), None);
+        let mut cfg = GlobalConfig::default();
+        assert!(!cfg.apply_locked_profile("custom"));
+        assert_eq!(
+            cfg,
+            GlobalConfig::default(),
+            "an unknown id changes nothing"
+        );
     }
 
     #[test]
@@ -1730,7 +2122,6 @@ mod tests {
         let d = GlobalConfig::default();
         assert_eq!(d.console_profile, "series-s");
         assert!((d.render_scale - 0.67).abs() < 0.001);
-        assert!(!d.render_scale_auto, "the 0.67x default is honoured, not left to `auto`");
         assert_eq!(d.output_resolution, "1920x1080");
         let eff = EffectiveConfig::resolve(&d, None);
         assert_eq!(eff.console_profile, "series-s");
@@ -1753,11 +2144,10 @@ mod tests {
         let global = GlobalConfig {
             console_profile: "series-s".to_owned(),
             render_scale: 0.67,
-            render_scale_auto: true,
             fps_limit: 60,
             fps_title_native: true,
             present_mode: "fifo".to_owned(),
-            upscaler: "spatial".to_owned(),
+            scaling_filter: "spatial".to_owned(),
             quad_sample_fades: false,
             trigger_haptics: "off".to_owned(),
             controller_lightbar: "off".to_owned(),
@@ -1776,7 +2166,6 @@ mod tests {
         let overlay = effective_overlay_config(&global, &eff);
         assert_eq!(overlay.console_profile, "series-x");
         assert!((overlay.render_scale - 0.85).abs() < 0.001);
-        assert!(!overlay.render_scale_auto);
         assert_eq!(overlay.fps_limit, 120);
         assert!(!overlay.fps_title_native);
         assert_eq!(overlay.cache_dir, "/tmp/title-cache");
@@ -1789,12 +2178,47 @@ mod tests {
         let pw_eff = EffectiveConfig::resolve(&pw_global, Some(&ov));
         let pw_overlay = effective_overlay_config(&pw_global, &pw_eff);
         assert_eq!(pw_overlay.console_profile, "series-x");
-        assert!(!pw_overlay.render_scale_auto);
         assert_eq!(pw_overlay.present_mode, "immediate");
-        assert_eq!(pw_overlay.upscaler, "auto");
+        assert_eq!(pw_overlay.scaling_filter, "scale");
         assert!(pw_overlay.quad_sample_fades);
         assert_eq!(pw_overlay.trigger_haptics, "medium");
         assert_eq!(pw_overlay.controller_lightbar, "dynamic");
         assert!(pw_overlay.xdsp_reverb);
+        assert_eq!(pw_overlay.dynamic_profile, "off");
+    }
+
+    #[test]
+    fn dynamic_profile_normalizes_writes_overlay_conf_and_locks_off_in_series_and_portwatch_211() {
+        assert_eq!(normalize_dynamic_profile("30"), "30");
+        assert_eq!(normalize_dynamic_profile("45"), "45");
+        assert_eq!(normalize_dynamic_profile("on"), "60");
+        assert_eq!(normalize_dynamic_profile("60"), "60");
+        assert_eq!(normalize_dynamic_profile("bogus"), "off");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = GlobalConfig::default();
+        assert!(cfg.apply_locked_profile("series-x"));
+        assert_eq!(cfg.dynamic_profile, "off");
+        assert_eq!(cfg.locked_profile(), Some("series-x"));
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let locked_body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(locked_body.contains("dynamic_profile = off\n"));
+        assert!(!locked_body.contains("dynamic_target_fps"));
+
+        // Turning Dynamic Governor on automatically exits the locked Series X profile.
+        cfg.dynamic_profile = "45".to_owned();
+        assert_eq!(cfg.locked_profile(), None);
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let custom_body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(custom_body.contains("profile_mode = custom\n"));
+        assert!(custom_body.contains("dynamic_profile = on\n"));
+        assert!(custom_body.contains("dynamic_target_fps = 45\n"));
+
+        // PortWatch always forces the governor off.
+        let mut pw = cfg.clone();
+        pw.launch_mode = "portwatch_rt_on".to_owned();
+        let pw_eff = EffectiveConfig::resolve(&pw, None);
+        let pw_ov = effective_overlay_config(&pw, &pw_eff);
+        assert_eq!(pw_ov.dynamic_profile, "off");
     }
 }

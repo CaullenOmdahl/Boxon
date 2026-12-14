@@ -1,0 +1,36 @@
+// Crisp rectangular tag: origin (Built-in / Yours / Measured) and channel (Stable / Beta) (#339).
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+
+export enum BadgeTone {
+    slate,
+    silver,
+    ok,
+    fault,
+}
+
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <BadgeTone> tone: BadgeTone.slate;
+
+    height: Scale.u * 5;
+    min-width: Scale.u * 8;
+    preferred-width: lay.preferred-width;
+    border-radius: 1px;
+    background: root.tone == BadgeTone.silver ? Surface.lid-selected
+        : (root.tone == BadgeTone.ok ? Surface.ok
+        : (root.tone == BadgeTone.fault ? Surface.fault : Surface.structure));
+
+    lay := HorizontalLayout {
+        padding-left: Scale.u * 2;
+        padding-right: Scale.u * 2;
+        Text {
+            text: root.text;
+            color: root.tone == BadgeTone.slate ? Surface.ink : Surface.on-solid;
+            font-size: Scale.t-label;
+            font-weight: Scale.w-label;
+            vertical-alignment: center;
+        }
+    }
+}

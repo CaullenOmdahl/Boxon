@@ -1,0 +1,4267 @@
+//! Native Slint launcher controller (`BoxonApp` <-> `AppCore` <-> `HostGamepad`) (#339).
+//!
+//! # Ownership and data flow
+//!
+//! * [`GuiController`] lives exclusively on the Slint UI thread (`Rc<RefCell<...>>`).
+//! * Binds [`boxon_ui::binding::NavBinding`] to share a single activation/step/hold contract across
+//!   pointer, keyboard, and [`HostGamepad`] inputs.
+//! * Offloads blocking work (measured Vulkan GPU throughput benchmark, HTTP update checks and
+//!   installs, offline shader warming, and supervised game launches with `OverlayShm`) onto
+//!   background threads that send [`UiMsg`] updates back via an `mpsc` channel drained on the
+//!   16 ms UI timer.
+//!
+//! # Threading
+//!
+//! * Slint component handles and [`HostGamepad`] are never sent across threads.
+//! * `HostGamepad::set_suspended(true)` runs before a game starts so the running title has exclusive
+//!   ownership of host controllers, and resumes on `SessionEvent::GameFinished`.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use boxon_core::controller::remap::{PlayerLeds, UNBOUND};
+use boxon_core::controller::{BackendRequest, FaceLayout, Family, PromptStyle};
+use boxon_ui::binding::NavBinding;
+use boxon_ui::model::{
+    SystemOptions, TuneOptions, button, hold, readout, section, selector, system_sections,
+    toggle, tune_sections,
+};
+use boxon_ui::nav::{NavEngine, NavInput, NavOutcome};
+use boxon_ui::{
+    AppState, BoxonApp, Focus, LibraryTitle, Mode, PresetItem, PresetOrigin as UiPresetOrigin,
+    SaveItem, SettingItem, SettingSection, ShaderState, SheetKind, Shell, StatusTone, Surface,
+    UiPromptStyle, UiRoute,
+};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+
+use crate::backend::{AppCore, EventSink, SessionEvent, block_on_http};
+use crate::config::{
+    self, GlobalConfig, canonical_profile_summary, load_title_override, reset_title_override,
+    save_title_override,
+};
+use crate::controllers::{self, EditOp as CtrlEditOp};
+use crate::gamepad::{ConnectedPad, HostGamepad, PadButton};
+use crate::gpu::{self, AutoTuneReport, MeasuredGpuProbe, TuneGoal};
+use crate::keys::{self, EditOp as KeyEditOp};
+use crate::overlay_worker::{
+    DYNAMIC_GOVERNOR_LABELS, FPS_LIMIT_LABELS, UI_NITS_LABELS, apply_dynamic_governor_index,
+    apply_fps_index, apply_report_tag, apply_ui_nits_index, dynamic_governor_index,
+    fps_index_from_cfg, infer_report_kind, ui_nits_index, wrap_step,
+};
+use crate::presets::{self, PortablePreset, PresetImportPreview, PresetOrigin};
+use crate::runner::{LaunchStatus, ensure_live_log_dir, live_log_dir};
+use crate::saves::{self, IncomingSavePlan};
+use crate::telemetry;
+use crate::updater::{
+    CURRENT_VERSION, InstallUpdateResult, UpdateChannel, UpdateCheckDto, UpdateProgressEvent,
+    available_rollback, detect_install_kind, relaunch_launcher_pure,
+};
+use crate::desktop;
+
+const WINDOW_RESOLUTIONS: [&str; 5] = [
+    "1280 x 720",
+    "1664 x 936",
+    "1920 x 1080",
+    "2560 x 1440",
+    "3840 x 2160",
+];
+const WINDOW_RESOLUTION_VALUES: [&str; 5] = [
+    "1280x720",
+    "1664x936",
+    "1920x1080",
+    "2560x1440",
+    "3840x2160",
+];
+const PEAK_NITS_VALUES: [u32; 7] = [400, 600, 800, 1000, 1200, 1500, 2000];
+const RENDER_SCALE_VALUES: [f32; 6] = [0.50, 0.67, 0.75, 0.85, 0.90, 1.00];
+const SCALING_FILTER_VALUES: [&str; 3] = ["scale", "spatial", "blit"];
+const VSYNC_VALUES: [&str; 3] = ["fifo", "mailbox", "immediate"];
+const ANISO_VALUES: [&str; 4] = ["off", "4x", "8x", "16x"];
+const SHARPEN_VALUES: [f32; 4] = [0.0, 0.25, 0.50, 0.75];
+const SHADOW_VALUES: [&str; 2] = ["half", "native"];
+const TRIGGER_VALUES: [&str; 4] = ["off", "weak", "medium", "strong"];
+const LIGHTBAR_VALUES: [&str; 7] = ["dynamic", "off", "blue", "red", "green", "white", "purple"];
+const RUMBLE_GAIN_VALUES: [f32; 5] = [-12.0, -6.0, -3.0, 0.0, 3.0];
+const LAUNCH_MODES: [&str; 4] = ["normal", "diagnostic", "pw_rt_on", "pw_rt_off"];
+const MINI_HUD_VALUES: [&str; 3] = ["off", "compact", "detailed"];
+const STREAMING_POOL_VALUES: [u32; 5] = [0, 512, 1024, 2048, 4096];
+const DETILE_BUDGET_VALUES: [u32; 4] = [32, 64, 128, 256];
+const KEY_LAYOUT_VALUES: [&str; 4] = ["auto", "qwerty", "azerty", "qwertz"];
+
+/// Maps Boxon's core [`PromptStyle`] preference + live primary controller [`Family`] into
+/// the Slint [`UiPromptStyle`] and whether Nintendo A/B & X/Y glyphs/buttons should swap.
+pub(crate) fn resolve_ui_prompt_style(
+    preference: PromptStyle,
+    nintendo_labels: bool,
+    slot0: Option<Family>,
+) -> (PromptStyle, UiPromptStyle, bool) {
+    let resolved = preference.resolve(slot0);
+    let ui_style = match resolved {
+        PromptStyle::PlayStation => UiPromptStyle::Playstation,
+        PromptStyle::Nintendo => UiPromptStyle::Nintendo,
+        PromptStyle::Xbox | PromptStyle::Auto => UiPromptStyle::Xbox,
+    };
+    let swap_nintendo = nintendo_labels && resolved == PromptStyle::Nintendo;
+    (resolved, ui_style, swap_nintendo)
+}
+
+fn prompt_style_label(style: PromptStyle) -> &'static str {
+    match style {
+        PromptStyle::Auto => "Auto",
+        PromptStyle::Xbox => "Xbox",
+        PromptStyle::PlayStation => "PlayStation",
+        PromptStyle::Nintendo => "Nintendo",
+    }
+}
+
+fn device_display_label(d: &controllers::DeviceView) -> &str {
+    if d.family.id == "generic" && !d.name.is_empty() {
+        &d.name
+    } else {
+        d.family.label
+    }
+}
+
+fn device_bus_label(bus: &str) -> &'static str {
+    match bus {
+        "usb" => "USB",
+        "bluetooth" => "Bluetooth",
+        "wireless" => "Wireless",
+        _ => "Connected",
+    }
+}
+
+enum UiMsg {
+    Session(SessionEvent),
+    AutoTuneDone(Box<Result<(AutoTuneReport, MeasuredGpuProbe, PortablePreset), String>>),
+    UpdateChecked {
+        result: Result<UpdateCheckDto, String>,
+        user_initiated: bool,
+    },
+    UpdateProgress(UpdateProgressEvent),
+    UpdateInstalled(Result<InstallUpdateResult, String>),
+}
+
+#[derive(Clone)]
+enum UndoAction {
+    RestorePreset(Box<PortablePreset>),
+    RestoreConfig {
+        previous: Box<GlobalConfig>,
+        label: String,
+    },
+}
+
+/// UI controller handle owning the Slint navigation binding, timers, and background channel.
+pub struct GuiController {
+    /// Retains the controller state backing weak Slint callbacks for the controller's lifetime.
+    #[cfg_attr(not(test), allow(dead_code))]
+    inner: Rc<RefCell<ControllerState>>,
+    _timer: Timer,
+}
+
+struct ControllerState {
+    core: Arc<AppCore>,
+    app_weak: slint::Weak<BoxonApp>,
+    binding: Rc<NavBinding>,
+    gamepad: HostGamepad,
+    was_a_held: bool,
+    last_tick: Instant,
+    advanced_open: bool,
+    toast_hide_at: Option<Instant>,
+    undo_action: Option<UndoAction>,
+    pending_import_preset: Option<PresetImportPreview>,
+    pending_import_save: Option<IncomingSavePlan>,
+    active_controller_profile: String,
+    user_picked_controller_profile: bool,
+    sysfs_devices: Vec<controllers::DeviceView>,
+    headless_test_mode: bool,
+    last_check_user_initiated: bool,
+    tx: Sender<UiMsg>,
+    rx: Receiver<UiMsg>,
+}
+
+impl GuiController {
+    /// Attaches [`GuiController`] to `app`, populates initial state, and kicks off the 16 ms UI
+    /// navigation/event loop.
+    pub fn attach(app: &BoxonApp, core: Arc<AppCore>, initial_shell: Option<Shell>) -> Self {
+        Self::attach_with_mode(app, core, initial_shell, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_headless_for_test(
+        app: &BoxonApp,
+        core: Arc<AppCore>,
+        initial_shell: Option<Shell>,
+    ) -> Self {
+        Self::attach_with_mode(app, core, initial_shell, true)
+    }
+
+    fn attach_with_mode(
+        app: &BoxonApp,
+        core: Arc<AppCore>,
+        initial_shell: Option<Shell>,
+        headless_test_mode: bool,
+    ) -> Self {
+        let cfg = core.config();
+        let shell = initial_shell.unwrap_or_else(|| {
+            if cfg.shell_mode.eq_ignore_ascii_case("leanback") {
+                Shell::Leanback
+            } else {
+                Shell::Desktop
+            }
+        });
+        app.global::<Mode>().set_shell(shell);
+
+        let mut gamepad = HostGamepad::new();
+        let mut sysfs_devices = Vec::new();
+        let mut active_controller_profile = "all".to_owned();
+        if !headless_test_mode {
+            let _ = gamepad.poll_events();
+            sysfs_devices = controllers::detect_with_live_pads(
+                cfg.controller.mapping_db.clone(),
+                Some(cfg.controller.input_backend.as_str().to_owned()),
+                gamepad.connected_pads(),
+            );
+            if let Some(fam) = gamepad
+                .primary_family()
+                .filter(|f| *f != Family::Generic)
+                .or_else(|| {
+                    sysfs_devices
+                        .iter()
+                        .find_map(|d| Family::from_id(d.family.id))
+                        .filter(|f| *f != Family::Generic)
+                })
+            {
+                active_controller_profile = fam.id().to_owned();
+            }
+        }
+        if shell == Shell::Leanback || (!headless_test_mode && !gamepad.connected_pads().is_empty()) {
+            let mode = app.global::<Mode>();
+            mode.set_gamepad_nav(true);
+            mode.set_keyboard_nav(true);
+        }
+
+        let binding = Rc::new(NavBinding::wire(
+            app,
+            Rc::new(RefCell::new(NavEngine::new())),
+        ));
+        binding.engine().borrow_mut().request_focus("library.primary");
+        let (tx, rx) = mpsc::channel();
+        let state = Rc::new(RefCell::new(ControllerState {
+            core: Arc::clone(&core),
+            app_weak: app.as_weak(),
+            binding,
+            gamepad,
+            was_a_held: false,
+            last_tick: Instant::now(),
+            advanced_open: false,
+            toast_hide_at: None,
+            undo_action: None,
+            pending_import_preset: None,
+            pending_import_save: None,
+            active_controller_profile,
+            user_picked_controller_profile: false,
+            sysfs_devices,
+            headless_test_mode,
+            last_check_user_initiated: false,
+            tx,
+            rx,
+        }));
+
+        {
+            let st = state.borrow();
+            st.sync_all(app);
+            st.binding.invalidate();
+        }
+
+        install_callbacks(app, Rc::clone(&state));
+
+        if !headless_test_mode && cfg.auto_check_updates {
+            let mut st = state.borrow_mut();
+            st.spawn_update_check(false, false);
+        }
+
+        let timer = Timer::default();
+        let timer_state = Rc::clone(&state);
+        timer.start(
+            TimerMode::Repeated,
+            Duration::from_millis(16),
+            move || {
+                tick_frame(&timer_state);
+            },
+        );
+
+        Self {
+            inner: state,
+            _timer: timer,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drive_pending(&self) {
+        if let Ok(mut st) = self.inner.try_borrow_mut() {
+            st.drain_messages();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_pad_inputs(&self, inputs: &[NavInput], dt: Duration) {
+        let step = {
+            let mut st = self.inner.borrow_mut();
+            st.drain_messages();
+            st.app_weak
+                .upgrade()
+                .map(|app| (app, Rc::clone(&st.binding)))
+        };
+        if let Some((app, binding)) = step {
+            for &nav_in in inputs {
+                let _ = binding.input(&app, nav_in);
+            }
+            let _ = binding.pump(&app, dt);
+        }
+    }
+}
+
+fn tick_frame(state: &Rc<RefCell<ControllerState>>) {
+    let step = {
+        let Ok(mut st) = state.try_borrow_mut() else {
+            return;
+        };
+        st.poll_step()
+    };
+    // INVARIANT (#339): Drop RefMut<ControllerState> before driving NavBinding::input/pump so
+    // synchronous Slint callbacks (on_activate, on_step, on_hold_confirmed, on_route_changed,
+    // on_sheet_changed, on_outcome) never hit BorrowMutError.
+    if let Some((app, binding, inputs, dt)) = step {
+        for nav_in in inputs {
+            let _ = binding.input(&app, nav_in);
+        }
+        let _ = binding.pump(&app, dt);
+    }
+}
+
+fn install_callbacks(app: &BoxonApp, state: Rc<RefCell<ControllerState>>) {
+    // NavEngine haptics, secondary X/Y shortcuts, and Guide toggle.
+    {
+        let state_cb = Rc::downgrade(&state);
+        state.borrow().binding.on_outcome(move |outcome| {
+            let Some(rc) = state_cb.upgrade() else {
+                return;
+            };
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return;
+            };
+            let cfg = st.core.config();
+            if cfg.ui_haptics
+                && !st.headless_test_mode
+                && matches!(outcome, NavOutcome::HoldConfirmed(_))
+            {
+                st.gamepad.rumble(0.35, 0.20, 55);
+            }
+            match outcome {
+                NavOutcome::SecondaryX(node_id) => st.handle_secondary_x(node_id),
+                NavOutcome::SecondaryY(node_id) => st.handle_secondary_y(node_id),
+                NavOutcome::Guide => {
+                    if let Some(app) = st.app_weak.upgrade() {
+                        if app.global::<AppState>().get_sheet() != SheetKind::None {
+                            st.close_sheet(&app);
+                        } else {
+                            st.open_sheet(&app, SheetKind::Controllers);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+
+    let app_state = app.global::<AppState>();
+
+    {
+        let state = Rc::clone(&state);
+        app_state.on_activate(move |id| {
+            if let Ok(mut st) = state.try_borrow_mut() {
+                st.handle_activate(id.as_str());
+            }
+        });
+    }
+
+    {
+        let state = Rc::clone(&state);
+        app_state.on_step(move |id, delta| {
+            if let Ok(mut st) = state.try_borrow_mut() {
+                st.handle_step(id.as_str(), delta);
+            }
+        });
+    }
+
+    {
+        let state = Rc::clone(&state);
+        app_state.on_hold_confirmed(move |id| {
+            if let Ok(mut st) = state.try_borrow_mut() {
+                st.handle_hold_confirmed(id.as_str());
+            }
+        });
+    }
+
+    {
+        let state = Rc::clone(&state);
+        app_state.on_toggle_section(move |id| {
+            if let Ok(mut st) = state.try_borrow_mut()
+                && let Some(app) = st.app_weak.upgrade()
+            {
+                st.toggle_section(&app, id.as_str());
+            }
+        });
+    }
+
+    {
+        let state = Rc::clone(&state);
+        app_state.on_route_changed(move |route| {
+            if let Ok(st) = state.try_borrow()
+                && let Some(app) = st.app_weak.upgrade()
+            {
+                match route {
+                    UiRoute::Library => st.sync_library(&app),
+                    UiRoute::Tune => st.sync_tune(&app),
+                    UiRoute::System => st.sync_system(&app),
+                }
+                st.binding.invalidate();
+            }
+        });
+    }
+
+    {
+        let state = Rc::clone(&state);
+        app_state.on_sheet_changed(move |kind| {
+            if let Ok(mut st) = state.try_borrow_mut()
+                && let Some(app) = st.app_weak.upgrade()
+            {
+                st.populate_sheet(&app, kind);
+                st.binding.invalidate();
+            }
+        });
+    }
+
+    {
+        let state = Rc::clone(&state);
+        app_state.on_toast_undo(move || {
+            if let Ok(mut st) = state.try_borrow_mut() {
+                st.handle_toast_undo();
+            }
+        });
+    }
+}
+
+fn map_pad_button(btn: PadButton, nintendo_swap: bool) -> Option<NavInput> {
+    match btn {
+        PadButton::Up => Some(NavInput::Up),
+        PadButton::Down => Some(NavInput::Down),
+        PadButton::Left => Some(NavInput::Left),
+        PadButton::Right => Some(NavInput::Right),
+        PadButton::A => Some(if nintendo_swap {
+            NavInput::Back
+        } else {
+            NavInput::Confirm
+        }),
+        PadButton::B => Some(if nintendo_swap {
+            NavInput::Confirm
+        } else {
+            NavInput::Back
+        }),
+        PadButton::X => Some(if nintendo_swap {
+            NavInput::SecondaryY
+        } else {
+            NavInput::SecondaryX
+        }),
+        PadButton::Y => Some(if nintendo_swap {
+            NavInput::SecondaryX
+        } else {
+            NavInput::SecondaryY
+        }),
+        PadButton::Lb => Some(NavInput::PrevTab),
+        PadButton::Rb => Some(NavInput::NextTab),
+        PadButton::Menu | PadButton::Guide => Some(NavInput::Guide),
+        PadButton::View => None,
+    }
+}
+
+impl ControllerState {
+    fn effective_slot0_family(&self) -> Option<Family> {
+        self.gamepad.primary_family().or_else(|| {
+            self.sysfs_devices
+                .iter()
+                .find_map(|d| Family::from_id(d.family.id))
+        })
+    }
+
+    fn nintendo_confirm_swap(&self) -> bool {
+        let cfg = self.core.config();
+        cfg.controller.nintendo_labels
+            && self
+                .effective_slot0_family()
+                .is_some_and(|f| f.face_layout() == FaceLayout::Nintendo)
+    }
+
+    fn refresh_detected_devices(&mut self) {
+        if self.headless_test_mode {
+            return;
+        }
+        let cfg = self.core.config();
+        self.sysfs_devices = controllers::detect_with_live_pads(
+            cfg.controller.mapping_db,
+            Some(cfg.controller.input_backend.as_str().to_owned()),
+            self.gamepad.connected_pads(),
+        );
+    }
+
+    fn controllers_button_summary(&self) -> String {
+        let primary = self
+            .gamepad
+            .connected_pads()
+            .first()
+            .map(ConnectedPad::display_label)
+            .or_else(|| {
+                self.sysfs_devices
+                    .first()
+                    .map(|d| device_display_label(d).to_owned())
+            });
+        match primary {
+            Some(name) => {
+                let total = self
+                    .gamepad
+                    .connected_pads()
+                    .len()
+                    .max(self.sysfs_devices.len());
+                if total > 1 {
+                    format!("{name} (+{})", total - 1)
+                } else {
+                    name
+                }
+            }
+            None => "None".to_owned(),
+        }
+    }
+
+    fn navigate_to(&self, app: &BoxonApp, route: UiRoute) {
+        app.global::<AppState>().set_route(route);
+        match route {
+            UiRoute::Library => self.sync_library(app),
+            UiRoute::Tune => self.sync_tune(app),
+            UiRoute::System => self.sync_system(app),
+        }
+        self.binding.invalidate();
+    }
+
+    fn open_sheet(&mut self, app: &BoxonApp, kind: SheetKind) {
+        app.global::<AppState>().set_sheet(kind);
+        self.populate_sheet(app, kind);
+        self.binding.invalidate();
+    }
+
+    fn close_sheet(&mut self, app: &BoxonApp) {
+        self.open_sheet(app, SheetKind::None);
+    }
+
+    fn toggle_section(&mut self, app: &BoxonApp, id: &str) {
+        if id == "advanced" {
+            self.advanced_open = !self.advanced_open;
+            self.sync_tune(app);
+            self.binding.invalidate();
+        }
+    }
+
+    fn poll_step(&mut self) -> Option<(BoxonApp, Rc<NavBinding>, Vec<NavInput>, Duration)> {
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_tick)
+            .min(Duration::from_millis(100));
+        self.last_tick = now;
+
+        self.drain_messages();
+
+        if let Some(deadline) = self.toast_hide_at
+            && now >= deadline
+        {
+            self.toast_hide_at = None;
+            self.undo_action = None;
+            if let Some(app) = self.app_weak.upgrade() {
+                let s = app.global::<AppState>();
+                s.set_toast_shown(false);
+                s.set_toast_undoable(false);
+            }
+        }
+
+        let app = self.app_weak.upgrade()?;
+
+        let prev_pads = self.gamepad.connected_pads().to_vec();
+        let events = self.gamepad.poll_events();
+        if !self.headless_test_mode && self.gamepad.connected_pads() != prev_pads.as_slice() {
+            self.refresh_detected_devices();
+            if let Some(first) = self.gamepad.connected_pads().first() {
+                if !self.user_picked_controller_profile && first.family != Family::Generic {
+                    self.active_controller_profile = first.family.id().to_owned();
+                }
+                let mode = app.global::<Mode>();
+                mode.set_gamepad_nav(true);
+                mode.set_keyboard_nav(true);
+                self.show_toast(
+                    &app,
+                    &format!("Controller connected: {}", first.display_label()),
+                    None,
+                );
+            } else {
+                if !self.user_picked_controller_profile {
+                    self.active_controller_profile = self
+                        .sysfs_devices
+                        .iter()
+                        .find_map(|d| Family::from_id(d.family.id))
+                        .filter(|f| *f != Family::Generic)
+                        .map_or_else(|| "all".to_owned(), |f| f.id().to_owned());
+                }
+                self.show_toast(&app, "Controller disconnected.", None);
+            }
+            self.sync_mode(&app);
+            self.sync_system(&app);
+            if app.global::<AppState>().get_sheet() == SheetKind::Controllers {
+                self.sync_controllers_sheet(&app);
+            }
+            self.binding.invalidate();
+        }
+
+        let nintendo_swap = self.nintendo_confirm_swap();
+        let confirm_btn = if nintendo_swap {
+            PadButton::B
+        } else {
+            PadButton::A
+        };
+        let a_held_now = self.gamepad.is_button_held(confirm_btn);
+        let mut inputs = Vec::with_capacity(events.len() + 1);
+        for btn in events {
+            if let Some(nav_in) = map_pad_button(btn, nintendo_swap) {
+                inputs.push(nav_in);
+            }
+        }
+        if self.was_a_held && !a_held_now {
+            inputs.push(NavInput::ReleaseHold);
+        }
+        self.was_a_held = a_held_now;
+
+        Some((app, Rc::clone(&self.binding), inputs, dt))
+    }
+
+    fn drain_messages(&mut self) {
+        let msgs: Vec<UiMsg> = self.rx.try_iter().collect();
+        for msg in msgs {
+            self.handle_ui_msg(msg);
+        }
+    }
+
+    fn handle_ui_msg(&mut self, msg: UiMsg) {
+        let Some(app) = self.app_weak.upgrade() else {
+            return;
+        };
+        match msg {
+            UiMsg::Session(SessionEvent::LaunchStatusChanged) => {
+                let status = self
+                    .core
+                    .launch_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if matches!(status, LaunchStatus::Running) {
+                    self.gamepad.set_suspended(true);
+                } else if !status.is_active() {
+                    self.gamepad.set_suspended(false);
+                }
+                self.sync_library(&app);
+                self.sync_tune(&app);
+            }
+            UiMsg::Session(SessionEvent::WarmProgressChanged) => {
+                self.sync_library(&app);
+            }
+            UiMsg::Session(SessionEvent::GameStarted) => {
+                self.gamepad.set_suspended(true);
+                if !self.headless_test_mode {
+                    // INVARIANT (#339): `main` runs `slint::run_event_loop_until_quit()` so hiding
+                    // the window keeps `boxon-gui`, `ProcessSupervisor`, and `overlay_worker`
+                    // alive until `SessionEvent::GameFinished` calls `app.show()`.
+                    let _ = app.hide();
+                }
+            }
+            UiMsg::Session(SessionEvent::GameFinished { report }) => {
+                self.gamepad.set_suspended(false);
+                if !self.headless_test_mode {
+                    let _ = self.gamepad.poll_events();
+                    self.refresh_detected_devices();
+                    let _ = app.show();
+                }
+                self.sync_all(&app);
+                let auto_opened = report.as_ref().is_some_and(|r| r.auto_prompt);
+                if let Some(rep) = report
+                    && rep.auto_prompt
+                {
+                    let s = app.global::<AppState>();
+                    s.set_report_text(SharedString::from(format!(
+                        "[{}] {}\n\nDescribe what happened right before this occurred:",
+                        rep.kind.to_uppercase(),
+                        rep.reason
+                    )));
+                    self.open_sheet(&app, SheetKind::ReportProblem);
+                }
+                let failed_err = if !auto_opened {
+                    match *self
+                        .core
+                        .launch_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                    {
+                        LaunchStatus::Failed(ref err) => Some(err.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(err) = failed_err {
+                    self.show_toast(&app, &format!("Launch failed: {err}"), None);
+                }
+            }
+            UiMsg::Session(SessionEvent::Notice { tone, message }) => {
+                let _ = tone;
+                self.show_toast(&app, &message, None);
+            }
+            UiMsg::Session(SessionEvent::OverlayConfigChanged) => {
+                self.sync_all(&app);
+            }
+            UiMsg::AutoTuneDone(res) => {
+                app.global::<AppState>().set_autotune_running(false);
+                match *res {
+                    Ok((report, probe, preset)) => {
+                        let fps_note = if report.config.fps_title_native {
+                            "Title pacing".to_owned()
+                        } else if report.config.fps_limit == 0 {
+                            "Uncapped".to_owned()
+                        } else {
+                            format!("{} FPS", report.config.fps_limit)
+                        };
+                        let measured_str = if probe.measured {
+                            format!(
+                                "{:.0} GFLOP/s · {:.0} GB/s measured",
+                                probe.compute_gflops, probe.bandwidth_gbps
+                            )
+                        } else {
+                            "capability-estimated".to_owned()
+                        };
+                        self.sync_all(&app);
+                        self.show_toast(
+                            &app,
+                            &format!(
+                                "Measured Auto-Tune ({measured_str}) saved {}: {:.0}% · {fps_note}.",
+                                preset.name,
+                                report.config.render_scale * 100.0
+                            ),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        self.show_toast(&app, &format!("Auto-Tune failed: {e}"), None);
+                    }
+                }
+            }
+            UiMsg::UpdateChecked {
+                result,
+                user_initiated,
+            } => {
+                match result {
+                    Ok(dto) => {
+                        self.sync_updates_banner(&app);
+                        self.sync_system(&app);
+                        if user_initiated {
+                            if dto.update_available && !dto.skipped {
+                                if dto.can_self_update {
+                                    self.show_toast(
+                                        &app,
+                                        &format!(
+                                            "Boxon {} is available — click Check now again or download in background.",
+                                            dto.latest_version
+                                        ),
+                                        None,
+                                    );
+                                } else {
+                                    self.show_toast(
+                                        &app,
+                                        dto.disabled_reason.as_deref().unwrap_or(
+                                            "Update available; use your package manager.",
+                                        ),
+                                        None,
+                                    );
+                                }
+                            } else {
+                                self.show_toast(
+                                    &app,
+                                    &format!("Boxon v{CURRENT_VERSION} is up to date."),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.sync_system(&app);
+                        if user_initiated || self.last_check_user_initiated {
+                            self.show_toast(&app, &format!("Update check failed: {e}"), None);
+                        }
+                    }
+                }
+            }
+            UiMsg::UpdateProgress(ev) => {
+                *self
+                    .core
+                    .update_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = (ev.message, StatusTone::Info);
+                self.sync_system(&app);
+            }
+            UiMsg::UpdateInstalled(res) => {
+                match res {
+                    Ok(info) => {
+                        self.sync_updates_banner(&app);
+                        self.sync_system(&app);
+                        self.show_toast(&app, &info.message, None);
+                    }
+                    Err(e) => {
+                        *self
+                            .core
+                            .update_status
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            (format!("Update failed: {e}"), StatusTone::Fault);
+                        self.sync_system(&app);
+                        self.show_toast(&app, &format!("Update install failed: {e}"), None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn event_sink(&self) -> EventSink {
+        let tx = self.tx.clone();
+        Arc::new(move |ev| {
+            let _ = tx.send(UiMsg::Session(ev));
+        })
+    }
+
+    fn show_toast(&mut self, app: &BoxonApp, msg: &str, undo: Option<UndoAction>) {
+        let s = app.global::<AppState>();
+        s.set_toast_message(SharedString::from(msg));
+        s.set_toast_undoable(undo.is_some());
+        s.set_toast_shown(true);
+        self.undo_action = undo;
+        self.toast_hide_at = Some(Instant::now() + Duration::from_secs(7));
+        self.binding.invalidate();
+    }
+
+    fn handle_toast_undo(&mut self) {
+        let Some(action) = self.undo_action.take() else {
+            return;
+        };
+        let Some(app) = self.app_weak.upgrade() else {
+            return;
+        };
+        self.toast_hide_at = None;
+        let s = app.global::<AppState>();
+        s.set_toast_shown(false);
+        s.set_toast_undoable(false);
+        match action {
+            UndoAction::RestorePreset(preset) => {
+                if let Err(e) = presets::write_user_preset(&self.core.config_dir, &preset) {
+                    self.show_toast(&app, &format!("Undo failed: {e}"), None);
+                    return;
+                }
+                self.sync_all(&app);
+                self.show_toast(&app, &format!("Restored preset {}.", preset.name), None);
+            }
+            UndoAction::RestoreConfig { previous, label } => {
+                if let Err(e) = self.core.save_and_sync_overlay(*previous) {
+                    self.show_toast(&app, &format!("Undo failed: {e}"), None);
+                    return;
+                }
+                self.sync_all(&app);
+                self.show_toast(&app, &format!("Restored {label}."), None);
+            }
+        }
+    }
+
+    fn sync_all(&self, app: &BoxonApp) {
+        self.sync_mode(app);
+        self.sync_library(app);
+        self.sync_updates_banner(app);
+        self.sync_tune(app);
+        self.sync_system(app);
+    }
+
+    fn sync_mode(&self, app: &BoxonApp) {
+        let cfg = self.core.config();
+        let (_, ui_style, swap_nintendo) = resolve_ui_prompt_style(
+            cfg.controller.prompt_style,
+            cfg.controller.nintendo_labels,
+            self.effective_slot0_family(),
+        );
+        let mode = app.global::<Mode>();
+        mode.set_light(!cfg.dark_theme);
+        mode.set_reduced_motion(cfg.reduced_motion);
+        mode.set_prompt_style(ui_style);
+        mode.set_nintendo_labels(swap_nintendo);
+        app.global::<Surface>()
+            .set_ui_nits((cfg.ui_nits as f32).clamp(80.0, 400.0));
+    }
+
+    fn sync_library(&self, app: &BoxonApp) {
+        let cfg = self.core.config();
+        let report = self
+            .core
+            .report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let selected = self.core.selected_title();
+        let launch = self
+            .core
+            .launch_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let warm = self
+            .core
+            .warm_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot();
+
+        let s = app.global::<AppState>();
+        s.set_library_folder(SharedString::from(if cfg.library_root.is_empty() {
+            "Not chosen"
+        } else {
+            cfg.library_root.as_str()
+        }));
+
+        let presets_list = load_presets_or_builtin(&self.core);
+        let matched = presets::find_matching_preset_id(&presets_list, &cfg)
+            .and_then(|id| presets_list.into_iter().find(|p| p.id == id))
+            .map(|p| p.name)
+            .unwrap_or_else(|| "Custom".to_owned());
+        s.set_hero_preset(SharedString::from(matched));
+
+        if let Some(ref title) = selected {
+            s.set_hero_title(SharedString::from(title.display_name.as_str()));
+            let shader = if matches!(launch, LaunchStatus::Warming) {
+                let frac = if warm.files_total == 1 && warm.shaders_total > 0 {
+                    (warm.shaders_done as f32 / warm.shaders_total as f32).clamp(0.0, 1.0)
+                } else if warm.files_total > 0 {
+                    (warm.files_done as f32 / warm.files_total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.05
+                };
+                s.set_hero_progress(frac);
+                ShaderState::Preparing
+            } else if self.core.is_title_shader_ready(title) {
+                s.set_hero_progress(1.0);
+                ShaderState::Ready
+            } else {
+                s.set_hero_progress(0.0);
+                ShaderState::Needed
+            };
+            s.set_hero_shader(shader);
+        } else {
+            s.set_hero_title(SharedString::from(if cfg.library_root.is_empty() {
+                "Pick a Library folder to start"
+            } else {
+                "No games found yet"
+            }));
+            s.set_hero_shader(ShaderState::Needed);
+            s.set_hero_progress(0.0);
+        }
+
+        let fps_band = self
+            .core
+            .last_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| {
+                let avg_fps = m.fps_p50.or(m.fps_mean)?;
+                if avg_fps <= 0.0 {
+                    return None;
+                }
+                let low_fps = m.fps_1pct_low.unwrap_or(avg_fps);
+                let p99 = m.fps_p99.unwrap_or(avg_fps);
+                Some(format!(
+                    "{avg_fps:.0} FPS · 1% low {low_fps:.0} · p99 {p99:.0}"
+                ))
+            })
+            .unwrap_or_default();
+        s.set_hero_fps_band(SharedString::from(fps_band));
+
+        let sel_id = selected.as_ref().map(|t| t.title_id.as_str());
+        let titles: Vec<LibraryTitle> = report
+            .entries
+            .iter()
+            .map(|e| {
+                let ready = self.core.is_title_shader_ready(e);
+                let status = if e.executable.is_none() {
+                    "Missing executable"
+                } else if ready {
+                    "Shaders ready"
+                } else {
+                    "Shaders not prepared"
+                };
+                LibraryTitle {
+                    id: SharedString::from(e.title_id.as_str()),
+                    title: SharedString::from(e.display_name.as_str()),
+                    status: SharedString::from(status),
+                    selected: Some(e.title_id.as_str()) == sel_id,
+                }
+            })
+            .collect();
+        s.set_library_titles(ModelRc::new(VecModel::from(titles)));
+    }
+
+    fn sync_updates_banner(&self, app: &BoxonApp) {
+        let dto_opt = self
+            .core
+            .update_check
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let installed = self
+            .core
+            .update_installed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let s = app.global::<AppState>();
+        if let Some(dto) = dto_opt
+            && dto.update_available
+            && !dto.skipped
+        {
+            s.set_update_visible(true);
+            s.set_update_channel(SharedString::from(match dto.channel {
+                UpdateChannel::Beta => "Beta",
+                UpdateChannel::Stable => "Stable",
+            }));
+            s.set_update_version(SharedString::from(dto.latest_version.as_str()));
+            s.set_update_reprep(dto.shader_reprep_required);
+            let can_restart = installed.is_some_and(|(_, r)| r) || dto.can_self_update;
+            s.set_update_can_restart(can_restart);
+        } else {
+            s.set_update_visible(false);
+        }
+    }
+
+    fn sync_tune(&self, app: &BoxonApp) {
+        let cfg = self.core.config();
+        let presets_list = load_presets_or_builtin(&self.core);
+        let matched = presets::find_matching_preset_id(&presets_list, &cfg);
+
+        let s = app.global::<AppState>();
+        let ui_presets: Vec<PresetItem> = presets_list
+            .iter()
+            .map(|p| PresetItem {
+                id: SharedString::from(p.id.as_str()),
+                name: SharedString::from(p.name.as_str()),
+                subtitle: SharedString::from(p.summary.as_str()),
+                origin: match p.origin {
+                    PresetOrigin::BuiltIn => UiPresetOrigin::BuiltIn,
+                    PresetOrigin::Yours => UiPresetOrigin::Yours,
+                    PresetOrigin::Measured => UiPresetOrigin::Measured,
+                },
+                selected: Some(p.id.as_str()) == matched.as_deref(),
+            })
+            .collect();
+        s.set_presets(ModelRc::new(VecModel::from(ui_presets)));
+        s.set_preset_modified(matched.is_none());
+
+        let suggestion_txt = self
+            .core
+            .session_suggestion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|sug| format!("{} — {}", sug.title, sug.detail))
+            .unwrap_or_default();
+        s.set_autotune_suggestion(SharedString::from(suggestion_txt));
+
+        let sections = self.build_live_tune_sections(&cfg);
+        s.set_tune_sections(ModelRc::new(VecModel::from(sections)));
+    }
+
+    fn build_live_tune_sections(&self, cfg: &GlobalConfig) -> Vec<SettingSection> {
+        let hw = self
+            .core
+            .hardware
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let probe_opt = self
+            .core
+            .measured_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let last_metrics = self
+            .core
+            .last_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let selected = self.core.selected_title();
+        let hdr_supported = hw.hdr10 != Some(false);
+        let consequences = probe_opt.as_ref().map(|probe| {
+            let prof = gpu::probe_system_profile(&hw, None);
+            gpu::consequence_estimates(&prof, probe, cfg)
+        });
+        let find_consequence = |key: &str| -> Option<String> {
+            consequences
+                .as_ref()?
+                .iter()
+                .find(|c| c.key == key)
+                .map(|c| c.text.clone())
+        };
+
+        let mut base = tune_sections(TuneOptions {
+            windowed: cfg.window_mode.eq_ignore_ascii_case("windowed"),
+            hdr: !cfg.hdr_mode.eq_ignore_ascii_case("sdr"),
+        });
+
+        for sec in &mut base {
+            if sec.id.as_str() == "advanced" {
+                sec.open = self.advanced_open;
+            }
+            let mut updated: Vec<SettingItem> = sec.items.iter().collect();
+            for item in &mut updated {
+                match item.id.as_str() {
+                    "tune.window-resolution" => {
+                        let idx = WINDOW_RESOLUTION_VALUES
+                            .iter()
+                            .position(|v| *v == cfg.output_resolution)
+                            .unwrap_or(2);
+                        set_sel(item, &WINDOW_RESOLUTIONS, idx);
+                    }
+                    "tune.display-mode" => {
+                        let idx = match cfg.window_mode.as_str() {
+                            "windowed" => 0,
+                            "fullscreen" => 2,
+                            _ => 1,
+                        };
+                        item.index = idx as i32;
+                        item.value_label =
+                            SharedString::from(["Windowed", "Borderless", "Fullscreen"][idx]);
+                    }
+                    "tune.fps-limit" => {
+                        let idx = fps_index_from_cfg(cfg.fps_title_native, cfg.fps_limit);
+                        set_sel(item, &FPS_LIMIT_LABELS, idx);
+                    }
+                    "tune.hdr" => {
+                        item.checked = !cfg.hdr_mode.eq_ignore_ascii_case("sdr");
+                        if !hdr_supported {
+                            item.disabled = true;
+                            item.disabled_reason = SharedString::from(
+                                "Connected display did not advertise HDR10.",
+                            );
+                        }
+                    }
+                    "tune.peak-brightness" => {
+                        let idx = nearest_u32_idx(&PEAK_NITS_VALUES, cfg.hdr_peak_nits);
+                        item.index = idx as i32;
+                        item.value_label = SharedString::from(PEAK_NITS_VALUES[idx].to_string());
+                    }
+                    "tune.performance" => {
+                        if let Some(ref m) = last_metrics
+                            && let Some(fps) = m.fps_p50.or(m.fps_mean)
+                            && fps > 0.0
+                        {
+                            let low = m.fps_1pct_low.unwrap_or(fps);
+                            let issues = m.faults.unwrap_or(0) + m.dropped_lists.unwrap_or(0);
+                            item.value_label = SharedString::from(format!(
+                                "{fps:.0} FPS · 1% low {low:.0} · {issues} issues"
+                            ));
+                            item.tone = if issues > 0 {
+                                StatusTone::Info
+                            } else {
+                                StatusTone::Ok
+                            };
+                        }
+                    }
+                    "tune.shaders" => {
+                        let ready = selected
+                            .as_ref()
+                            .is_some_and(|t| self.core.is_title_shader_ready(t));
+                        item.value_label =
+                            SharedString::from(if ready { "Prepared" } else { "Not prepared" });
+                        item.tone = if ready {
+                            StatusTone::Ok
+                        } else {
+                            StatusTone::Info
+                        };
+                    }
+                    "tune.console-profile" => {
+                        let idx = usize::from(cfg.console_profile == "series-x");
+                        item.index = idx as i32;
+                        item.value_label = SharedString::from(if idx == 1 {
+                            "Series X"
+                        } else {
+                            "Series S"
+                        });
+                        if let Some(summary) = canonical_profile_summary(&cfg.console_profile) {
+                            item.consequence = SharedString::from(summary);
+                        } else if cfg.console_profile == "custom" {
+                            item.consequence = SharedString::from(
+                                "Custom tuning active — step to snap to locked Series S or Series X defaults.",
+                            );
+                        }
+                    }
+                    "tune.render-scale" => {
+                        let idx = nearest_f32_idx(&RENDER_SCALE_VALUES, cfg.render_scale);
+                        item.index = idx as i32;
+                        let labels = ["50%", "67%", "75%", "85%", "90%", "100%"];
+                        item.value_label = SharedString::from(labels[idx]);
+                        let key = match idx {
+                            1 => "render_scale_067",
+                            2 => "render_scale_075",
+                            4 => "render_scale_090",
+                            5 => "render_scale_100",
+                            _ => "render_scale_067",
+                        };
+                        if let Some(text) = find_consequence(key) {
+                            item.consequence = SharedString::from(text);
+                        }
+                    }
+                    "tune.scaling-filter" => {
+                        let norm = config::normalize_scaling_filter(&cfg.scaling_filter);
+                        let idx = SCALING_FILTER_VALUES
+                            .iter()
+                            .position(|v| *v == norm)
+                            .unwrap_or(0);
+                        set_sel(
+                            item,
+                            &["Console default", "Sharp spatial (RCAS)", "Bilinear"],
+                            idx,
+                        );
+                    }
+                    "tune.dynamic-governor" => {
+                        set_sel(
+                            item,
+                            &DYNAMIC_GOVERNOR_LABELS,
+                            dynamic_governor_index(&cfg.dynamic_profile),
+                        );
+                    }
+                    "tune.ray-tracing" => {
+                        item.checked = cfg.rt_enabled;
+                        if let Some(text) = find_consequence("rt_enabled") {
+                            item.consequence = SharedString::from(text);
+                        }
+                    }
+                    "tune.vsync" => {
+                        let idx = VSYNC_VALUES
+                            .iter()
+                            .position(|v| *v == cfg.present_mode)
+                            .unwrap_or(2);
+                        set_sel(
+                            item,
+                            &[
+                                "Sync (VSync)",
+                                "Low-latency (Mailbox)",
+                                "Off (Immediate)",
+                            ],
+                            idx,
+                        );
+                    }
+                    "tune.anisotropic" => {
+                        let idx = ANISO_VALUES
+                            .iter()
+                            .position(|v| *v == cfg.aniso)
+                            .unwrap_or(0);
+                        set_sel(item, &["Off", "4x", "8x", "16x"], idx);
+                    }
+                    "tune.sharpening" => {
+                        let idx = nearest_f32_idx(&SHARPEN_VALUES, cfg.sharpen);
+                        set_sel(item, &["Off", "Low", "Medium", "High"], idx);
+                    }
+                    "tune.shadow-quality" => {
+                        let idx = usize::from(cfg.shadow_scale != "half");
+                        set_sel(item, &["Half (faster)", "Native (100%)"], idx);
+                    }
+                    "tune.vrs" => {
+                        item.checked = !cfg.vrs_mode.eq_ignore_ascii_case("off");
+                    }
+                    _ => {}
+                }
+            }
+            sec.items = ModelRc::new(VecModel::from(updated));
+        }
+        base
+    }
+
+    fn sync_system(&self, app: &BoxonApp) {
+        let cfg = self.core.config();
+        let leanback = app.global::<Mode>().get_shell() == Shell::Leanback;
+        let kind = detect_install_kind();
+        let hw = self
+            .core
+            .hardware
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let update_status = self
+            .core
+            .update_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let rollback_opt = available_rollback(&self.core.data_dir());
+
+        let mut sections = system_sections(SystemOptions {
+            leanback,
+            system_package: !kind.can_self_update(),
+            developer: cfg.developer_mode,
+        });
+
+        let mut gpu_labels = vec!["Automatic".to_owned()];
+        for g in &hw.gpus {
+            gpu_labels.push(g.name.clone());
+        }
+        let gpu_idx = if cfg.gpu_selector.trim().is_empty() {
+            0
+        } else {
+            hw.gpus
+                .iter()
+                .position(|g| g.selector == cfg.gpu_selector || g.name == cfg.gpu_selector)
+                .map(|i| i + 1)
+                .unwrap_or(0)
+        };
+
+        for sec in &mut sections {
+            let mut updated: Vec<SettingItem> = sec.items.iter().collect();
+            for item in &mut updated {
+                match item.id.as_str() {
+                    "system.layout" => {
+                        let idx = usize::from(leanback);
+                        set_sel(item, &["Desktop", "Leanback"], idx);
+                    }
+                    "system.appearance" => {
+                        let idx = usize::from(!cfg.dark_theme);
+                        if !leanback {
+                            set_sel(item, &["Dark", "Light"], idx);
+                        }
+                    }
+                    "system.graphics-card" => {
+                        item.count = gpu_labels.len() as i32;
+                        item.index = gpu_idx as i32;
+                        item.value_label = SharedString::from(
+                            gpu_labels.get(gpu_idx).map(String::as_str).unwrap_or("Automatic"),
+                        );
+                    }
+                    "system.sounds" => item.checked = cfg.ui_sounds,
+                    "system.vibration" => {
+                        item.checked = cfg.ui_haptics && cfg.rumble_gain_db > -29.0;
+                    }
+                    "system.reduced-motion" => item.checked = cfg.reduced_motion,
+                    "system.menu-brightness" => {
+                        let idx = ui_nits_index(cfg.ui_nits);
+                        set_sel(item, &UI_NITS_LABELS, idx);
+                    }
+                    "system.gamescope" => item.checked = cfg.use_gamescope,
+                    "system.controllers" => {
+                        item.value_label = SharedString::from(self.controllers_button_summary());
+                    }
+                    "system.trigger-resistance" => {
+                        let norm = config::normalize_trigger_haptics(&cfg.trigger_haptics);
+                        let idx = TRIGGER_VALUES.iter().position(|v| *v == norm).unwrap_or(2);
+                        set_sel(item, &["Off", "Light", "Medium", "Strong"], idx);
+                    }
+                    "system.lightbar" => {
+                        let norm = config::normalize_controller_lightbar(&cfg.controller_lightbar);
+                        let idx = LIGHTBAR_VALUES.iter().position(|v| *v == norm).unwrap_or(0);
+                        set_sel(
+                            item,
+                            &["Dynamic", "Off", "Blue", "Red", "Green", "White", "Purple"],
+                            idx,
+                        );
+                    }
+                    "system.rumble-gain" => {
+                        let idx = nearest_f32_idx(&RUMBLE_GAIN_VALUES, cfg.rumble_gain_db);
+                        set_sel(
+                            item,
+                            &[
+                                "25% (-12 dB)",
+                                "50% (-6 dB)",
+                                "75% (-3 dB)",
+                                "100% (0 dB)",
+                                "Boost (+3 dB)",
+                            ],
+                            idx,
+                        );
+                    }
+                    "system.audio-reverb" => item.checked = cfg.xdsp_reverb,
+                    "system.library-folder" => {
+                        item.consequence = SharedString::from(if cfg.library_root.is_empty() {
+                            "Not chosen".to_owned()
+                        } else {
+                            cfg.library_root.clone()
+                        });
+                    }
+                    "system.saves-folder" => {
+                        item.consequence = SharedString::from(self.core.data_dir().display().to_string());
+                    }
+                    "system.cache-folder" => {
+                        item.consequence = SharedString::from(self.core.cache_dir().display().to_string());
+                    }
+                    "updates.installed" => {
+                        item.value_label =
+                            SharedString::from(format!("v{CURRENT_VERSION} ({})", kind.label()));
+                    }
+                    "updates.status" => {
+                        item.value_label = SharedString::from(update_status.0.as_str());
+                        item.tone = update_status.1;
+                    }
+                    "updates.channel" => {
+                        let idx = usize::from(
+                            UpdateChannel::parse(&cfg.update_channel) == UpdateChannel::Beta,
+                        );
+                        set_sel(item, &["Stable", "Beta"], idx);
+                    }
+                    "updates.auto-check" => item.checked = cfg.auto_check_updates,
+                    "updates.check-now" => {
+                        let has_update = self
+                            .core
+                            .update_check
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            .is_some_and(|d| d.update_available && !d.skipped && d.can_self_update);
+                        item.action_label =
+                            SharedString::from(if has_update { "Install now" } else { "Check" });
+                    }
+                    "updates.rollback" => {
+                        if kind.can_self_update() && rollback_opt.is_none() {
+                            item.disabled = true;
+                            item.disabled_reason = SharedString::from(
+                                "No previous version snapshot saved yet.",
+                            );
+                        } else if let Some(ref rb) = rollback_opt {
+                            item.consequence = SharedString::from(format!(
+                                "Restore previous version {}.",
+                                rb.version
+                            ));
+                        }
+                    }
+                    "support.vulkan" => apply_hw_check(item, &hw.checks, "graphics"),
+                    "support.wine" => apply_hw_check(item, &hw.checks, "runtime"),
+                    "support.gamepad" => {
+                        if let Some(p) = self.gamepad.connected_pads().first() {
+                            let bus_tag = match p.wireless {
+                                Some(true) => "Bluetooth",
+                                Some(false) => "USB",
+                                None => self
+                                    .sysfs_devices
+                                    .first()
+                                    .map_or("Connected", |d| device_bus_label(d.bus)),
+                            };
+                            let raw_name = self
+                                .sysfs_devices
+                                .first()
+                                .filter(|d| !d.name.is_empty())
+                                .map(|d| d.name.as_str())
+                                .unwrap_or(p.raw_name.as_str());
+                            item.value_label = SharedString::from(p.display_label());
+                            item.consequence = SharedString::from(format!(
+                                "{raw_name} ({:04x}:{:04x} · {bus_tag} · SDL3 active)",
+                                p.vendor, p.product
+                            ));
+                            item.tone = StatusTone::Ok;
+                        } else if let Some(d) = self.sysfs_devices.first() {
+                            item.value_label = SharedString::from(device_display_label(d));
+                            item.consequence = SharedString::from(format!(
+                                "{} ({}:{} · {})",
+                                d.name,
+                                d.vendor,
+                                d.product,
+                                device_bus_label(d.bus)
+                            ));
+                            item.tone = StatusTone::Ok;
+                        } else {
+                            item.value_label = SharedString::from("None connected");
+                            item.consequence = SharedString::from(
+                                "Connect a controller over USB or Bluetooth, or use Keyboard bindings.",
+                            );
+                            item.tone = StatusTone::Info;
+                        }
+                    }
+                    "dev.enabled" => item.checked = cfg.developer_mode,
+                    "dev.launch-mode" => {
+                        let idx = LAUNCH_MODES
+                            .iter()
+                            .position(|m| *m == cfg.launch_mode)
+                            .unwrap_or(0);
+                        set_sel(
+                            item,
+                            &[
+                                "Normal",
+                                "Diagnostic",
+                                "PortWatch (RT On)",
+                                "PortWatch (RT Off)",
+                            ],
+                            idx,
+                        );
+                    }
+                    "dev.mini-hud" => {
+                        let idx = MINI_HUD_VALUES
+                            .iter()
+                            .position(|v| *v == cfg.mini_hud)
+                            .unwrap_or(0);
+                        set_sel(item, &["Off", "Compact", "Detailed"], idx);
+                    }
+                    "dev.live-log" => item.checked = cfg.diagnostic_log,
+                    "dev.streaming-pool" => {
+                        let idx = nearest_u32_idx(&STREAMING_POOL_VALUES, cfg.streaming_budget_mb);
+                        set_sel(
+                            item,
+                            &["Auto", "512 MB", "1024 MB", "2048 MB", "4096 MB"],
+                            idx,
+                        );
+                    }
+                    "dev.detile-budget" => {
+                        let idx = nearest_u32_idx(&DETILE_BUDGET_VALUES, cfg.refresh_mb);
+                        set_sel(item, &["32 MB", "64 MB", "128 MB", "256 MB"], idx);
+                    }
+                    "dev.mip-drop" => {
+                        let idx = usize::from(cfg.mip_drop.min(2));
+                        set_sel(item, &["0 (Native)", "1", "2"], idx);
+                    }
+                    "dev.lod-dither" => item.checked = cfg.quad_sample_fades,
+                    "dev.raw-gpu" => {
+                        let idx = match cfg.gpu_selector.trim() {
+                            "0" => 1,
+                            "1" => 2,
+                            "2" => 3,
+                            _ => 0,
+                        };
+                        set_sel(item, &["Auto", "0", "1", "2"], idx);
+                    }
+                    "dev.binary-path" => {
+                        item.consequence = SharedString::from(if cfg.runtime_path.is_empty() {
+                            "Using installed Boxon runtime".to_owned()
+                        } else {
+                            cfg.runtime_path.clone()
+                        });
+                    }
+                    "dev.wine-path" => {
+                        item.consequence = SharedString::from(if cfg.wine_path.is_empty() {
+                            "Using automatic Wine/Proton lookup".to_owned()
+                        } else {
+                            cfg.wine_path.clone()
+                        });
+                    }
+                    "dev.extra-args" => {
+                        item.consequence = SharedString::from(if cfg.extra_args.is_empty() {
+                            "None".to_owned()
+                        } else {
+                            cfg.extra_args.join(" ")
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            sec.items = ModelRc::new(VecModel::from(updated));
+        }
+
+        app.global::<AppState>()
+            .set_system_sections(ModelRc::new(VecModel::from(sections)));
+    }
+
+    fn sync_saves(&self, app: &BoxonApp) {
+        let data_dir = self.core.data_dir();
+        let containers = saves::list_containers_enriched(&data_dir, None).unwrap_or_default();
+        let mut items = Vec::new();
+        for c in containers {
+            let kb = c.total_bytes.div_ceil(1024);
+            items.push(SaveItem {
+                id: SharedString::from(format!("slot:{}", c.container_name)),
+                title: SharedString::from(c.display_name),
+                when: SharedString::from(c.age_label),
+                meta: SharedString::from(format!(
+                    "{} · {} files · {} KB",
+                    c.format_tag, c.file_count, kb
+                )),
+                primary_label: SharedString::from("Back up"),
+                secondary_label: SharedString::from("Export"),
+                can_delete: false,
+            });
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backups = saves::list_backups(&data_dir.join("backups")).unwrap_or_default();
+        for b in backups {
+            if let Some(name) = b.path.file_name().and_then(|n| n.to_str()) {
+                items.push(SaveItem {
+                    id: SharedString::from(format!("bak:{name}")),
+                    title: SharedString::from(format!("Backup ({})", b.label)),
+                    when: SharedString::from(saves::age_label(
+                        Some(b.created_unix_secs),
+                        now_secs,
+                    )),
+                    meta: SharedString::from(format!(
+                        "{} slots · {} files",
+                        b.slot_count, b.file_count
+                    )),
+                    primary_label: SharedString::from("Restore"),
+                    secondary_label: SharedString::default(),
+                    can_delete: true,
+                });
+            }
+        }
+        let s = app.global::<AppState>();
+        if items.is_empty() {
+            s.set_sheet_body(SharedString::from(
+                "No save slots or backups found yet. Saves appear here once a game creates them.",
+            ));
+        } else {
+            s.set_sheet_body(SharedString::default());
+        }
+        s.set_saves(ModelRc::new(VecModel::from(items)));
+    }
+
+    fn populate_sheet(&mut self, app: &BoxonApp, kind: SheetKind) {
+        let s = app.global::<AppState>();
+        if kind != SheetKind::PresetImport && kind != SheetKind::SaveImport {
+            self.pending_import_preset = None;
+            self.pending_import_save = None;
+        }
+        match kind {
+            SheetKind::None => {
+                s.set_sheet_title(SharedString::default());
+                s.set_sheet_body(SharedString::default());
+                s.set_sheet_sections(ModelRc::default());
+            }
+            SheetKind::Saves => {
+                s.set_sheet_title(SharedString::from("Saves & backups"));
+                self.sync_saves(app);
+            }
+            SheetKind::PresetImport => {
+                s.set_sheet_title(SharedString::from("Import preset"));
+                if s.get_input_text().is_empty() {
+                    s.set_sheet_body(SharedString::from(
+                        "Choose or paste a .boxon-preset.toml path, then click Preview to inspect changes before saving.",
+                    ));
+                }
+            }
+            SheetKind::PresetSave => {
+                s.set_sheet_title(SharedString::from("Save as preset"));
+                if s.get_input_text().trim().is_empty() {
+                    s.set_input_text(SharedString::from("My preset"));
+                }
+            }
+            SheetKind::SaveImport => {
+                s.set_sheet_title(SharedString::from("Import save"));
+                if s.get_input_text().is_empty() {
+                    s.set_sheet_body(SharedString::from(
+                        "Choose or paste a save file (.asav2 or blob), then click Preview to check where it goes.",
+                    ));
+                }
+            }
+            SheetKind::WhatsNew => {
+                s.set_sheet_title(SharedString::from("What's new"));
+                let notes = self
+                    .core
+                    .update_check
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .filter(|d| !d.release_notes.trim().is_empty())
+                    .map(|d| format!("Boxon {} ({})\n\n{}", d.latest_version, d.channel.as_str(), d.release_notes))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Boxon v{CURRENT_VERSION}\n\nMachined Case native Slint shell, measured Vulkan auto-tune, portable .boxon-preset.toml presets, dated save backups, and HDR-aware in-game Quick Menu."
+                        )
+                    });
+                s.set_sheet_body(SharedString::from(notes));
+            }
+            SheetKind::ReportProblem => {
+                s.set_sheet_title(SharedString::from("Report a problem"));
+                // INVARIANT (#339, Rule #1): Screenshot attach starts OFF on every sheet open.
+                s.set_report_attach(false);
+                self.refresh_report_preview(app);
+            }
+            SheetKind::TitleOverrides => {
+                let title_name = self
+                    .core
+                    .selected_title()
+                    .map(|t| t.display_name)
+                    .unwrap_or_else(|| "Title overrides".to_owned());
+                s.set_sheet_title(SharedString::from(format!("Overrides · {title_name}")));
+                self.sync_title_overrides_sheet(app);
+            }
+            SheetKind::Controllers => {
+                s.set_sheet_title(SharedString::from("Controllers"));
+                self.refresh_detected_devices();
+                self.sync_controllers_sheet(app);
+            }
+            SheetKind::Keyboard => {
+                s.set_sheet_title(SharedString::from("Keyboard bindings"));
+                self.sync_keyboard_sheet(app);
+            }
+            SheetKind::StoragePaths => {
+                s.set_sheet_title(SharedString::from("Folders & launch paths"));
+                self.sync_storage_paths_sheet(app);
+            }
+            SheetKind::Diagnostics => {
+                s.set_sheet_title(SharedString::from("Diagnostics"));
+                s.set_sheet_body(SharedString::from(self.core.build_diagnostics()));
+            }
+        }
+    }
+
+    fn sync_title_overrides_sheet(&self, app: &BoxonApp) {
+        let Some(title) = self.core.selected_title() else {
+            app.global::<AppState>().set_sheet_sections(ModelRc::new(VecModel::from(vec![section(
+                "overrides",
+                "PER-TITLE OVERRIDES",
+                false,
+                true,
+                vec![readout(
+                    "ov.none",
+                    "No game selected",
+                    "Select a title in Library first.",
+                    "—",
+                    StatusTone::None,
+                )],
+            )])));
+            return;
+        };
+        let ov = load_title_override(&self.core.config_dir.join("titles"), &title.title_id)
+            .unwrap_or_default();
+        let prof_idx = match ov.console_profile.as_deref() {
+            Some("series-s") => 1,
+            Some("series-x") => 2,
+            Some("custom") => 3,
+            _ => 0,
+        };
+        let scale_idx = match ov.render_scale {
+            None => 0,
+            Some(s) => nearest_f32_idx(&RENDER_SCALE_VALUES, s) + 1,
+        };
+        let fps_idx = if ov.fps_title_native == Some(true) {
+            1
+        } else if ov.fps_limit == Some(0) && ov.fps_title_native == Some(false) {
+            5
+        } else {
+            match ov.fps_limit {
+                None => 0,
+                Some(30) => 2,
+                Some(60) => 3,
+                Some(120) => 4,
+                Some(_) => 3,
+            }
+        };
+        let rows = vec![
+            selector(
+                "ov.profile",
+                "Console profile override",
+                "Overrides global profile only for this title.",
+                &["Inherit", "Series S", "Series X", "Custom"],
+                prof_idx,
+            ),
+            selector(
+                "ov.scale",
+                "Render scale override",
+                "Resolution multiplier override for this title.",
+                &["Inherit", "50%", "67%", "75%", "85%", "90%", "100%"],
+                scale_idx,
+            ),
+            selector(
+                "ov.fps",
+                "FPS limit override",
+                "Frame pacing cap override for this title.",
+                &["Inherit", "Game default", "30", "60", "120", "Unlimited"],
+                fps_idx,
+            ),
+            hold(
+                "ov.reset",
+                "Reset title overrides",
+                "Restores all settings for this title back to global defaults.",
+                "Reset",
+            ),
+        ];
+        app.global::<AppState>()
+            .set_sheet_sections(ModelRc::new(VecModel::from(vec![section(
+                "overrides",
+                "PER-TITLE OVERRIDES",
+                false,
+                true,
+                rows,
+            )])));
+    }
+
+    fn sync_controllers_sheet(&self, app: &BoxonApp) {
+        let cfg = self.core.config();
+        let view = controllers::controllers_view(
+            cfg.controller.clone(),
+            self.active_controller_profile.clone(),
+        );
+        let prof_labels: Vec<&str> = view.profiles.iter().map(|p| p.label).collect();
+        let prof_idx = view
+            .profiles
+            .iter()
+            .position(|p| p.key == view.profile)
+            .unwrap_or(0);
+        let prompt_idx = match cfg.controller.prompt_style {
+            PromptStyle::Auto => 0,
+            PromptStyle::Xbox => 1,
+            PromptStyle::PlayStation => 2,
+            PromptStyle::Nintendo => 3,
+        };
+        let leds_idx = usize::from(cfg.controller.player_leds == PlayerLeds::Off);
+        let backend_idx = match cfg.controller.input_backend {
+            BackendRequest::Auto => 0,
+            BackendRequest::Unixlib => 1,
+            BackendRequest::Hid => 2,
+            BackendRequest::Native => 3,
+        };
+
+        // 1. Live connected hardware section
+        let mut connected_rows = Vec::new();
+        for (idx, d) in self.sysfs_devices.iter().enumerate() {
+            let driven: Vec<&str> = d
+                .family
+                .features
+                .iter()
+                .filter(|f| f.state == "driven")
+                .map(|f| f.label)
+                .collect();
+            let driven_str = if driven.is_empty() {
+                "None".to_owned()
+            } else {
+                driven.join(", ")
+            };
+            let ids = if !d.vendor.is_empty() && !d.product.is_empty() {
+                format!("{}:{}", d.vendor, d.product)
+            } else {
+                "unknown ID".to_owned()
+            };
+            let mut detail = format!("{} ({}) · Driven: {}", d.name, ids, driven_str);
+            if !d.note.is_empty() {
+                detail.push_str(&format!(" · {}", d.note));
+            }
+            let tone = if d.mapping == "missing" {
+                StatusTone::Info
+            } else {
+                StatusTone::Ok
+            };
+            connected_rows.push(readout(
+                &format!("ctrl.dev.{idx}"),
+                device_display_label(d),
+                &detail,
+                &format!("{} · {}", d.family.group, device_bus_label(d.bus)),
+                tone,
+            ));
+        }
+        if connected_rows.is_empty() {
+            connected_rows.push(readout(
+                "ctrl.dev.none",
+                "No controller connected",
+                "Plug in a controller via USB or Bluetooth, then select Refresh.",
+                "None",
+                StatusTone::Info,
+            ));
+        }
+        connected_rows.push(button(
+            "ctrl.detect",
+            "Refresh controllers",
+            "Re-scans connected USB and Bluetooth controllers.",
+            "Refresh",
+            "",
+        ));
+
+        // 2. Controller settings section
+        let slot0_fam = self.effective_slot0_family();
+        let (resolved_style, _, _) = resolve_ui_prompt_style(
+            cfg.controller.prompt_style,
+            cfg.controller.nintendo_labels,
+            slot0_fam,
+        );
+        let style_label = prompt_style_label(resolved_style);
+        let primary_label = self
+            .gamepad
+            .connected_pads()
+            .first()
+            .map(ConnectedPad::display_label)
+            .or_else(|| {
+                self.sysfs_devices
+                    .first()
+                    .map(|d| device_display_label(d).to_owned())
+            });
+        let prompt_consequence = match cfg.controller.prompt_style {
+            PromptStyle::Auto => match primary_label {
+                Some(ref pad) => {
+                    format!("Active: {style_label} prompts (auto-detected from {pad}).")
+                }
+                None => format!(
+                    "Active: {style_label} prompts (default when no pad is connected)."
+                ),
+            },
+            manual => {
+                let auto_resolved = PromptStyle::Auto.resolve(slot0_fam);
+                if let Some(ref pad) = primary_label
+                    && auto_resolved != manual
+                {
+                    format!(
+                        "Active: {style_label} prompts (manual override — connected controller is {pad}; choose Auto to match it)."
+                    )
+                } else {
+                    format!("Active: {style_label} prompts.")
+                }
+            }
+        };
+
+        let profile_label = prof_labels
+            .get(prof_idx)
+            .copied()
+            .unwrap_or("All controllers");
+        let profile_consequence = if view
+            .profiles
+            .get(prof_idx)
+            .is_some_and(|p| p.customized)
+        {
+            format!("Editing {profile_label} (custom bindings saved).")
+        } else {
+            "Choose All controllers or a specific model to customize button bindings.".to_owned()
+        };
+
+        let settings_rows = vec![
+            selector(
+                "ctrl.prompt-style",
+                "Button prompt labels",
+                &prompt_consequence,
+                &["Auto", "Xbox", "PlayStation", "Nintendo"],
+                prompt_idx,
+            ),
+            selector(
+                "ctrl.profile",
+                "Controller profile",
+                &profile_consequence,
+                &prof_labels,
+                prof_idx,
+            ),
+            toggle(
+                "ctrl.nintendo-labels",
+                "Match Nintendo A/B & X/Y labels",
+                "Reads Switch-style pads by printed face label rather than physical position.",
+                cfg.controller.nintendo_labels,
+            ),
+            selector(
+                "ctrl.player-leds",
+                "Player indicator LEDs",
+                "Slot LEDs on supported controllers.",
+                &["Slot (1-4)", "Off"],
+                leds_idx,
+            ),
+            selector(
+                "ctrl.input-backend",
+                "Input backend",
+                "Which host driver reads physical controllers.",
+                &["Auto", "Unixlib (SDL3)", "HID", "Native"],
+                backend_idx,
+            ),
+            hold(
+                "ctrl.reset-profile",
+                "Reset profile bindings",
+                "Restores the active controller profile to inherited defaults.",
+                "Reset",
+            ),
+        ];
+
+        // 3. Button bindings section for the active profile
+        let mut target_labels = Vec::with_capacity(view.targets.len() + 1);
+        target_labels.push("Unbound");
+        target_labels.extend(view.targets.iter().map(|t| t.label));
+        let mut target_ids = Vec::with_capacity(view.targets.len() + 1);
+        target_ids.push(UNBOUND);
+        target_ids.extend(view.targets.iter().map(|t| t.id));
+
+        let label_for_target = |tid: &str| -> &str {
+            target_ids
+                .iter()
+                .position(|id| *id == tid)
+                .and_then(|idx| target_labels.get(idx).copied())
+                .unwrap_or("Unbound")
+        };
+
+        let mut binding_rows = Vec::with_capacity(view.controls.len());
+        for c in &view.controls {
+            let cur_idx = target_ids
+                .iter()
+                .position(|id| *id == c.target)
+                .unwrap_or(0);
+            let inherited_label = label_for_target(c.inherited);
+            let consequence = if view.profile == "all" {
+                if c.target == c.inherited {
+                    format!("Default for all controllers ({inherited_label}).")
+                } else {
+                    format!("Applies to all controllers (default: {inherited_label}).")
+                }
+            } else if c.target == c.inherited {
+                format!("Inherits All controllers ({inherited_label}).")
+            } else {
+                format!("Overrides All controllers for {profile_label} (inherited: {inherited_label}).")
+            };
+            binding_rows.push(selector(
+                &format!("ctrl.bind.{}", c.id),
+                c.label,
+                &consequence,
+                &target_labels,
+                cur_idx,
+            ));
+        }
+
+        app.global::<AppState>().set_sheet_sections(ModelRc::new(VecModel::from(vec![
+            section("connected-controllers", "CONNECTED CONTROLLERS", false, true, connected_rows),
+            section("controllers", "CONTROLLER SETTINGS", false, true, settings_rows),
+            section("controller-bindings", "BUTTON BINDINGS", false, true, binding_rows),
+        ])));
+    }
+
+    fn sync_keyboard_sheet(&self, app: &BoxonApp) {
+        let cfg = self.core.config();
+        let view = keys::key_bindings_view(cfg.key_bindings.clone(), cfg.key_layout.clone(), None);
+        let layout_idx = KEY_LAYOUT_VALUES
+            .iter()
+            .position(|l| *l == cfg.key_layout)
+            .unwrap_or(0);
+        let mut rows = vec![
+            selector(
+                "keys.layout",
+                "Keyboard layout",
+                &format!(
+                    "Effective layout: {}{}",
+                    view.effective_layout.to_uppercase(),
+                    view.detected
+                        .map(|d| format!(" (detected {d})"))
+                        .unwrap_or_default()
+                ),
+                &["Auto", "QWERTY", "AZERTY", "QWERTZ"],
+                layout_idx,
+            ),
+            hold(
+                "keys.reset-all",
+                "Reset all key bindings",
+                "Restores every stand-in action key to layout defaults.",
+                "Reset all",
+            ),
+        ];
+        for act in view.actions.into_iter().take(12) {
+            let bound = act
+                .keys
+                .iter()
+                .map(|k| k.label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            rows.push(readout(
+                &format!("keys.action.{}", act.id),
+                act.label,
+                &format!("Group: {} ({})", act.group, act.kind),
+                if bound.is_empty() { "Unbound" } else { &bound },
+                if act.is_default {
+                    StatusTone::None
+                } else {
+                    StatusTone::Info
+                },
+            ));
+        }
+        app.global::<AppState>()
+            .set_sheet_sections(ModelRc::new(VecModel::from(vec![section(
+                "keyboard",
+                "KEYBOARD STAND-IN BINDINGS",
+                false,
+                true,
+                rows,
+            )])));
+    }
+
+    fn sync_storage_paths_sheet(&self, app: &BoxonApp) {
+        let cfg = self.core.config();
+        let wine_desc = if cfg.wine_path.is_empty() {
+            "Automatic".to_owned()
+        } else {
+            cfg.wine_path.clone()
+        };
+        let lib_desc = if cfg.library_root.is_empty() {
+            "Not set".to_owned()
+        } else {
+            cfg.library_root.clone()
+        };
+        let rt_desc = if cfg.runtime_path.is_empty() {
+            "Automatic".to_owned()
+        } else {
+            cfg.runtime_path.clone()
+        };
+        let rows = vec![
+            button("paths.library", "Library folder", &lib_desc, "Choose", ""),
+            button(
+                "paths.saves",
+                "Saves & data folder",
+                &self.core.data_dir().display().to_string(),
+                "Choose",
+                "",
+            ),
+            button(
+                "paths.cache",
+                "Shader cache folder",
+                &self.core.cache_dir().display().to_string(),
+                "Choose",
+                "",
+            ),
+            button("paths.runtime", "Custom translation layer", &rt_desc, "Choose", ""),
+            button("paths.wine", "Custom Wine path", &wine_desc, "Choose", ""),
+            button(
+                "paths.open-data",
+                "Open data folder",
+                "Opens your Boxon saves & reports directory.",
+                "Open",
+                "",
+            ),
+            hold(
+                "paths.clear-custom",
+                "Reset custom paths & args",
+                "Restores automatic runtime, Wine, and extra args.",
+                "Reset",
+            ),
+        ];
+        app.global::<AppState>()
+            .set_sheet_sections(ModelRc::new(VecModel::from(vec![section(
+                "storage-paths",
+                "PATHS",
+                false,
+                true,
+                rows,
+            )])));
+    }
+
+    fn refresh_report_preview(&self, app: &BoxonApp) {
+        let s = app.global::<AppState>();
+        let notes = s.get_report_text().to_string();
+        let kind = infer_report_kind(&notes);
+        let summary = if notes.trim().is_empty() {
+            "Launcher problem report".to_owned()
+        } else {
+            notes
+                .lines()
+                .next()
+                .unwrap_or("Launcher problem report")
+                .chars()
+                .take(80)
+                .collect()
+        };
+        let snap = self.core.snapshot_for_telemetry();
+        let data_dir = self.core.data_dir();
+        let channel = snap.cfg.update_channel.clone();
+        match telemetry::build_report_draft(
+            &snap,
+            &data_dir,
+            &channel,
+            Some(kind),
+            Some(&summary),
+            Some(&notes),
+            true,
+            true,
+            None,
+        ) {
+            Ok(draft) => {
+                let privacy = if s.get_report_attach() {
+                    "Private screenshot attached (sent ONLY on encrypted Send; stripped from local files and GitHub).\n\n"
+                } else {
+                    "No screenshot attached.\n\n"
+                };
+                s.set_report_preview(SharedString::from(format!("{privacy}{}", draft.pretty_json)));
+            }
+            Err(e) => {
+                s.set_report_preview(SharedString::from(format!("Could not prepare draft: {e}")));
+            }
+        }
+    }
+
+    fn handle_secondary_x(&mut self, node_id: &str) {
+        if let Some(rest) = node_id.strip_prefix("preset.")
+            && let Some((pid, _)) = rest.split_once('.')
+        {
+            self.handle_activate(&format!("preset.{pid}.export"));
+            return;
+        }
+        if let Some(rest) = node_id.strip_prefix("saves.save.")
+            && let Some((sid, _)) = rest.split_once('.')
+        {
+            self.handle_activate(&format!("saves.save.{sid}.secondary"));
+        }
+    }
+
+    fn handle_secondary_y(&mut self, node_id: &str) {
+        let Some(app) = self.app_weak.upgrade() else {
+            return;
+        };
+        if let Some(rest) = node_id.strip_prefix("preset.")
+            && let Some((pid, _)) = rest.split_once('.')
+            && pid != "modified"
+        {
+            let target = format!("preset.{pid}.delete");
+            app.global::<Focus>().set_current(SharedString::from(target.as_str()));
+            self.binding.engine().borrow_mut().request_focus(&target);
+            self.binding.invalidate();
+            self.show_toast(&app, "Hold Confirm on Delete to remove this preset.", None);
+        }
+    }
+
+    fn handle_step(&mut self, id: &str, delta: i32) -> bool {
+        let Some(app) = self.app_weak.upgrade() else {
+            return false;
+        };
+        if id == "autotune.mode" {
+            let s = app.global::<AppState>();
+            let next = wrap_step(s.get_autotune_index().max(0) as usize, 2, delta);
+            s.set_autotune_index(next as i32);
+            return true;
+        }
+        if id.starts_with("tune.") && self.step_tune(&app, id, delta) {
+            return true;
+        }
+        if (id.starts_with("system.") || id.starts_with("updates.") || id.starts_with("dev."))
+            && self.step_system_or_dev(&app, id, delta)
+        {
+            return true;
+        }
+        if id.starts_with("ov.") || id.starts_with("ctrl.") || id.starts_with("keys.") {
+            return self.step_sheet(&app, id, delta);
+        }
+        false
+    }
+
+    fn step_tune(&mut self, app: &BoxonApp, id: &str, delta: i32) -> bool {
+        let mut cfg = self.core.config();
+        let mut customizes_locked = false;
+        match id {
+            "tune.window-resolution" => {
+                let cur = WINDOW_RESOLUTION_VALUES
+                    .iter()
+                    .position(|v| *v == cfg.output_resolution)
+                    .unwrap_or(2);
+                let next = wrap_step(cur, WINDOW_RESOLUTION_VALUES.len(), delta);
+                cfg.output_resolution = WINDOW_RESOLUTION_VALUES[next].to_owned();
+                customizes_locked = true;
+            }
+            "tune.display-mode" => {
+                let cur = match cfg.window_mode.as_str() {
+                    "windowed" => 0,
+                    "fullscreen" => 2,
+                    _ => 1,
+                };
+                let next = wrap_step(cur, 3, delta);
+                cfg.window_mode = ["windowed", "borderless", "fullscreen"][next].to_owned();
+            }
+            "tune.fps-limit" => {
+                let cur = fps_index_from_cfg(cfg.fps_title_native, cfg.fps_limit);
+                let next = wrap_step(cur, FPS_LIMIT_LABELS.len(), delta);
+                apply_fps_index(&mut cfg, next);
+            }
+            "tune.hdr" => {
+                cfg.hdr_mode = if cfg.hdr_mode.eq_ignore_ascii_case("sdr") {
+                    "auto".to_owned()
+                } else {
+                    "sdr".to_owned()
+                };
+                customizes_locked = true;
+            }
+            "tune.peak-brightness" => {
+                let cur = nearest_u32_idx(&PEAK_NITS_VALUES, cfg.hdr_peak_nits);
+                let next = wrap_step(cur, PEAK_NITS_VALUES.len(), delta);
+                cfg.hdr_peak_nits = PEAK_NITS_VALUES[next];
+                customizes_locked = true;
+            }
+            "tune.console-profile" => {
+                let target = if cfg.console_profile == "series-x" {
+                    "series-s"
+                } else {
+                    "series-x"
+                };
+                cfg.apply_locked_profile(target);
+                cfg.active_preset_id = target.to_owned();
+            }
+            "tune.render-scale" => {
+                let cur = nearest_f32_idx(&RENDER_SCALE_VALUES, cfg.render_scale);
+                let next = wrap_step(cur, RENDER_SCALE_VALUES.len(), delta);
+                cfg.render_scale = RENDER_SCALE_VALUES[next];
+                customizes_locked = true;
+            }
+            "tune.scaling-filter" => {
+                let norm = config::normalize_scaling_filter(&cfg.scaling_filter);
+                let cur = SCALING_FILTER_VALUES
+                    .iter()
+                    .position(|v| *v == norm)
+                    .unwrap_or(0);
+                let next = wrap_step(cur, SCALING_FILTER_VALUES.len(), delta);
+                cfg.scaling_filter = SCALING_FILTER_VALUES[next].to_owned();
+                customizes_locked = true;
+            }
+            "tune.dynamic-governor" => {
+                let cur = dynamic_governor_index(&cfg.dynamic_profile);
+                let next = wrap_step(cur, DYNAMIC_GOVERNOR_LABELS.len(), delta);
+                apply_dynamic_governor_index(&mut cfg, next);
+                customizes_locked = next > 0;
+            }
+            "tune.ray-tracing" => {
+                cfg.rt_enabled = !cfg.rt_enabled;
+                customizes_locked = true;
+            }
+            "tune.vsync" => {
+                let cur = VSYNC_VALUES
+                    .iter()
+                    .position(|v| *v == cfg.present_mode)
+                    .unwrap_or(2);
+                let next = wrap_step(cur, VSYNC_VALUES.len(), delta);
+                cfg.present_mode = VSYNC_VALUES[next].to_owned();
+            }
+            "tune.anisotropic" => {
+                let cur = ANISO_VALUES
+                    .iter()
+                    .position(|v| *v == cfg.aniso)
+                    .unwrap_or(0);
+                let next = wrap_step(cur, ANISO_VALUES.len(), delta);
+                cfg.aniso = ANISO_VALUES[next].to_owned();
+                customizes_locked = true;
+            }
+            "tune.sharpening" => {
+                let cur = nearest_f32_idx(&SHARPEN_VALUES, cfg.sharpen);
+                let next = wrap_step(cur, SHARPEN_VALUES.len(), delta);
+                cfg.sharpen = SHARPEN_VALUES[next];
+                customizes_locked = true;
+            }
+            "tune.shadow-quality" => {
+                let cur = usize::from(cfg.shadow_scale != "half");
+                let next = wrap_step(cur, SHADOW_VALUES.len(), delta);
+                cfg.shadow_scale = SHADOW_VALUES[next].to_owned();
+                customizes_locked = true;
+            }
+            "tune.vrs" => {
+                cfg.vrs_mode = if cfg.vrs_mode.eq_ignore_ascii_case("off") {
+                    "native".to_owned()
+                } else {
+                    "off".to_owned()
+                };
+                customizes_locked = true;
+            }
+            _ => return false,
+        }
+        if customizes_locked && matches!(cfg.console_profile.as_str(), "series-s" | "series-x") {
+            cfg.console_profile = "custom".to_owned();
+        }
+        if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+            self.show_toast(app, &format!("Could not save configuration: {e}"), None);
+            return true;
+        }
+        self.sync_tune(app);
+        self.sync_library(app);
+        true
+    }
+
+    fn step_system_or_dev(&mut self, app: &BoxonApp, id: &str, delta: i32) -> bool {
+        let mut cfg = self.core.config();
+        let mut refresh_hw = false;
+        let mut invalidate_nav = false;
+        let mut customizes_locked = false;
+
+        match id {
+            "system.layout" => {
+                let cur = usize::from(app.global::<Mode>().get_shell() == Shell::Leanback);
+                let next = wrap_step(cur, 2, delta);
+                let target = if next == 1 {
+                    Shell::Leanback
+                } else {
+                    Shell::Desktop
+                };
+                app.global::<Mode>().set_shell(target);
+                cfg.shell_mode = if target == Shell::Leanback {
+                    "leanback".to_owned()
+                } else {
+                    "desktop".to_owned()
+                };
+                invalidate_nav = true;
+            }
+            "system.appearance" => {
+                cfg.dark_theme = !cfg.dark_theme;
+            }
+            "system.graphics-card" => {
+                let hw = self
+                    .core
+                    .hardware
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let mut choices = vec![String::new()];
+                choices.extend(hw.gpus.iter().map(|g| g.selector.clone()));
+                let cur = choices
+                    .iter()
+                    .position(|c| *c == cfg.gpu_selector)
+                    .unwrap_or(0);
+                let next = wrap_step(cur, choices.len(), delta);
+                cfg.gpu_selector = choices[next].clone();
+                refresh_hw = true;
+            }
+            "system.sounds" => cfg.ui_sounds = !cfg.ui_sounds,
+            "system.vibration" => {
+                let next = !(cfg.ui_haptics && cfg.rumble_gain_db > -29.0);
+                cfg.ui_haptics = next;
+                cfg.rumble_gain_db = if next { 0.0 } else { -30.0 };
+            }
+            "system.reduced-motion" => cfg.reduced_motion = !cfg.reduced_motion,
+            "system.menu-brightness" => {
+                let cur = ui_nits_index(cfg.ui_nits);
+                let next = wrap_step(cur, UI_NITS_LABELS.len(), delta);
+                apply_ui_nits_index(&mut cfg, next);
+            }
+            "system.gamescope" => cfg.use_gamescope = !cfg.use_gamescope,
+            "system.trigger-resistance" => {
+                let norm = config::normalize_trigger_haptics(&cfg.trigger_haptics);
+                let cur = TRIGGER_VALUES.iter().position(|v| *v == norm).unwrap_or(2);
+                let next = wrap_step(cur, TRIGGER_VALUES.len(), delta);
+                cfg.trigger_haptics = TRIGGER_VALUES[next].to_owned();
+                customizes_locked = true;
+            }
+            "system.lightbar" => {
+                let norm = config::normalize_controller_lightbar(&cfg.controller_lightbar);
+                let cur = LIGHTBAR_VALUES.iter().position(|v| *v == norm).unwrap_or(0);
+                let next = wrap_step(cur, LIGHTBAR_VALUES.len(), delta);
+                cfg.controller_lightbar = LIGHTBAR_VALUES[next].to_owned();
+                customizes_locked = true;
+            }
+            "system.rumble-gain" => {
+                let cur = nearest_f32_idx(&RUMBLE_GAIN_VALUES, cfg.rumble_gain_db);
+                let next = wrap_step(cur, RUMBLE_GAIN_VALUES.len(), delta);
+                cfg.rumble_gain_db = RUMBLE_GAIN_VALUES[next];
+            }
+            "system.audio-reverb" => {
+                cfg.xdsp_reverb = !cfg.xdsp_reverb;
+                customizes_locked = true;
+            }
+            "updates.channel" => {
+                cfg.update_channel =
+                    if UpdateChannel::parse(&cfg.update_channel) == UpdateChannel::Beta {
+                        "stable".to_owned()
+                    } else {
+                        "beta".to_owned()
+                    };
+            }
+            "updates.auto-check" => cfg.auto_check_updates = !cfg.auto_check_updates,
+            "dev.enabled" => {
+                cfg.developer_mode = !cfg.developer_mode;
+                invalidate_nav = true;
+            }
+            "dev.launch-mode" => {
+                let cur = LAUNCH_MODES
+                    .iter()
+                    .position(|m| *m == cfg.launch_mode)
+                    .unwrap_or(0);
+                let next = wrap_step(cur, LAUNCH_MODES.len(), delta);
+                cfg.launch_mode = LAUNCH_MODES[next].to_owned();
+            }
+            "dev.mini-hud" => {
+                let cur = MINI_HUD_VALUES
+                    .iter()
+                    .position(|v| *v == cfg.mini_hud)
+                    .unwrap_or(0);
+                let next = wrap_step(cur, MINI_HUD_VALUES.len(), delta);
+                cfg.mini_hud = MINI_HUD_VALUES[next].to_owned();
+            }
+            "dev.live-log" => cfg.diagnostic_log = !cfg.diagnostic_log,
+            "dev.streaming-pool" => {
+                let cur = nearest_u32_idx(&STREAMING_POOL_VALUES, cfg.streaming_budget_mb);
+                let next = wrap_step(cur, STREAMING_POOL_VALUES.len(), delta);
+                cfg.streaming_budget_mb = STREAMING_POOL_VALUES[next];
+            }
+            "dev.detile-budget" => {
+                let cur = nearest_u32_idx(&DETILE_BUDGET_VALUES, cfg.refresh_mb);
+                let next = wrap_step(cur, DETILE_BUDGET_VALUES.len(), delta);
+                cfg.refresh_mb = DETILE_BUDGET_VALUES[next];
+            }
+            "dev.mip-drop" => {
+                let next = wrap_step(usize::from(cfg.mip_drop.min(2)), 3, delta);
+                cfg.mip_drop = next as u8;
+            }
+            "dev.lod-dither" => {
+                cfg.quad_sample_fades = !cfg.quad_sample_fades;
+                customizes_locked = true;
+            }
+            "dev.raw-gpu" => {
+                let choices = ["", "0", "1", "2"];
+                let cur = choices
+                    .iter()
+                    .position(|c| *c == cfg.gpu_selector.trim())
+                    .unwrap_or(0);
+                let next = wrap_step(cur, choices.len(), delta);
+                cfg.gpu_selector = choices[next].to_owned();
+                refresh_hw = true;
+            }
+            _ => return false,
+        }
+
+        if customizes_locked && matches!(cfg.console_profile.as_str(), "series-s" | "series-x") {
+            cfg.console_profile = "custom".to_owned();
+        }
+        if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+            self.show_toast(app, &format!("Could not save settings: {e}"), None);
+            return true;
+        }
+        if refresh_hw && !self.headless_test_mode {
+            let _ = self.core.refresh_hardware();
+        }
+        self.sync_mode(app);
+        self.sync_system(app);
+        self.sync_tune(app);
+        if invalidate_nav {
+            self.binding.invalidate();
+        }
+        true
+    }
+
+    fn step_sheet(&mut self, app: &BoxonApp, id: &str, delta: i32) -> bool {
+        if let Some(rest) = id.strip_prefix("ov.") {
+            let Some(title) = self.core.selected_title() else {
+                return false;
+            };
+            let dir = self.core.config_dir.join("titles");
+            let mut ov = load_title_override(&dir, &title.title_id).unwrap_or_default();
+            match rest {
+                "profile" => {
+                    let cur = match ov.console_profile.as_deref() {
+                        Some("series-s") => 1,
+                        Some("series-x") => 2,
+                        Some("custom") => 3,
+                        _ => 0,
+                    };
+                    let next = wrap_step(cur, 4, delta);
+                    ov.console_profile = match next {
+                        1 => Some("series-s".to_owned()),
+                        2 => Some("series-x".to_owned()),
+                        3 => Some("custom".to_owned()),
+                        _ => None,
+                    };
+                }
+                "scale" => {
+                    let cur = ov
+                        .render_scale
+                        .map(|s| nearest_f32_idx(&RENDER_SCALE_VALUES, s) + 1)
+                        .unwrap_or(0);
+                    let next = wrap_step(cur, RENDER_SCALE_VALUES.len() + 1, delta);
+                    ov.render_scale = (next > 0).then(|| RENDER_SCALE_VALUES[next - 1]);
+                }
+                "fps" => {
+                    let cur = if ov.fps_title_native == Some(true) {
+                        1
+                    } else if ov.fps_limit == Some(0) && ov.fps_title_native == Some(false) {
+                        5
+                    } else {
+                        match ov.fps_limit {
+                            None => 0,
+                            Some(30) => 2,
+                            Some(60) => 3,
+                            Some(120) => 4,
+                            _ => 3,
+                        }
+                    };
+                    let next = wrap_step(cur, 6, delta);
+                    match next {
+                        0 => {
+                            ov.fps_title_native = None;
+                            ov.fps_limit = None;
+                        }
+                        1 => {
+                            ov.fps_title_native = Some(true);
+                            ov.fps_limit = Some(0);
+                        }
+                        2 => {
+                            ov.fps_title_native = Some(false);
+                            ov.fps_limit = Some(30);
+                        }
+                        3 => {
+                            ov.fps_title_native = Some(false);
+                            ov.fps_limit = Some(60);
+                        }
+                        4 => {
+                            ov.fps_title_native = Some(false);
+                            ov.fps_limit = Some(120);
+                        }
+                        _ => {
+                            ov.fps_title_native = Some(false);
+                            ov.fps_limit = Some(0);
+                        }
+                    }
+                }
+                _ => return false,
+            }
+            if let Err(e) = save_title_override(&dir, &title.title_id, &ov) {
+                self.show_toast(app, &format!("Could not save title override: {e}"), None);
+                return true;
+            }
+            self.sync_title_overrides_sheet(app);
+            return true;
+        }
+
+        if let Some(rest) = id.strip_prefix("ctrl.") {
+            let mut cfg = self.core.config();
+            let view = controllers::controllers_view(
+                cfg.controller.clone(),
+                self.active_controller_profile.clone(),
+            );
+            match rest {
+                "profile" => {
+                    let cur = view
+                        .profiles
+                        .iter()
+                        .position(|p| p.key == view.profile)
+                        .unwrap_or(0);
+                    let next = wrap_step(cur, view.profiles.len(), delta);
+                    if let Some(p) = view.profiles.get(next) {
+                        self.active_controller_profile = p.key.to_owned();
+                        self.user_picked_controller_profile = true;
+                    }
+                }
+                "prompt-style" => {
+                    let styles = [
+                        PromptStyle::Auto,
+                        PromptStyle::Xbox,
+                        PromptStyle::PlayStation,
+                        PromptStyle::Nintendo,
+                    ];
+                    let cur = styles
+                        .iter()
+                        .position(|s| *s == cfg.controller.prompt_style)
+                        .unwrap_or(0);
+                    cfg.controller.prompt_style = styles[wrap_step(cur, styles.len(), delta)];
+                }
+                "nintendo-labels" => {
+                    cfg.controller.nintendo_labels = !cfg.controller.nintendo_labels;
+                }
+                "player-leds" => {
+                    cfg.controller.player_leds = match cfg.controller.player_leds {
+                        PlayerLeds::Slot => PlayerLeds::Off,
+                        PlayerLeds::Off => PlayerLeds::Slot,
+                    };
+                }
+                "input-backend" => {
+                    let backends = [
+                        BackendRequest::Auto,
+                        BackendRequest::Unixlib,
+                        BackendRequest::Hid,
+                        BackendRequest::Native,
+                    ];
+                    let cur = backends
+                        .iter()
+                        .position(|b| *b == cfg.controller.input_backend)
+                        .unwrap_or(0);
+                    cfg.controller.input_backend =
+                        backends[wrap_step(cur, backends.len(), delta)];
+                }
+                _ if rest.starts_with("bind.") => {
+                    let control = &rest["bind.".len()..];
+                    let mut target_ids = Vec::with_capacity(view.targets.len() + 1);
+                    target_ids.push(UNBOUND);
+                    target_ids.extend(view.targets.iter().map(|t| t.id));
+                    let current_target = view
+                        .controls
+                        .iter()
+                        .find(|c| c.id == control)
+                        .map(|c| c.target)
+                        .unwrap_or(UNBOUND);
+                    let cur = target_ids
+                        .iter()
+                        .position(|t| *t == current_target)
+                        .unwrap_or(0);
+                    let next = wrap_step(cur, target_ids.len(), delta);
+                    let res = controllers::controllers_edit(
+                        cfg.controller.clone(),
+                        self.active_controller_profile.clone(),
+                        CtrlEditOp::Bind {
+                            control: control.to_owned(),
+                            target: target_ids[next].to_owned(),
+                        },
+                    );
+                    cfg.controller = res.settings;
+                }
+                _ => return false,
+            }
+            if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                self.show_toast(app, &format!("Could not save controller settings: {e}"), None);
+                return true;
+            }
+            self.sync_mode(app);
+            self.sync_system(app);
+            self.sync_controllers_sheet(app);
+            return true;
+        }
+
+        if id == "keys.layout" {
+            let mut cfg = self.core.config();
+            let cur = KEY_LAYOUT_VALUES
+                .iter()
+                .position(|l| *l == cfg.key_layout)
+                .unwrap_or(0);
+            let next = wrap_step(cur, KEY_LAYOUT_VALUES.len(), delta);
+            cfg.key_layout = KEY_LAYOUT_VALUES[next].to_owned();
+            if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                self.show_toast(app, &format!("Could not save keyboard layout: {e}"), None);
+                return true;
+            }
+            self.sync_keyboard_sheet(app);
+            return true;
+        }
+        false
+    }
+
+    fn handle_activate(&mut self, id: &str) {
+        let Some(app) = self.app_weak.upgrade() else {
+            return;
+        };
+
+        // Forward any toggle or selector activation to `handle_step(..., 1)`.
+        if self.handle_step(id, 1) {
+            return;
+        }
+
+        match id {
+            "tab.library" => {
+                self.navigate_to(&app, UiRoute::Library);
+                return;
+            }
+            "tab.tune" => {
+                self.navigate_to(&app, UiRoute::Tune);
+                return;
+            }
+            "tab.system" => {
+                self.navigate_to(&app, UiRoute::System);
+                return;
+            }
+            "sheet.close" => {
+                self.close_sheet(&app);
+                return;
+            }
+            "toast.undo" => {
+                self.handle_toast_undo();
+                return;
+            }
+            _ => {}
+        }
+        if let Some(sec_id) = id.strip_prefix("section.") {
+            self.toggle_section(&app, sec_id);
+            return;
+        }
+
+        if let Some(title_id) = id.strip_prefix("title.") {
+            *self
+                .core
+                .selected_title_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(title_id.to_owned());
+            self.sync_library(&app);
+            self.sync_tune(&app);
+            return;
+        }
+
+        if let Some(rest) = id.strip_prefix("library.") {
+            self.handle_library_activate(&app, rest);
+            return;
+        }
+
+        if id.starts_with("preset.") {
+            self.handle_preset_activate(&app, id);
+            return;
+        }
+
+        if let Some(rest) = id.strip_prefix("autotune.") {
+            self.handle_autotune_activate(&app, rest);
+            return;
+        }
+
+        if let Some(rest) = id.strip_prefix("update.") {
+            self.handle_update_banner_activate(&app, rest);
+            return;
+        }
+
+        if id.starts_with("saves.") || id.starts_with("import.") {
+            self.handle_saves_or_import_activate(&app, id);
+            return;
+        }
+
+        if id.starts_with("report.") {
+            self.handle_report_activate(&app, id);
+            return;
+        }
+
+        if id == "diagnostics.copy" {
+            self.copy_text_to_clipboard(&app, &self.core.build_diagnostics(), "diagnostics");
+            return;
+        }
+
+        self.handle_system_dev_or_sheet_button(&app, id);
+    }
+
+    fn handle_library_activate(&mut self, app: &BoxonApp, action: &str) {
+        let action = if action == "primary" {
+            match app.global::<AppState>().get_hero_shader() {
+                ShaderState::Needed => "prepare",
+                ShaderState::Preparing => "skip",
+                ShaderState::Ready => "continue",
+            }
+        } else {
+            action
+        };
+        match action {
+            "presets" => {
+                self.navigate_to(app, UiRoute::Tune);
+                return;
+            }
+            "saves" => {
+                self.open_sheet(app, SheetKind::Saves);
+                return;
+            }
+            "overrides" => {
+                self.open_sheet(app, SheetKind::TitleOverrides);
+                return;
+            }
+            _ => {}
+        }
+
+        let Some(selected) = self.core.selected_title() else {
+            if matches!(action, "prepare" | "continue") {
+                self.show_toast(app, "Pick a Library folder with games first.", None);
+                return;
+            }
+            match action {
+                "stop" => self.core.stop_active(),
+                "change-folder" => self.pick_and_set_library_folder(app),
+                "rescan" => self.rescan_library_ui(app),
+                _ => {}
+            }
+            return;
+        };
+
+        match action {
+            "prepare" => {
+                if let Err(e) = self
+                    .core
+                    .warm_title_async(selected.title_id, self.event_sink())
+                {
+                    self.show_toast(app, &e, None);
+                }
+            }
+            "skip" => {
+                self.core.skip_warm_to_launch();
+            }
+            "stop" => {
+                self.core.stop_active();
+            }
+            "continue" => {
+                let warm_first = !self.core.is_title_shader_ready(&selected);
+                if let Err(e) = self.core.launch_title_async(
+                    selected.title_id,
+                    warm_first,
+                    None,
+                    self.event_sink(),
+                ) {
+                    self.show_toast(app, &e, None);
+                }
+            }
+            "change-folder" => self.pick_and_set_library_folder(app),
+            "rescan" => self.rescan_library_ui(app),
+            _ => {}
+        }
+    }
+
+    fn pick_and_set_library_folder(&mut self, app: &BoxonApp) {
+        if self.headless_test_mode {
+            let root = self.core.config_dir.join("library");
+            let _ = std::fs::create_dir_all(&root);
+            match self.core.rescan_library(root.display().to_string()) {
+                Ok(rep) => {
+                    self.sync_all(app);
+                    self.show_toast(
+                        app,
+                        &format!("Found {} games.", rep.entries.len()),
+                        None,
+                    );
+                }
+                Err(e) => self.show_toast(app, &e, None),
+            }
+            return;
+        }
+        let cfg = self.core.config();
+        let start = (!cfg.library_root.is_empty()).then(|| PathBuf::from(&cfg.library_root));
+        if let Some(chosen) = desktop::pick_folder("Choose games Library folder", start.as_deref()) {
+            match self.core.rescan_library(chosen.display().to_string()) {
+                Ok(rep) => {
+                    self.sync_all(app);
+                    self.show_toast(
+                        app,
+                        &format!("Library updated — {} games found.", rep.entries.len()),
+                        None,
+                    );
+                }
+                Err(e) => self.show_toast(app, &format!("Rescan failed: {e}"), None),
+            }
+        }
+    }
+
+    fn rescan_library_ui(&mut self, app: &BoxonApp) {
+        let root = self.core.config().library_root;
+        if root.trim().is_empty() {
+            self.pick_and_set_library_folder(app);
+            return;
+        }
+        match self.core.rescan_library(root) {
+            Ok(rep) => {
+                self.sync_all(app);
+                self.show_toast(app, &format!("Rescanned library: {} games.", rep.entries.len()), None);
+            }
+            Err(e) => self.show_toast(app, &format!("Rescan failed: {e}"), None),
+        }
+    }
+
+    fn handle_preset_activate(&mut self, app: &BoxonApp, id: &str) {
+        match id {
+            "preset.import" => {
+                self.open_sheet(app, SheetKind::PresetImport);
+                return;
+            }
+            "preset.save-as" => {
+                self.open_sheet(app, SheetKind::PresetSave);
+                return;
+            }
+            "preset.save.submit" => {
+                let s = app.global::<AppState>();
+                let raw_name = s.get_input_text().to_string();
+                let name = if raw_name.trim().is_empty() {
+                    "My preset".to_owned()
+                } else {
+                    raw_name.trim().to_owned()
+                };
+                let mut cfg = self.core.config();
+                match presets::save_user_preset(
+                    &self.core.config_dir,
+                    &name,
+                    &cfg,
+                    PresetOrigin::Yours,
+                ) {
+                    Ok(saved) => {
+                        cfg.active_preset_id = saved.id.clone();
+                        let _ = self.core.save_and_sync_overlay(cfg);
+                        self.close_sheet(app);
+                        self.sync_all(app);
+                        self.show_toast(app, &format!("Saved preset {}.", saved.name), None);
+                    }
+                    Err(e) => self.show_toast(app, &format!("Could not save preset: {e}"), None),
+                }
+                return;
+            }
+            "preset.modified.export" => {
+                let cfg = self.core.config();
+                let temp_preset =
+                    PortablePreset::from_config("modified-custom", "Modified Preset", PresetOrigin::Yours, &cfg);
+                self.export_preset_to_user_dest(app, &temp_preset);
+                return;
+            }
+            _ => {}
+        }
+
+        if let Some(rest) = id.strip_prefix("preset.")
+            && let Some((pid, action)) = rest.rsplit_once('.')
+        {
+            let presets_list = load_presets_or_builtin(&self.core);
+            let Some(preset) = presets_list.into_iter().find(|p| p.id == pid) else {
+                return;
+            };
+            match action {
+                "apply" => {
+                    let prev = self.core.config();
+                    let mut cfg = prev.clone();
+                    presets::apply_preset(&mut cfg, &preset);
+                    if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                        self.show_toast(app, &format!("Could not apply preset: {e}"), None);
+                        return;
+                    }
+                    self.sync_all(app);
+                    self.show_toast(
+                        app,
+                        &format!("Applied preset {}.", preset.name),
+                        Some(UndoAction::RestoreConfig {
+                            previous: Box::new(prev),
+                            label: "previous tuning".to_owned(),
+                        }),
+                    );
+                }
+                "export" => self.export_preset_to_user_dest(app, &preset),
+                _ => {}
+            }
+        }
+    }
+
+    fn export_preset_to_user_dest(&mut self, app: &BoxonApp, preset: &PortablePreset) {
+        let filename = format!("{}.boxon-preset.toml", preset.id);
+        let dest = if self.headless_test_mode {
+            Some(self.core.data_dir().join("presets").join(filename))
+        } else {
+            let start = self.core.data_dir();
+            desktop::pick_folder("Export preset into folder", Some(&start))
+                .map(|dir| dir.join(filename))
+        };
+        let Some(dest_path) = dest else {
+            return;
+        };
+        match presets::export_preset(preset, &dest_path) {
+            Ok(()) => self.show_toast(
+                app,
+                &format!("Exported {} to {}.", preset.name, dest_path.display()),
+                None,
+            ),
+            Err(e) => self.show_toast(app, &format!("Export failed: {e}"), None),
+        }
+    }
+
+    fn handle_autotune_activate(&mut self, app: &BoxonApp, action: &str) {
+        match action {
+            "run" => {
+                let s = app.global::<AppState>();
+                if s.get_autotune_running() {
+                    return;
+                }
+                let goal = if s.get_autotune_index() == 1 {
+                    TuneGoal::Visuals30
+                } else {
+                    TuneGoal::Smoothness60
+                };
+                s.set_autotune_running(true);
+                if self.headless_test_mode {
+                    let prof = gpu::probe_system_profile(
+                        &self
+                            .core
+                            .hardware
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()),
+                        None,
+                    );
+                    let probe = MeasuredGpuProbe::default();
+                    let cfg = self.core.config();
+                    let report = gpu::recommend_settings_measured(&cfg, &prof, &probe, goal);
+                    let preset = presets::save_user_preset(
+                        &self.core.config_dir,
+                        "Measured",
+                        &report.config,
+                        PresetOrigin::Measured,
+                    )
+                    .unwrap_or_else(|_| {
+                        PortablePreset::from_config(
+                            "measured",
+                            "Measured",
+                            PresetOrigin::Measured,
+                            &report.config,
+                        )
+                    });
+                    let mut final_cfg = report.config.clone();
+                    presets::apply_preset(&mut final_cfg, &preset);
+                    let _ = self.core.save_and_sync_overlay(final_cfg.clone());
+                    let _ = self.tx.send(UiMsg::AutoTuneDone(Box::new(Ok((
+                        AutoTuneReport {
+                            config: final_cfg,
+                            ..report
+                        },
+                        probe,
+                        preset,
+                    )))));
+                    return;
+                }
+                let core = Arc::clone(&self.core);
+                let tx = self.tx.clone();
+                std::thread::Builder::new()
+                    .name("boxon-autotune".to_owned())
+                    .spawn(move || {
+                        let res = core.run_measured_auto_tune(goal, None);
+                        let _ = tx.send(UiMsg::AutoTuneDone(Box::new(res)));
+                    })
+                    .ok();
+            }
+            "apply" => {
+                let sug = self
+                    .core
+                    .session_suggestion
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(sug) = sug {
+                    let prev = self.core.config();
+                    let mut cfg = prev.clone();
+                    cfg.render_scale = sug.recommended_scale;
+                    if let Some(rt) = sug.recommended_rt {
+                        cfg.rt_enabled = rt;
+                    }
+                    if let Some(fps) = sug.recommended_fps_limit {
+                        cfg.fps_title_native = fps == 0;
+                        cfg.fps_limit = fps;
+                    }
+                    if matches!(cfg.console_profile.as_str(), "series-s" | "series-x") {
+                        cfg.console_profile = "custom".to_owned();
+                    }
+                    let _ = self.core.save_and_sync_overlay(cfg);
+                    self.sync_all(app);
+                    self.show_toast(
+                        app,
+                        "Applied session tuning suggestion.",
+                        Some(UndoAction::RestoreConfig {
+                            previous: Box::new(prev),
+                            label: "pre-suggestion tuning".to_owned(),
+                        }),
+                    );
+                }
+            }
+            "dismiss" => {
+                *self
+                    .core
+                    .session_suggestion
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                app.global::<AppState>()
+                    .set_autotune_suggestion(SharedString::default());
+                self.binding.invalidate();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_update_banner_activate(&mut self, app: &BoxonApp, action: &str) {
+        match action {
+            "restart" => {
+                let installed_restart = self
+                    .core
+                    .update_installed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|(_, r)| *r);
+                if installed_restart {
+                    if self.headless_test_mode {
+                        self.show_toast(app, "Restart queued (headless).", None);
+                        return;
+                    }
+                    match relaunch_launcher_pure() {
+                        Ok(()) => {
+                            self.core.stop_active();
+                            let _ = slint::quit_event_loop();
+                        }
+                        Err(e) => {
+                            self.show_toast(app, &format!("Could not relaunch: {e}"), None);
+                        }
+                    }
+                } else {
+                    self.spawn_update_install(app);
+                }
+            }
+            "later" => {
+                if let Some(dto) = self
+                    .core
+                    .update_check
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                {
+                    dto.skipped = true;
+                }
+                self.sync_updates_banner(app);
+                self.binding.invalidate();
+            }
+            "whats-new" => self.open_sheet(app, SheetKind::WhatsNew),
+            _ => {}
+        }
+    }
+
+    fn handle_saves_or_import_activate(&mut self, app: &BoxonApp, id: &str) {
+        let data_dir = self.core.data_dir();
+        let backups_root = data_dir.join("backups");
+        let s = app.global::<AppState>();
+
+        if id == "saves.import" {
+            self.open_sheet(app, SheetKind::SaveImport);
+            return;
+        }
+
+        if id == "saves.backup-now" {
+            match saves::backup_all_dated(&data_dir, &backups_root, "manual") {
+                Ok(snap) => {
+                    self.sync_saves(app);
+                    self.show_toast(
+                        app,
+                        &format!("Backed up {} save slots.", snap.slot_count),
+                        None,
+                    );
+                }
+                Err(e) => self.show_toast(app, &format!("Backup failed: {e}"), None),
+            }
+            return;
+        }
+
+        if let Some(rest) = id.strip_prefix("saves.save.")
+            && let Some((key, action)) = rest.rsplit_once('.')
+        {
+            if let Some(container) = key.strip_prefix("slot:") {
+                match action {
+                    "primary" => match saves::backup_all_dated(&data_dir, &backups_root, "slot") {
+                        Ok(snap) => {
+                            self.sync_saves(app);
+                            self.show_toast(
+                                app,
+                                &format!("Backed up {} slots.", snap.slot_count),
+                                None,
+                            );
+                        }
+                        Err(e) => self.show_toast(app, &format!("Backup failed: {e}"), None),
+                    },
+                    "secondary" => {
+                        let out_dir = if self.headless_test_mode {
+                            Some(data_dir.join("exports").join(container))
+                        } else {
+                            desktop::pick_folder("Export save into folder", Some(&data_dir))
+                                .map(|d| d.join(container))
+                        };
+                        if let Some(dest) = out_dir {
+                            match saves::export_container(&data_dir, container, &dest) {
+                                Ok(files) => self.show_toast(
+                                    app,
+                                    &format!("Exported {} files to {}.", files.len(), dest.display()),
+                                    None,
+                                ),
+                                Err(e) => self.show_toast(app, &format!("Export failed: {e}"), None),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Some(dir_name) = key.strip_prefix("bak:")
+                && action == "primary"
+            {
+                match saves::restore_backup_safe(&data_dir, &backups_root.join(dir_name), &backups_root)
+                {
+                    Ok((n, _)) => {
+                        self.sync_saves(app);
+                        self.show_toast(app, &format!("Restored {n} save slots."), None);
+                    }
+                    Err(e) => self.show_toast(app, &format!("Restore failed: {e}"), None),
+                }
+            }
+            return;
+        }
+
+        match id {
+            "import.browse" => {
+                if self.headless_test_mode {
+                    return;
+                }
+                if let Some(path) = desktop::pick_file("Choose file to import", Some(&data_dir)) {
+                    s.set_input_text(SharedString::from(path.display().to_string()));
+                    self.preview_import(app);
+                }
+            }
+            "import.preview" => self.preview_import(app),
+            "import.submit" => self.commit_import(app),
+            _ => {}
+        }
+    }
+
+    fn preview_import(&mut self, app: &BoxonApp) {
+        let s = app.global::<AppState>();
+        let path_str = s.get_input_text().to_string();
+        let src = PathBuf::from(path_str.trim());
+        match s.get_sheet() {
+            SheetKind::PresetImport => {
+                let cfg = self.core.config();
+                let hw = self
+                    .core
+                    .hardware
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let prof = gpu::probe_system_profile(&hw, None);
+                let rt_ok = self
+                    .core
+                    .measured_probe
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_none_or(|p| p.rt_supported);
+                match presets::import_preset_preview(
+                    &src,
+                    &cfg,
+                    prof.vram_mb,
+                    hw.hdr10 != Some(false),
+                    rt_ok,
+                ) {
+                    Ok(prev) => {
+                        let mut lines = vec![format!(
+                            "Preset: {} ({})",
+                            prev.preset.name, prev.preset.summary
+                        )];
+                        for w in &prev.warnings {
+                            lines.push(format!("Warning: {w}"));
+                        }
+                        if prev.changes.is_empty() {
+                            lines.push("No differences from your current tuning.".to_owned());
+                        } else {
+                            lines.push("Changes against current tuning:".to_owned());
+                            for c in &prev.changes {
+                                lines.push(format!("- {}: {} -> {}", c.label, c.from, c.to));
+                            }
+                        }
+                        s.set_sheet_body(SharedString::from(lines.join("\n")));
+                        self.pending_import_preset = Some(prev);
+                    }
+                    Err(e) => {
+                        self.pending_import_preset = None;
+                        s.set_sheet_body(SharedString::from(format!("Invalid preset: {e}")));
+                    }
+                }
+            }
+            SheetKind::SaveImport => {
+                let data_dir = self.core.data_dir();
+                match saves::inspect_incoming_save(&data_dir, &src) {
+                    Ok(plan) => {
+                        let warn = if plan.will_overwrite {
+                            "Existing slot will be backed up automatically before overwriting."
+                        } else {
+                            "Creates a new save slot cleanly."
+                        };
+                        s.set_sheet_body(SharedString::from(format!(
+                            "Slot: {} ({})\nTarget: {}/{}\nFormat: {} ({} bytes)\n{}",
+                            plan.display_name,
+                            plan.source_path.display(),
+                            plan.target_container,
+                            plan.target_blob,
+                            plan.format,
+                            plan.payload_len,
+                            warn
+                        )));
+                        self.pending_import_save = Some(plan);
+                    }
+                    Err(e) => {
+                        self.pending_import_save = None;
+                        s.set_sheet_body(SharedString::from(format!("Cannot inspect save: {e}")));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn commit_import(&mut self, app: &BoxonApp) {
+        let s = app.global::<AppState>();
+        if s.get_sheet() == SheetKind::PresetImport {
+            if self.pending_import_preset.is_none() {
+                self.preview_import(app);
+            }
+            let Some(prev) = self.pending_import_preset.take() else {
+                return;
+            };
+            match presets::commit_imported_preset(&self.core.config_dir, &prev) {
+                Ok(saved) => {
+                    let mut cfg = self.core.config();
+                    presets::apply_preset(&mut cfg, &saved);
+                    let _ = self.core.save_and_sync_overlay(cfg);
+                    self.close_sheet(app);
+                    self.sync_all(app);
+                    self.show_toast(app, &format!("Imported & applied preset {}.", saved.name), None);
+                }
+                Err(e) => self.show_toast(app, &format!("Import failed: {e}"), None),
+            }
+        } else if s.get_sheet() == SheetKind::SaveImport {
+            if self.pending_import_save.is_none() {
+                self.preview_import(app);
+            }
+            let Some(plan) = self.pending_import_save.take() else {
+                return;
+            };
+            let data_dir = self.core.data_dir();
+            let backups_root = data_dir.join("backups");
+            match saves::import_save_safe(&data_dir, &plan, &backups_root, None) {
+                Ok((ver, _)) => {
+                    self.open_sheet(app, SheetKind::Saves);
+                    self.sync_saves(app);
+                    self.show_toast(app, &format!("Imported save (version {ver})."), None);
+                }
+                Err(e) => self.show_toast(app, &format!("Save import failed: {e}"), None),
+            }
+        }
+    }
+
+    fn handle_report_activate(&mut self, app: &BoxonApp, id: &str) {
+        let s = app.global::<AppState>();
+        match id {
+            "report.attach" => {
+                let next = !s.get_report_attach();
+                if next && !self.headless_test_mode {
+                    let _ = AppCore::trigger_diagnostic_capture();
+                }
+                s.set_report_attach(next);
+                self.refresh_report_preview(app);
+            }
+            "report.send" => {
+                let notes = s.get_report_text().to_string();
+                let kind = infer_report_kind(&notes);
+                let summary = if notes.trim().is_empty() {
+                    "Launcher problem report".to_owned()
+                } else {
+                    notes
+                        .lines()
+                        .next()
+                        .unwrap_or("Launcher problem report")
+                        .chars()
+                        .take(80)
+                        .collect()
+                };
+                let screenshot = if s.get_report_attach() {
+                    crate::overlay_worker::capture_live_screenshot_bytes()
+                } else {
+                    None
+                };
+                let snap = self.core.snapshot_for_telemetry();
+                let data_dir = self.core.data_dir();
+                let channel = snap.cfg.update_channel.clone();
+                match block_on_http(telemetry::submit_report_pure(
+                    &snap,
+                    &data_dir,
+                    &channel,
+                    kind,
+                    &summary,
+                    &notes,
+                    true,
+                    true,
+                    None,
+                    screenshot.as_deref(),
+                )) {
+                    Ok(Ok(res)) => {
+                        s.set_report_attach(false);
+                        self.close_sheet(app);
+                        self.show_toast(
+                            app,
+                            &format!("Report {} sent to intake.", res.report_id),
+                            None,
+                        );
+                    }
+                    Ok(Err(e)) | Err(e) => {
+                        s.set_report_preview(SharedString::from(format!("Send failed: {e}")));
+                        self.show_toast(app, &format!("Send failed: {e}"), None);
+                    }
+                }
+            }
+            "report.save-file" => {
+                let notes = s.get_report_text().to_string();
+                let kind = infer_report_kind(&notes);
+                let summary = if notes.trim().is_empty() {
+                    "Launcher problem report".to_owned()
+                } else {
+                    notes
+                        .lines()
+                        .next()
+                        .unwrap_or("Launcher problem report")
+                        .chars()
+                        .take(80)
+                        .collect()
+                };
+                let snap = self.core.snapshot_for_telemetry();
+                let data_dir = self.core.data_dir();
+                let channel = snap.cfg.update_channel.clone();
+                let dest_dir = if self.headless_test_mode {
+                    Some(data_dir.join("reports"))
+                } else {
+                    desktop::pick_folder("Save report bundle into folder", Some(&data_dir))
+                };
+                let Some(dir) = dest_dir else {
+                    return;
+                };
+                // INVARIANT (#339, Rule #1): Local export bundles NEVER include screenshots.
+                match telemetry::export_report_bundle_pure(
+                    &snap, &data_dir, &channel, kind, &summary, &notes, true, true, None, &dir,
+                ) {
+                    Ok(res) => {
+                        s.set_report_attach(false);
+                        self.close_sheet(app);
+                        self.show_toast(app, &format!("Saved report bundle {}.", res.path), None);
+                    }
+                    Err(e) => self.show_toast(app, &format!("Bundle export failed: {e}"), None),
+                }
+            }
+            "report.github" => {
+                let notes = s.get_report_text().to_string();
+                let kind = infer_report_kind(&notes);
+                let summary = if notes.trim().is_empty() {
+                    "Launcher problem report".to_owned()
+                } else {
+                    notes
+                        .lines()
+                        .next()
+                        .unwrap_or("Launcher problem report")
+                        .chars()
+                        .take(80)
+                        .collect()
+                };
+                let snap = self.core.snapshot_for_telemetry();
+                let data_dir = self.core.data_dir();
+                let channel = snap.cfg.update_channel.clone();
+                // INVARIANT (#339, Rule #1): Public GitHub issues NEVER include screenshots.
+                match telemetry::build_report_draft(
+                    &snap,
+                    &data_dir,
+                    &channel,
+                    Some(kind),
+                    Some(&summary),
+                    Some(&notes),
+                    true,
+                    true,
+                    None,
+                ) {
+                    Ok(draft) => {
+                        if self.headless_test_mode {
+                            s.set_report_preview(SharedString::from(draft.github_issue_url));
+                            return;
+                        }
+                        match desktop::open_external_url(&draft.github_issue_url) {
+                            Ok(()) => {
+                                s.set_report_attach(false);
+                                self.close_sheet(app);
+                                self.show_toast(app, "Opened pre-filled GitHub issue draft.", None);
+                            }
+                            Err(e) => self.show_toast(app, &format!("Could not open URL: {e}"), None),
+                        }
+                    }
+                    Err(e) => self.show_toast(app, &format!("Could not build GitHub draft: {e}"), None),
+                }
+            }
+            _ => {
+                if let Some(tag) = id.strip_prefix("report.tag.") {
+                    let next = apply_report_tag(s.get_report_text().as_str(), tag);
+                    s.set_report_text(SharedString::from(next));
+                    self.refresh_report_preview(app);
+                }
+            }
+        }
+    }
+
+    fn handle_system_dev_or_sheet_button(&mut self, app: &BoxonApp, id: &str) {
+        let s = app.global::<AppState>();
+        let leanback = app.global::<Mode>().get_shell() == Shell::Leanback;
+        match id {
+            "system.controllers" => self.open_sheet(app, SheetKind::Controllers),
+            "system.keyboard" => self.open_sheet(app, SheetKind::Keyboard),
+            "support.report" => self.open_sheet(app, SheetKind::ReportProblem),
+            "updates.whats-new" => self.open_sheet(app, SheetKind::WhatsNew),
+            "updates.check-now" => {
+                let can_install = self
+                    .core
+                    .update_check
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|d| d.update_available && !d.skipped && d.can_self_update);
+                if can_install {
+                    self.spawn_update_install(app);
+                } else if !self.headless_test_mode {
+                    self.spawn_update_check(true, true);
+                } else {
+                    self.show_toast(app, "Update check requested.", None);
+                }
+            }
+            "system.library-folder" | "paths.library" => {
+                if self.headless_test_mode || leanback {
+                    if id == "system.library-folder" {
+                        self.open_sheet(app, SheetKind::StoragePaths);
+                    } else {
+                        self.pick_and_set_library_folder(app);
+                    }
+                } else {
+                    self.pick_and_set_library_folder(app);
+                }
+            }
+            "system.saves-folder" | "paths.saves" => {
+                if id == "system.saves-folder" && (self.headless_test_mode || leanback) {
+                    self.open_sheet(app, SheetKind::StoragePaths);
+                    return;
+                }
+                let start = self.core.data_dir();
+                let picked = if self.headless_test_mode {
+                    Some(self.core.config_dir.join("data"))
+                } else {
+                    desktop::pick_folder("Choose saves & data folder", Some(&start))
+                };
+                if let Some(dir) = picked {
+                    let mut cfg = self.core.config();
+                    cfg.data_dir = dir.display().to_string();
+                    let _ = self.core.save_and_sync_overlay(cfg);
+                    self.sync_system(app);
+                    if s.get_sheet() == SheetKind::StoragePaths {
+                        self.sync_storage_paths_sheet(app);
+                    }
+                    self.show_toast(app, &format!("Saves folder set to {}.", dir.display()), None);
+                }
+            }
+            "system.cache-folder" | "paths.cache" => {
+                if id == "system.cache-folder" && (self.headless_test_mode || leanback) {
+                    self.open_sheet(app, SheetKind::StoragePaths);
+                    return;
+                }
+                let start = self.core.cache_dir();
+                let picked = if self.headless_test_mode {
+                    Some(self.core.config_dir.join("cache"))
+                } else {
+                    desktop::pick_folder("Choose shader cache folder", Some(&start))
+                };
+                if let Some(dir) = picked {
+                    let mut cfg = self.core.config();
+                    cfg.cache_dir = dir.display().to_string();
+                    let _ = self.core.save_and_sync_overlay(cfg);
+                    self.sync_all(app);
+                    if s.get_sheet() == SheetKind::StoragePaths {
+                        self.sync_storage_paths_sheet(app);
+                    }
+                    self.show_toast(app, &format!("Cache folder set to {}.", dir.display()), None);
+                }
+            }
+            "paths.open-data" => {
+                if !self.headless_test_mode {
+                    let _ = desktop::open_in_file_manager(&self.core.data_dir());
+                }
+            }
+            "dev.session-log" => {
+                let dir = ensure_live_log_dir().unwrap_or_else(|_| live_log_dir());
+                if !self.headless_test_mode {
+                    if let Err(e) = desktop::open_in_file_manager(&dir) {
+                        self.show_toast(app, &format!("Could not open log folder: {e}"), None);
+                    }
+                } else {
+                    self.show_toast(app, &format!("Session logs in {}.", dir.display()), None);
+                }
+            }
+            "dev.frame-trace" => match AppCore::trigger_diagnostic_capture() {
+                Ok(msg) => self.show_toast(app, &msg, None),
+                Err(e) => self.show_toast(app, &e, None),
+            },
+            "dev.copy-diagnostics" => {
+                let diag = self.core.build_diagnostics();
+                self.open_sheet(app, SheetKind::Diagnostics);
+                self.copy_text_to_clipboard(app, &diag, "diagnostics");
+            }
+            "dev.binary-path" | "paths.runtime" => {
+                if id == "dev.binary-path" && (self.headless_test_mode || leanback) {
+                    self.open_sheet(app, SheetKind::StoragePaths);
+                    return;
+                }
+                let picked = if self.headless_test_mode {
+                    Some(self.core.config_dir.join("runtime"))
+                } else {
+                    desktop::pick_folder("Choose custom runtime directory", None)
+                };
+                if let Some(dir) = picked {
+                    let mut cfg = self.core.config();
+                    cfg.runtime_path = dir.display().to_string();
+                    let _ = self.core.save_and_sync_overlay(cfg);
+                    self.sync_system(app);
+                    if s.get_sheet() == SheetKind::StoragePaths {
+                        self.sync_storage_paths_sheet(app);
+                    }
+                    self.show_toast(app, "Updated custom runtime path.", None);
+                }
+            }
+            "dev.wine-path" | "paths.wine" => {
+                if id == "dev.wine-path" && (self.headless_test_mode || leanback) {
+                    self.open_sheet(app, SheetKind::StoragePaths);
+                    return;
+                }
+                let picked = if self.headless_test_mode {
+                    Some(self.core.config_dir.join("wine"))
+                } else {
+                    desktop::pick_file("Choose custom wine / proton binary", None)
+                };
+                if let Some(bin) = picked {
+                    let mut cfg = self.core.config();
+                    cfg.wine_path = bin.display().to_string();
+                    let _ = self.core.save_and_sync_overlay(cfg);
+                    self.sync_system(app);
+                    if s.get_sheet() == SheetKind::StoragePaths {
+                        self.sync_storage_paths_sheet(app);
+                    }
+                    self.show_toast(app, "Updated custom Wine binary.", None);
+                }
+            }
+            "dev.extra-args" => {
+                let mut cfg = self.core.config();
+                if cfg.extra_args.is_empty() {
+                    cfg.extra_args = vec!["--verbose".to_owned()];
+                } else {
+                    cfg.extra_args.clear();
+                }
+                let msg = if cfg.extra_args.is_empty() {
+                    "Cleared extra launch arguments."
+                } else {
+                    "Added --verbose extra launch argument."
+                };
+                let _ = self.core.save_and_sync_overlay(cfg);
+                self.sync_system(app);
+                self.show_toast(app, msg, None);
+            }
+            "ctrl.detect" => {
+                if !self.headless_test_mode {
+                    let _ = self.gamepad.poll_events();
+                    self.refresh_detected_devices();
+                    if !self.user_picked_controller_profile
+                        && let Some(fam) =
+                            self.effective_slot0_family().filter(|f| *f != Family::Generic)
+                    {
+                        self.active_controller_profile = fam.id().to_owned();
+                    }
+                    self.sync_mode(app);
+                    self.sync_system(app);
+                    self.sync_controllers_sheet(app);
+                    self.binding.invalidate();
+                }
+                let msg = if self.sysfs_devices.is_empty() {
+                    "No controller connected.".to_owned()
+                } else {
+                    let summary: Vec<String> = self
+                        .sysfs_devices
+                        .iter()
+                        .map(|d| {
+                            let name = device_display_label(d);
+                            let bus = device_bus_label(d.bus);
+                            if !d.vendor.is_empty() && !d.product.is_empty() {
+                                format!("{name} ({}:{} · {bus})", d.vendor, d.product)
+                            } else {
+                                format!("{name} ({bus})")
+                            }
+                        })
+                        .collect();
+                    format!("Detected: {}", summary.join(", "))
+                };
+                self.show_toast(app, &msg, None);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_hold_confirmed(&mut self, id: &str) {
+        let Some(app) = self.app_weak.upgrade() else {
+            return;
+        };
+        if id == "preset.modified.delete" {
+            let prev = self.core.config();
+            let presets_list = load_presets_or_builtin(&self.core);
+            let target = presets_list
+                .iter()
+                .find(|p| p.id == prev.active_preset_id)
+                .or_else(|| presets_list.first())
+                .cloned();
+            if let Some(preset) = target {
+                let mut cfg = prev.clone();
+                presets::apply_preset(&mut cfg, &preset);
+                if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                    self.show_toast(&app, &format!("Revert failed: {e}"), None);
+                    return;
+                }
+                self.sync_all(&app);
+                self.show_toast(
+                    &app,
+                    &format!("Reverted modifications back to {}.", preset.name),
+                    Some(UndoAction::RestoreConfig {
+                        previous: Box::new(prev),
+                        label: "custom changes".to_owned(),
+                    }),
+                );
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("preset.")
+            && let Some(pid) = rest.strip_suffix(".delete")
+        {
+            match presets::delete_user_preset(&self.core.config_dir, pid) {
+                Ok(removed) => {
+                    let name = removed.name.clone();
+                    self.sync_all(&app);
+                    self.show_toast(
+                        &app,
+                        &format!("Deleted preset {name}."),
+                        Some(UndoAction::RestorePreset(Box::new(removed))),
+                    );
+                }
+                Err(e) => self.show_toast(&app, &format!("Could not delete preset: {e}"), None),
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("saves.save.bak:")
+            && let Some(dir_name) = rest.strip_suffix(".delete")
+        {
+            let target = self.core.data_dir().join("backups").join(dir_name);
+            if let Err(e) = std::fs::remove_dir_all(&target) {
+                self.show_toast(&app, &format!("Could not delete backup: {e}"), None);
+                return;
+            }
+            self.sync_saves(&app);
+            self.show_toast(&app, "Deleted backup snapshot.", None);
+            return;
+        }
+        match id {
+            "system.clear-shader-cache" => match self.core.clear_shader_cache() {
+                Ok((files, bytes, _)) => {
+                    self.sync_all(&app);
+                    self.show_toast(
+                        &app,
+                        &format!(
+                            "Cleared {files} shader cache files ({:.1} MB).",
+                            bytes as f64 / (1024.0 * 1024.0)
+                        ),
+                        None,
+                    );
+                }
+                Err(e) => self.show_toast(&app, &format!("Clear cache failed: {e}"), None),
+            },
+            "updates.rollback" => match self.core.rollback_update_sync() {
+                Ok(ver) => {
+                    self.sync_system(&app);
+                    self.show_toast(&app, &format!("Rolled back update {ver}."), None);
+                }
+                Err(e) => self.show_toast(&app, &e, None),
+            },
+            "ov.reset" => {
+                if let Some(title) = self.core.selected_title() {
+                    let _ = reset_title_override(&self.core.config_dir.join("titles"), &title.title_id);
+                    self.sync_title_overrides_sheet(&app);
+                    self.show_toast(&app, "Reset title overrides.", None);
+                }
+            }
+            "ctrl.reset-profile" => {
+                let mut cfg = self.core.config();
+                let res = controllers::controllers_edit(
+                    cfg.controller.clone(),
+                    self.active_controller_profile.clone(),
+                    CtrlEditOp::ResetProfile,
+                );
+                cfg.controller = res.settings;
+                let _ = self.core.save_and_sync_overlay(cfg);
+                self.sync_controllers_sheet(&app);
+                self.show_toast(&app, "Reset controller profile.", None);
+            }
+            "keys.reset-all" => {
+                let mut cfg = self.core.config();
+                let res = keys::key_bindings_edit(
+                    cfg.key_bindings.clone(),
+                    cfg.key_layout.clone(),
+                    None,
+                    KeyEditOp::ResetAll,
+                );
+                cfg.key_bindings = res.overrides;
+                let _ = self.core.save_and_sync_overlay(cfg);
+                self.sync_keyboard_sheet(&app);
+                self.show_toast(&app, "Reset all key bindings.", None);
+            }
+            "paths.clear-custom" => {
+                let mut cfg = self.core.config();
+                cfg.runtime_path.clear();
+                cfg.wine_path.clear();
+                cfg.extra_args.clear();
+                let _ = self.core.save_and_sync_overlay(cfg);
+                self.sync_system(&app);
+                self.sync_storage_paths_sheet(&app);
+                self.show_toast(&app, "Cleared custom tool paths and extra args.", None);
+            }
+            _ => {}
+        }
+    }
+
+    fn copy_text_to_clipboard(&mut self, app: &BoxonApp, text: &str, label: &str) {
+        if self.headless_test_mode {
+            self.show_toast(app, &format!("Copied {label} to clipboard."), None);
+            return;
+        }
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_owned())) {
+            Ok(()) => self.show_toast(app, &format!("Copied {label} to clipboard."), None),
+            Err(e) => self.show_toast(app, &format!("Clipboard unavailable: {e}"), None),
+        }
+    }
+
+    fn spawn_update_check(&mut self, force: bool, user_initiated: bool) {
+        self.last_check_user_initiated = user_initiated;
+        let core = Arc::clone(&self.core);
+        let tx = self.tx.clone();
+        std::thread::Builder::new()
+            .name("boxon-update-check".to_owned())
+            .spawn(move || {
+                let result = core.check_updates_sync(force);
+                let _ = tx.send(UiMsg::UpdateChecked {
+                    result,
+                    user_initiated,
+                });
+            })
+            .ok();
+    }
+
+    fn spawn_update_install(&mut self, app: &BoxonApp) {
+        if self.headless_test_mode {
+            self.show_toast(app, "Update install skipped in headless test mode.", None);
+            return;
+        }
+        let core = Arc::clone(&self.core);
+        let tx = self.tx.clone();
+        self.show_toast(app, "Downloading verified release…", None);
+        std::thread::Builder::new()
+            .name("boxon-update-install".to_owned())
+            .spawn(move || {
+                let progress_tx = tx.clone();
+                let result = core.install_update_sync(move |ev| {
+                    let _ = progress_tx.send(UiMsg::UpdateProgress(ev));
+                });
+                let _ = tx.send(UiMsg::UpdateInstalled(result));
+            })
+            .ok();
+    }
+}
+
+fn load_presets_or_builtin(core: &AppCore) -> Vec<PortablePreset> {
+    let mut list = presets::list_presets(&core.config_dir).unwrap_or_default();
+    if list.is_empty() {
+        list = presets::built_in_presets();
+    }
+    list
+}
+
+fn set_sel(item: &mut SettingItem, labels: &[&str], idx: usize) {
+    let clamped = idx.min(labels.len().saturating_sub(1));
+    item.index = clamped as i32;
+    item.count = labels.len() as i32;
+    item.value_label = SharedString::from(labels.get(clamped).copied().unwrap_or_default());
+}
+
+fn nearest_u32_idx(values: &[u32], cur: u32) -> usize {
+    values
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, v)| v.abs_diff(cur))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn nearest_f32_idx(values: &[f32], cur: f32) -> usize {
+    values
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - cur).abs().total_cmp(&(*b - cur).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn apply_hw_check(item: &mut SettingItem, checks: &[gpu::SetupHealthCheck], needle: &str) {
+    if let Some(c) = checks.iter().find(|c| c.id.contains(needle)) {
+        item.value_label = SharedString::from(if c.ok { "Ready" } else { "Needs attention" });
+        item.consequence = SharedString::from(c.why.as_str());
+        item.tone = if c.ok {
+            StatusTone::Ok
+        } else {
+            StatusTone::Info
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boxon_ui::SettingKind;
+    use boxon_ui::model::overlay_items;
+    use boxon_ui::overlay_host::install_headless_platform;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn every_tune_system_and_overlay_row_id_is_wired_end_to_end() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().unwrap();
+        let ctrl = GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+
+        let app_state = app.global::<AppState>();
+        app_state.invoke_toggle_section(SharedString::from("advanced"));
+
+        let mut tested = BTreeSet::new();
+        let all_sections = tune_sections(TuneOptions {
+            windowed: true,
+            hdr: true,
+        })
+        .into_iter()
+        .chain(system_sections(SystemOptions {
+            leanback: false,
+            system_package: false,
+            developer: true,
+        }));
+
+        for sec in all_sections {
+            for item in sec.items.iter() {
+                let id = item.id.as_str();
+                match item.kind {
+                    SettingKind::Readout => {
+                        assert!(
+                            matches!(
+                                id,
+                                "tune.performance"
+                                    | "tune.shaders"
+                                    | "updates.installed"
+                                    | "updates.status"
+                                    | "support.vulkan"
+                                    | "support.wine"
+                                    | "support.gamepad"
+                            ),
+                            "unexpected unhandled readout id {id}"
+                        );
+                    }
+                    SettingKind::Selector | SettingKind::Toggle => {
+                        let before = core.config();
+                        app_state.invoke_step(SharedString::from(id), 1);
+                        let after = core.config();
+                        // graphics-card with empty detected GPU list is legitimately a no-op; all others mutate config.
+                        if id != "system.graphics-card" {
+                            assert_ne!(
+                                before, after,
+                                "interactive selector/toggle {id} did not persist any GlobalConfig change"
+                            );
+                        }
+                        if id == "system.layout" {
+                            // Revert back to Desktop so system.appearance stays enabled.
+                            app_state.invoke_step(SharedString::from(id), -1);
+                        }
+                    }
+                    SettingKind::Button => {
+                        app_state.invoke_activate(SharedString::from(id));
+                        if app_state.get_sheet() != SheetKind::None {
+                            app_state.invoke_close_sheet();
+                        }
+                    }
+                    SettingKind::Hold => {
+                        app_state.invoke_hold_confirmed(SharedString::from(id));
+                    }
+                }
+                tested.insert(id.to_owned());
+            }
+        }
+
+        // Verify all overlay row IDs match the documented Quick Menu contract handled by overlay_worker.
+        let expected_overlay: BTreeSet<&str> = [
+            "overlay.preset",
+            "overlay.fps-limit",
+            "overlay.dynamic-governor",
+            "overlay.menu-brightness",
+            "overlay.vibration",
+        ]
+        .into_iter()
+        .collect();
+        let actual_overlay: BTreeSet<String> = overlay_items()
+            .into_iter()
+            .map(|item| item.id.to_string())
+            .collect();
+        for id in &actual_overlay {
+            assert!(
+                expected_overlay.contains(id.as_str()),
+                "overlay row {id} missing from overlay_worker dispatch"
+            );
+        }
+        ctrl.drive_pending();
+        assert!(tested.contains("tune.console-profile"));
+        assert!(tested.contains("dev.mip-drop"));
+    }
+
+    #[test]
+    fn canonical_locked_profile_labels_match_locked_profile_invariant() {
+        let builtins = presets::built_in_presets();
+        for id in ["series-s", "series-x"] {
+            let preset = builtins
+                .iter()
+                .find(|p| p.id == id)
+                .unwrap_or_else(|| panic!("missing built-in {id}"));
+            let mut cfg = GlobalConfig::default();
+            presets::apply_preset(&mut cfg, preset);
+            assert_eq!(cfg.locked_profile(), Some(id));
+            let summary = canonical_profile_summary(id).expect("canonical summary present");
+            assert!(!summary.is_empty());
+        }
+    }
+
+    #[test]
+    fn prompt_style_nintendo_swap_and_controller_bindings_wire_end_to_end() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().unwrap();
+        let _ctrl = GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(boxon_ui::Shell::Leanback));
+
+        // DualShock 4 on Auto resolves PlayStation glyphs without Nintendo swap.
+        assert_eq!(
+            resolve_ui_prompt_style(PromptStyle::Auto, true, Some(Family::DualShock4)),
+            (PromptStyle::PlayStation, UiPromptStyle::Playstation, false)
+        );
+        // Switch Pro with nintendo_labels=true resolves Nintendo glyphs + A/B confirm swap.
+        assert_eq!(
+            resolve_ui_prompt_style(PromptStyle::Auto, true, Some(Family::SwitchPro)),
+            (PromptStyle::Nintendo, UiPromptStyle::Nintendo, true)
+        );
+        // Manual override to PlayStation overrides Switch Pro and clears Nintendo swap.
+        assert_eq!(
+            resolve_ui_prompt_style(PromptStyle::PlayStation, true, Some(Family::SwitchPro)),
+            (PromptStyle::PlayStation, UiPromptStyle::Playstation, false)
+        );
+        assert_eq!(map_pad_button(PadButton::B, true), Some(NavInput::Confirm));
+        assert_eq!(map_pad_button(PadButton::A, true), Some(NavInput::Back));
+        assert_eq!(map_pad_button(PadButton::Guide, false), Some(NavInput::Guide));
+
+        // Opening Controllers sheet renders all three sections + button binding rows and persists rebinds.
+        let s = app.global::<AppState>();
+        s.invoke_open_sheet(SheetKind::Controllers);
+        let section_ids: Vec<String> = s
+            .get_sheet_sections()
+            .iter()
+            .map(|sec| sec.id.to_string())
+            .collect();
+        assert_eq!(
+            section_ids,
+            ["connected-controllers", "controllers", "controller-bindings"]
+        );
+
+        let before = core.config();
+        s.invoke_step(SharedString::from("ctrl.bind.touchpad"), 1);
+        let after = core.config();
+        assert_ne!(before, after, "stepping ctrl.bind.touchpad must persist binding");
+    }
+
+    #[test]
+    fn every_focus_anchor_activate_and_pad_tick_runs_without_reentrant_borrow_drop() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().unwrap();
+        let ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Leanback));
+
+        let mode = app.global::<Mode>();
+        assert!(mode.get_gamepad_nav(), "Leanback starts with gamepad_nav on");
+        assert!(
+            mode.get_keyboard_nav(),
+            "Leanback starts with visible amber Lid"
+        );
+
+        let s = app.global::<AppState>();
+
+        // Running tick_frame directly proves poll_step drops RefMut before NavBinding dispatches.
+        tick_frame(&ctrl.inner);
+
+        // 1. Guide via simulate_pad_inputs opens AND populates Controllers sheet without BorrowMutError.
+        ctrl.simulate_pad_inputs(&[NavInput::Guide], Duration::from_millis(16));
+        assert_eq!(s.get_sheet(), SheetKind::Controllers);
+        assert_eq!(s.get_sheet_title().as_str(), "Controllers");
+        assert_eq!(s.get_sheet_sections().row_count(), 3);
+
+        // NavInput::Back closes and clears sheet; pump once to finish the phase-2 rebuild resettle.
+        ctrl.simulate_pad_inputs(&[NavInput::Back], Duration::from_millis(16));
+        assert_eq!(s.get_sheet(), SheetKind::None);
+        assert_eq!(s.get_sheet_sections().row_count(), 0);
+        ctrl.simulate_pad_inputs(&[], Duration::from_millis(16));
+
+        // 2. Confirm on focused "library.primary" fires handle_activate end-to-end inside dispatch.
+        app.global::<Focus>().invoke_report(
+            SharedString::from("library.primary"),
+            40.0,
+            200.0,
+            160.0,
+            40.0,
+            boxon_ui::NodeKind::Button,
+            true,
+        );
+        {
+            let st = ctrl.inner.borrow();
+            st.binding.engine().borrow_mut().request_focus("library.primary");
+        }
+        ctrl.simulate_pad_inputs(&[NavInput::Confirm], Duration::from_millis(16));
+        assert!(s.get_toast_shown());
+        assert_eq!(
+            s.get_toast_message().as_str(),
+            "Pick a Library folder with games first."
+        );
+
+        // 3. Every FocusAnchor activate node reaches its route, populated sheet, section, or config.
+        s.invoke_activate(SharedString::from("tab.tune"));
+        assert_eq!(s.get_route(), UiRoute::Tune);
+
+        s.invoke_activate(SharedString::from("section.advanced"));
+        assert!(
+            s.get_tune_sections()
+                .iter()
+                .find(|sec| sec.id == "advanced")
+                .expect("advanced section")
+                .open
+        );
+
+        s.invoke_activate(SharedString::from("preset.import"));
+        assert_eq!(s.get_sheet(), SheetKind::PresetImport);
+        assert_eq!(s.get_sheet_title().as_str(), "Import preset");
+        s.invoke_activate(SharedString::from("sheet.close"));
+        assert_eq!(s.get_sheet(), SheetKind::None);
+
+        s.invoke_activate(SharedString::from("tab.library"));
+        assert_eq!(s.get_route(), UiRoute::Library);
+
+        s.invoke_activate(SharedString::from("library.saves"));
+        assert_eq!(s.get_sheet(), SheetKind::Saves);
+        assert_eq!(s.get_sheet_title().as_str(), "Saves & backups");
+
+        s.invoke_activate(SharedString::from("saves.import"));
+        assert_eq!(s.get_sheet(), SheetKind::SaveImport);
+        assert_eq!(s.get_sheet_title().as_str(), "Import save");
+
+        s.invoke_activate(SharedString::from("library.overrides"));
+        assert_eq!(s.get_sheet(), SheetKind::TitleOverrides);
+        assert!(s.get_sheet_sections().row_count() > 0);
+        s.invoke_activate(SharedString::from("sheet.close"));
+
+        s.invoke_activate(SharedString::from("update.whats-new"));
+        assert_eq!(s.get_sheet(), SheetKind::WhatsNew);
+        assert_eq!(s.get_sheet_title().as_str(), "What's new");
+        s.invoke_activate(SharedString::from("sheet.close"));
+
+        s.invoke_activate(SharedString::from("library.presets"));
+        assert_eq!(s.get_route(), UiRoute::Tune);
+
+        s.invoke_activate(SharedString::from("tab.system"));
+        assert_eq!(s.get_route(), UiRoute::System);
+
+        s.invoke_activate(SharedString::from("system.controllers"));
+        assert_eq!(s.get_sheet(), SheetKind::Controllers);
+        assert_eq!(s.get_sheet_sections().row_count(), 3);
+
+        // Selector activation steps +1 without needing Left/Right.
+        let before_prompt = core.config().controller.prompt_style;
+        s.invoke_activate(SharedString::from("ctrl.prompt-style"));
+        assert_ne!(core.config().controller.prompt_style, before_prompt);
+
+        let before_fps = (core.config().fps_title_native, core.config().fps_limit);
+        s.invoke_activate(SharedString::from("tune.fps-limit"));
+        assert_ne!(
+            (core.config().fps_title_native, core.config().fps_limit),
+            before_fps
+        );
+    }
+}

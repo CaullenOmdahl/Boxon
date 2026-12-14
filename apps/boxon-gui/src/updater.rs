@@ -1,30 +1,103 @@
-//! SHA-256-verified GitHub Releases auto-updater for `boxon-gui` (#318).
+//! Ed25519-signed channel updater, promote-never-rebuild gate, and persistent rollback for `boxon-gui` (#318, #339).
 //!
-//! Checks `https://api.github.com/repos/<owner>/<repo>/releases/latest` using the `Boxon-Launcher`
-//! User-Agent, compares semantic versions (`env!("CARGO_PKG_VERSION")` vs release tag), streams
-//! release assets, verifies every asset digest against `SHA256SUMS.txt` before touching any
-//! installed file, and refuses to apply updates while a title launch or shader warm is active.
+//! Supports `Stable` and `Beta` channels whose membership is strictly authoritative from a signed
+//! [`SignedReleaseManifest`] (never inferred from version digit patterns), verifies every downloaded
+//! artifact's SHA-256 checksum before touching any installed file, preserves pre-`1.0.0`
+//! `SHA256SUMS.txt` fallback when no signed manifest is published yet, refuses self-updates on
+//! `InstallKind::SystemPackage`, and archives the active installation into
+//! `<data_dir>/rollback/<version>/` for atomic one-click rollback.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use flate2::read::GzDecoder;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, State};
-
-use crate::backend::AppState;
-use crate::config::save_global_config;
-use crate::desktop::open_in_file_manager;
 
 pub const DEFAULT_UPDATE_REPO: &str = "CaullenOmdahl/Boxon";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const SIGNED_MANIFEST_ASSET_NAME: &str = "boxon-release-manifest.json";
+
+/// Embedded Ed25519 release-signing verifying key (`32` bytes).
+/// Valid compressed Edwards25519 point; replaced by the production release key for `1.0.0+`.
+pub const EMBEDDED_RELEASE_PUBLIC_KEY: [u8; 32] = [
+    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+];
+
+/// Authoritative update channel selected by the user (#339).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+
+    #[allow(dead_code)] // Stage 3 Slint consumer
+    pub fn parse(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("beta") {
+            Self::Beta
+        } else {
+            Self::Stable
+        }
+    }
+}
+
+/// One downloadable artifact entry inside a [`SignedReleaseEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestArtifact {
+    pub name: String,
+    pub sha256: String,
+    pub url: String,
+    pub size: u64,
+}
+
+/// One signed release record inside a [`SignedReleaseManifest`] (#339).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedReleaseEntry {
+    pub version: String,
+    pub channel: UpdateChannel,
+    pub promoted_from_beta: bool,
+    pub beta_soak_hours: Option<u32>,
+    pub shader_reprep_required: bool,
+    pub notes: Vec<String>,
+    pub published_at: String,
+    pub assets: Vec<ManifestArtifact>,
+}
+
+/// Ed25519-signed release catalog listing `Stable` and `Beta` releases (#339).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedReleaseManifest {
+    pub schema_version: u32,
+    pub releases: Vec<SignedReleaseEntry>,
+    pub signature_hex: String,
+}
+
+/// Persistent rollback metadata written under `<data_dir>/rollback/<version>/manifest.json` (#339).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackRecord {
+    pub version: String,
+    pub backed_up_at_unix: u64,
+    /// `(original_target_path, archived_relative_filename)` pairs stored in the rollback slot.
+    pub files: Vec<(String, String)>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -50,6 +123,16 @@ impl InstallKind {
     pub fn can_self_update(&self) -> bool {
         !matches!(self, Self::SystemPackage { .. })
     }
+
+    /// Explains why self-updating / rollback is disabled for this install kind, if applicable (#339).
+    pub fn disabled_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::SystemPackage { .. } => {
+                Some("Installed by your system package manager; update with your system updates.")
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,13 +147,16 @@ pub struct UpdateCheckDto {
     pub current_version: String,
     pub latest_version: String,
     pub tag_name: String,
+    pub channel: UpdateChannel,
     pub update_available: bool,
     pub skipped: bool,
+    pub shader_reprep_required: bool,
     pub release_url: String,
     pub release_notes: String,
     pub install_kind: InstallKind,
     pub install_label: String,
     pub can_self_update: bool,
+    pub disabled_reason: Option<String>,
     pub target_asset_name: Option<String>,
 }
 
@@ -101,160 +187,404 @@ struct GithubReleaseApi {
     assets: Vec<ReleaseAssetDto>,
 }
 
-#[tauri::command]
-pub async fn check_for_updates(
-    state: State<'_, AppState>,
-    force: Option<bool>,
-) -> Result<UpdateCheckDto, String> {
-    let force = force.unwrap_or(false);
-    let skipped_ver = state
-        .global_cfg
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .skipped_update_version
-        .clone();
-    let kind = detect_install_kind();
-    let repo = update_repo();
-    let rel = fetch_latest_release(&repo).await?;
+/// Computes deterministic canonical bytes covered by the Ed25519 manifest signature (#339).
+pub fn canonical_manifest_bytes(
+    schema_version: u32,
+    releases: &[SignedReleaseEntry],
+) -> Result<Vec<u8>, String> {
+    #[derive(Serialize)]
+    struct CanonicalPayload<'a> {
+        schema_version: u32,
+        releases: &'a [SignedReleaseEntry],
+    }
+    let mut out = b"boxon-release-manifest-v1\0".to_vec();
+    let json = serde_json::to_vec(&CanonicalPayload {
+        schema_version,
+        releases,
+    })
+    .map_err(|e| format!("Failed serializing canonical manifest bytes: {e}"))?;
+    out.extend_from_slice(&json);
+    Ok(out)
+}
 
-    let latest_clean = normalize_version_str(&rel.tag_name).unwrap_or_else(|| rel.tag_name.clone());
-    let newer = is_newer_version(CURRENT_VERSION, &rel.tag_name);
-    let skipped = !force && !skipped_ver.is_empty() && skipped_ver == rel.tag_name;
-    let selected = select_release_assets(&kind, &rel.assets);
+/// Signs `releases` with `signing_key`, returning a [`SignedReleaseManifest`] verifiable via
+/// [`verify_manifest_with_key`] (#339).
+#[allow(dead_code)] // Release tooling & unit tests
+pub fn sign_manifest_with_key(
+    schema_version: u32,
+    releases: Vec<SignedReleaseEntry>,
+    signing_key: &SigningKey,
+) -> Result<SignedReleaseManifest, String> {
+    let msg = canonical_manifest_bytes(schema_version, &releases)?;
+    let sig = signing_key.sign(&msg);
+    Ok(SignedReleaseManifest {
+        schema_version,
+        releases,
+        signature_hex: encode_hex(&sig.to_bytes()),
+    })
+}
+
+/// Verifies a [`SignedReleaseManifest`] using the embedded Boxon release verifying key (#339).
+pub fn verify_manifest(manifest: &SignedReleaseManifest) -> Result<(), String> {
+    verify_manifest_with_key(manifest, &EMBEDDED_RELEASE_PUBLIC_KEY)
+}
+
+/// Verifies a [`SignedReleaseManifest`] against an explicit 32-byte Ed25519 verifying key (#339).
+///
+/// Rejects unknown schema versions, malformed signatures, invalid SHA-256 hex digests, and any
+/// tampered manifest bytes via strict Ed25519 verification (`verify_strict`).
+pub fn verify_manifest_with_key(
+    manifest: &SignedReleaseManifest,
+    verifying_key_bytes: &[u8; 32],
+) -> Result<(), String> {
+    if manifest.schema_version != 1 {
+        return Err(format!(
+            "Unsupported signed release manifest schema version {}.",
+            manifest.schema_version
+        ));
+    }
+    let sig_bytes = decode_hex_fixed::<64>(&manifest.signature_hex)
+        .ok_or_else(|| "Release manifest signature is malformed (expected 128 hex chars).".to_owned())?;
+    for entry in &manifest.releases {
+        for asset in &entry.assets {
+            if !is_valid_sha256_hex(&asset.sha256) {
+                return Err(format!(
+                    "Release manifest asset {} has invalid SHA-256 checksum.",
+                    asset.name
+                ));
+            }
+        }
+    }
+    let vk = VerifyingKey::from_bytes(verifying_key_bytes)
+        .map_err(|e| format!("Invalid Ed25519 verifying key: {e}"))?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let msg = canonical_manifest_bytes(manifest.schema_version, &manifest.releases)?;
+    vk.verify_strict(&msg, &sig)
+        .map_err(|_| "Release manifest Ed25519 signature verification failed; refusing update.".to_owned())
+}
+
+/// Selects the highest semantic version entry matching `channel` from a verified manifest (#339).
+///
+/// INVARIANT (#339): Channel membership comes strictly from the signed manifest's `channel` field
+/// (`Stable` vs `Beta`), never inferred from version digit patterns (e.g. odd/even minor or tags).
+pub fn select_latest_for_channel(
+    manifest: &SignedReleaseManifest,
+    channel: UpdateChannel,
+) -> Option<&SignedReleaseEntry> {
+    manifest
+        .releases
+        .iter()
+        .filter(|entry| entry.channel == channel)
+        .filter_map(|entry| {
+            let parsed = normalize_version_str(&entry.version)
+                .and_then(|s| Version::parse(&s).ok())?;
+            Some((parsed, entry))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, entry)| entry)
+}
+
+/// Returns `true` when `current_version` is `1.0.0` or higher and strictly requires a signed manifest.
+pub fn requires_signed_manifest(current_version: &str) -> bool {
+    normalize_version_str(current_version)
+        .and_then(|s| Version::parse(&s).ok())
+        .is_some_and(|v| v.major >= 1)
+}
+
+/// Enforces the promote-never-rebuild gate before promoting a `Beta` release to `Stable` (#339).
+///
+/// Refuses promotion if `beta` is not on [`UpdateChannel::Beta`], has fewer than `min_soak_hours`
+/// of beta soak time, has any `open_crash_reports > 0`, or if ANY artifact SHA-256 checksum in
+/// `stable_checksums` differs from `beta.assets` (or asset counts mismatch).
+#[allow(dead_code)] // Stage 3 / release promotion consumer
+pub fn verify_promotion_gate(
+    beta: &SignedReleaseEntry,
+    stable_checksums: &BTreeMap<String, String>,
+    min_soak_hours: u32,
+    open_crash_reports: usize,
+) -> Result<(), String> {
+    if beta.channel != UpdateChannel::Beta {
+        return Err(format!(
+            "Cannot promote release {}: expected Beta channel, found {:?}.",
+            beta.version, beta.channel
+        ));
+    }
+    let soaked = beta.beta_soak_hours.unwrap_or(0);
+    if soaked < min_soak_hours {
+        return Err(format!(
+            "Beta release {} soaked for {soaked}h, below required {min_soak_hours}h soak gate.",
+            beta.version
+        ));
+    }
+    if open_crash_reports > 0 {
+        return Err(format!(
+            "Cannot promote beta release {} with {open_crash_reports} open crash report(s).",
+            beta.version
+        ));
+    }
+    if beta.assets.is_empty() {
+        return Err(format!(
+            "Cannot promote beta release {} with zero release assets.",
+            beta.version
+        ));
+    }
+    if stable_checksums.len() != beta.assets.len() {
+        return Err(format!(
+            "Promote-never-rebuild checksum count mismatch for {}: beta has {} asset(s), stable candidate has {}.",
+            beta.version,
+            beta.assets.len(),
+            stable_checksums.len()
+        ));
+    }
+    for asset in &beta.assets {
+        let Some(stable_hash) = stable_checksums.get(&asset.name) else {
+            return Err(format!(
+                "Promote-never-rebuild mismatch: artifact {} missing from stable checksums.",
+                asset.name
+            ));
+        };
+        if !stable_hash.eq_ignore_ascii_case(&asset.sha256) {
+            return Err(format!(
+                "Promote-never-rebuild checksum drift for {}: beta={}, stable={}.",
+                asset.name, asset.sha256, stable_hash
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks whether `version` matches any skipped version entry (normalizing leading `v`).
+pub fn is_version_skipped(skipped_versions: &[String], version: &str) -> bool {
+    let target_norm = normalize_version_str(version);
+    skipped_versions.iter().any(|s| {
+        let trimmed = s.trim();
+        !trimmed.is_empty()
+            && (trimmed == version
+                || target_norm
+                    .as_deref()
+                    .is_some_and(|n| normalize_version_str(trimmed).as_deref() == Some(n)))
+    })
+}
+
+/// Adds `version` to `skipped_versions` if not already present.
+#[allow(dead_code)] // Stage 3 Slint rollback consumer
+pub fn record_skipped_version(skipped_versions: &mut Vec<String>, version: &str) {
+    let v = version.trim();
+    if !v.is_empty() && !is_version_skipped(skipped_versions, v) {
+        skipped_versions.push(v.to_owned());
+    }
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[allow(dead_code)] // Used by `sign_manifest_with_key`
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_fixed<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    let s = hex.trim();
+    if s.len() != N * 2 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; N];
+    for i in 0..N {
+        let hi = (bytes[i * 2] as char).to_digit(16)?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+/// Resolved candidate release ready for display or verified download.
+struct ResolvedReleaseCandidate {
+    version: String,
+    tag_name: String,
+    channel: UpdateChannel,
+    shader_reprep_required: bool,
+    release_url: String,
+    release_notes: String,
+    assets: Vec<ReleaseAssetDto>,
+    verified_sums: Option<HashMap<String, String>>,
+    sums_asset_url: Option<String>,
+}
+
+/// Pure-Rust update check usable directly from Slint or Tauri (#339).
+///
+/// When a signed manifest asset is attached to the release, verifies its Ed25519 signature and
+/// selects strictly by `channel`. On pre-`1.0.0` releases without a signed manifest asset, falls
+/// back to `SHA256SUMS.txt` verification (rejecting GitHub prereleases on `Stable`).
+pub async fn check_for_updates_pure(
+    channel: UpdateChannel,
+    current_version: &str,
+    skipped_versions: &[String],
+    force: bool,
+    kind: &InstallKind,
+    repo: &str,
+) -> Result<UpdateCheckDto, String> {
+    let candidate = fetch_channel_candidate(repo, channel, current_version).await?;
+    let latest_clean =
+        normalize_version_str(&candidate.version).unwrap_or_else(|| candidate.version.clone());
+    let newer = is_newer_version(current_version, &candidate.version);
+    let skipped = !force
+        && (is_version_skipped(skipped_versions, &candidate.tag_name)
+            || is_version_skipped(skipped_versions, &candidate.version));
+    let selected = select_release_assets(kind, &candidate.assets);
+    let disabled_reason = kind.disabled_reason().map(str::to_owned);
 
     Ok(UpdateCheckDto {
-        current_version: CURRENT_VERSION.to_owned(),
+        current_version: current_version.to_owned(),
         latest_version: latest_clean,
-        tag_name: rel.tag_name,
-        update_available: newer && !skipped,
+        tag_name: candidate.tag_name,
+        channel: candidate.channel,
+        update_available: newer && !skipped && kind.can_self_update(),
         skipped,
-        release_url: rel.html_url,
-        release_notes: rel.body.unwrap_or_default(),
+        shader_reprep_required: candidate.shader_reprep_required,
+        release_url: candidate.release_url,
+        release_notes: candidate.release_notes,
         install_label: kind.label(),
         can_self_update: kind.can_self_update(),
-        install_kind: kind,
+        disabled_reason,
+        install_kind: kind.clone(),
         target_asset_name: selected.map(|s| s.primary.name),
     })
 }
 
-/// RAII guard that holds `AppState::updating` for the duration of `install_update` (`#326`).
-struct UpdateInProgressGuard(Arc<AtomicBool>);
-
-impl UpdateInProgressGuard {
-    fn acquire(flag: &Arc<AtomicBool>) -> Result<Self, String> {
-        if flag
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err("An update is already in progress.".to_owned());
-        }
-        Ok(Self(Arc::clone(flag)))
+/// Pure-Rust update installer with Ed25519 manifest / SHA-256 verification and persistent rollback
+/// backup into `<data_dir>/rollback/<current_version>/` (#339).
+#[allow(clippy::too_many_arguments)]
+pub async fn install_update_pure<F, A>(
+    channel: UpdateChannel,
+    current_version: &str,
+    kind: &InstallKind,
+    repo: &str,
+    data_dir: &Path,
+    updating_flag: &Arc<AtomicBool>,
+    is_session_active: A,
+    mut on_progress: F,
+) -> Result<InstallUpdateResult, String>
+where
+    F: FnMut(UpdateProgressEvent),
+    A: Fn() -> bool,
+{
+    if let Some(reason) = kind.disabled_reason() {
+        return Err(reason.to_owned());
     }
-}
-
-impl Drop for UpdateInProgressGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-#[tauri::command]
-// INVARIANT (#318, #326): Refuse self-updates while a game session or shader warm is active,
-// hold `AppState::updating` across the entire download+install lifecycle so `launch_title` and
-// `warm_title` cannot race, verify every downloaded asset against `SHA256SUMS.txt`, and hold
-// `/tmp/boxon-smoke-gate.lock` across shared Linux cache replacements before touching any binary.
-pub async fn install_update(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<InstallUpdateResult, String> {
-    let _update_guard = UpdateInProgressGuard::acquire(&state.updating)?;
-    if state
-        .launch_state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_active()
-    {
-        return Err("Stop the active game or shader preparation before installing an update.".to_owned());
+    let _update_guard = UpdateInProgressGuard::acquire(updating_flag)?;
+    if is_session_active() {
+        return Err(
+            "Stop the active game or shader preparation before installing an update.".to_owned(),
+        );
     }
 
-    let kind = detect_install_kind();
-    let repo = update_repo();
-    emit_progress(&app, "checking", 0, 0, "Fetching latest release metadata...");
-    let rel = fetch_latest_release(&repo).await?;
-    if !is_newer_version(CURRENT_VERSION, &rel.tag_name) {
+    on_progress(UpdateProgressEvent {
+        stage: "checking".to_owned(),
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        message: format!("Fetching {} release metadata...", channel.as_str()),
+    });
+    let candidate = fetch_channel_candidate(repo, channel, current_version).await?;
+    if !is_newer_version(current_version, &candidate.version) {
         return Ok(InstallUpdateResult {
             applied: false,
             restart_required: false,
-            version: CURRENT_VERSION.to_owned(),
-            message: format!("Already running the latest release (v{CURRENT_VERSION})."),
+            version: current_version.to_owned(),
+            message: format!("Already running the latest release (v{current_version})."),
             downloaded_path: None,
         });
     }
 
-    let selected = select_release_assets(&kind, &rel.assets)
+    let selected = select_release_assets(kind, &candidate.assets)
         .ok_or_else(|| format!("No compatible release archive found for {}.", kind.label()))?;
-    let sums_asset = rel
-        .assets
-        .iter()
-        .find(|a| a.name == "SHA256SUMS.txt")
-        .ok_or_else(|| "Release is missing SHA256SUMS.txt; refusing unverified update.".to_owned())?;
 
     let client = build_http_client(Duration::from_secs(300))?;
-    emit_progress(&app, "verifying", 0, 0, "Downloading SHA256SUMS.txt...");
-    let sums_text = client
-        .get(&sums_asset.browser_download_url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("SHA256SUMS.txt HTTP error: {e}"))?
-        .text()
-        .await
-        .map_err(|e| format!("Could not read SHA256SUMS.txt: {e}"))?;
-    let sums = parse_sha256sums(&sums_text);
+    let sums = if let Some(verified) = candidate.verified_sums {
+        verified
+    } else {
+        let sums_url = candidate.sums_asset_url.ok_or_else(|| {
+            "Release is missing SHA256SUMS.txt; refusing unverified update.".to_owned()
+        })?;
+        on_progress(UpdateProgressEvent {
+            stage: "verifying".to_owned(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            message: "Downloading SHA256SUMS.txt...".to_owned(),
+        });
+        let sums_text = client
+            .get(&sums_url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("SHA256SUMS.txt HTTP error: {e}"))?
+            .text()
+            .await
+            .map_err(|e| format!("Could not read SHA256SUMS.txt: {e}"))?;
+        parse_sha256sums(&sums_text)
+    };
 
     let stage_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let primary_path = download_and_verify(&app, &client, &selected.primary, &sums, stage_dir.path()).await?;
+    let primary_path =
+        download_and_verify_pure(&client, &selected.primary, &sums, stage_dir.path(), &mut on_progress)
+            .await?;
 
     let mut companions = Vec::new();
     for extra in &selected.companions {
-        let p = download_and_verify(&app, &client, extra, &sums, stage_dir.path()).await?;
+        let p =
+            download_and_verify_pure(&client, extra, &sums, stage_dir.path(), &mut on_progress)
+                .await?;
         companions.push((extra.name.clone(), p));
     }
 
-    if state
-        .launch_state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_active()
-    {
-        return Err("A game or shader preparation became active; aborting update before modifying files.".to_owned());
+    if is_session_active() {
+        return Err(
+            "A game or shader preparation became active; aborting update before modifying files."
+                .to_owned(),
+        );
     }
-    emit_progress(&app, "installing", 1, 1, "Applying verified update...");
-    let version_str = rel.tag_name.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        apply_verified_install(&kind, &version_str, &primary_path, &companions)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
 
-    emit_progress(&app, "done", 1, 1, &res.message);
+    on_progress(UpdateProgressEvent {
+        stage: "installing".to_owned(),
+        downloaded_bytes: 1,
+        total_bytes: 1,
+        message: "Backing up current version and applying verified update...".to_owned(),
+    });
+    let res = apply_verified_install_with_rollback(
+        kind,
+        current_version,
+        &candidate.tag_name,
+        data_dir,
+        &primary_path,
+        &companions,
+    )?;
+    on_progress(UpdateProgressEvent {
+        stage: "done".to_owned(),
+        downloaded_bytes: 1,
+        total_bytes: 1,
+        message: res.message.clone(),
+    });
     Ok(res)
 }
 
-#[tauri::command]
-pub fn skip_update_version(state: State<'_, AppState>, version: String) -> Result<(), String> {
-    let mut cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner());
-    cfg.skipped_update_version = version.trim().to_owned();
-    let path = state.config_dir.join("boxon-gui.toml");
-    save_global_config(&path, &cfg).map_err(|e| e.to_string())
+/// Returns the configured GitHub repository slug (`owner/repo`) used for update checks.
+pub(crate) fn update_repo() -> String {
+    std::env::var("BOXON_UPDATE_REPO")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_owned())
 }
 
-/// Resolves the executable path to spawn when relaunching after an in-place update (`#326`).
-///
-/// On Linux, atomically replacing the running binary via `rename` causes `/proc/self/exe` (and
-/// therefore `std::env::current_exe()`) to carry a trailing `" (deleted)"` suffix. Stripping that
-/// suffix targets the newly installed binary at the original path.
+/// Computes the fallback relaunch executable path from environment + current binary location.
 pub fn resolve_relaunch_path(
     appimage_env: Option<&str>,
     current_exe: Option<&Path>,
@@ -298,8 +628,8 @@ fn should_clear_appimage_bin_dir(
     Path::new(bin_dir).starts_with(Path::new(appdir))
 }
 
-#[tauri::command]
-pub fn relaunch_after_update(app: AppHandle) -> Result<(), String> {
+/// Pure-Rust launcher relaunch helper usable by both Slint and Tauri (#328, #339).
+pub fn relaunch_launcher_pure() -> Result<(), String> {
     let appimage = std::env::var("APPIMAGE").ok();
     let appdir = std::env::var("APPDIR").ok();
     let bin_dir = std::env::var("BOXON_BIN_DIR").ok();
@@ -315,8 +645,28 @@ pub fn relaunch_after_update(app: AppHandle) -> Result<(), String> {
     }
     cmd.spawn()
         .map_err(|e| format!("Failed to relaunch {}: {e}", target.display()))?;
-    app.exit(0);
     Ok(())
+}
+
+/// RAII guard that holds the shared updating flag across the entire `install_update_pure` lifecycle (#326).
+struct UpdateInProgressGuard(Arc<AtomicBool>);
+
+impl UpdateInProgressGuard {
+    fn acquire(flag: &Arc<AtomicBool>) -> Result<Self, String> {
+        if flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("An update is already in progress.".to_owned());
+        }
+        Ok(Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for UpdateInProgressGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Removes leftover `*.exe.old` backups from an earlier Windows self-update.
@@ -332,14 +682,6 @@ pub fn cleanup_stale_old_exe() {
     }
 }
 
-fn update_repo() -> String {
-    std::env::var("BOXON_UPDATE_REPO")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_owned())
-}
-
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(format!("Boxon-Launcher/{CURRENT_VERSION}"))
@@ -348,8 +690,94 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Could not create HTTP client: {e}"))
 }
 
-async fn fetch_latest_release(repo: &str) -> Result<GithubReleaseApi, String> {
+async fn fetch_channel_candidate(
+    repo: &str,
+    channel: UpdateChannel,
+    current_version: &str,
+) -> Result<ResolvedReleaseCandidate, String> {
+    let require_signed = requires_signed_manifest(current_version);
     let client = build_http_client(Duration::from_secs(20))?;
+    let rel = match channel {
+        UpdateChannel::Stable => fetch_latest_release(&client, repo).await?,
+        UpdateChannel::Beta => fetch_latest_beta_or_release(&client, repo).await?,
+    };
+
+    let manifest_asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name == SIGNED_MANIFEST_ASSET_NAME || a.name == "release-manifest.json");
+
+    if let Some(asset) = manifest_asset {
+        let raw = client
+            .get(&asset.browser_download_url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed downloading signed release manifest: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("Signed release manifest HTTP error: {e}"))?
+            .text()
+            .await
+            .map_err(|e| format!("Could not read signed release manifest: {e}"))?;
+        let manifest: SignedReleaseManifest = serde_json::from_str(&raw)
+            .map_err(|e| format!("Malformed signed release manifest JSON: {e}"))?;
+        // INVARIANT (#339): Never fall back to unsigned metadata when a signed manifest is present.
+        verify_manifest(&manifest)?;
+        let entry = select_latest_for_channel(&manifest, channel).ok_or_else(|| {
+            format!(
+                "Signed release manifest contains no release for the {} channel.",
+                channel.as_str()
+            )
+        })?;
+        let mut sums = HashMap::new();
+        let mut assets = Vec::with_capacity(entry.assets.len());
+        for a in &entry.assets {
+            sums.insert(a.name.clone(), a.sha256.to_ascii_lowercase());
+            assets.push(ReleaseAssetDto {
+                name: a.name.clone(),
+                browser_download_url: a.url.clone(),
+                size: a.size,
+            });
+        }
+        return Ok(ResolvedReleaseCandidate {
+            version: entry.version.clone(),
+            tag_name: format!("v{}", entry.version.trim_start_matches(['v', 'V'])),
+            channel: entry.channel,
+            shader_reprep_required: entry.shader_reprep_required,
+            release_url: rel.html_url,
+            release_notes: entry.notes.join("\n"),
+            assets,
+            verified_sums: Some(sums),
+            sums_asset_url: None,
+        });
+    }
+
+    if require_signed {
+        return Err(
+            "Release is missing a signed Ed25519 manifest; refusing unsigned update on 1.0+."
+                .to_owned(),
+        );
+    }
+
+    // Pre-1.0.0 compatibility fallback verified against `SHA256SUMS.txt`.
+    let sums_url = rel
+        .assets
+        .iter()
+        .find(|a| a.name == "SHA256SUMS.txt")
+        .map(|a| a.browser_download_url.clone());
+    Ok(ResolvedReleaseCandidate {
+        version: rel.tag_name.clone(),
+        tag_name: rel.tag_name,
+        channel,
+        shader_reprep_required: false,
+        release_url: rel.html_url,
+        release_notes: rel.body.unwrap_or_default(),
+        assets: rel.assets,
+        verified_sums: None,
+        sums_asset_url: sums_url,
+    })
+}
+
+async fn fetch_latest_release(client: &reqwest::Client, repo: &str) -> Result<GithubReleaseApi, String> {
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let rel: GithubReleaseApi = client
         .get(&url)
@@ -368,16 +796,40 @@ async fn fetch_latest_release(repo: &str) -> Result<GithubReleaseApi, String> {
     Ok(rel)
 }
 
-async fn download_and_verify(
-    app: &AppHandle,
+async fn fetch_latest_beta_or_release(
+    client: &reqwest::Client,
+    repo: &str,
+) -> Result<GithubReleaseApi, String> {
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=15");
+    let rels: Vec<GithubReleaseApi> = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach GitHub Releases: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("GitHub Releases returned error: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("Invalid GitHub release list metadata: {e}"))?;
+    rels.into_iter()
+        .find(|r| !r.draft)
+        .ok_or_else(|| "No published GitHub releases found.".to_owned())
+}
+
+async fn download_and_verify_pure<F>(
     client: &reqwest::Client,
     asset: &ReleaseAssetDto,
     sums: &HashMap<String, String>,
     dir: &Path,
-) -> Result<PathBuf, String> {
+    on_progress: &mut F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(UpdateProgressEvent),
+{
     let expected_hex = sums.get(&asset.name).ok_or_else(|| {
         format!(
-            "SHA256SUMS.txt does not contain checksum for {}; refusing update.",
+            "Verified checksum manifest does not contain checksum for {}; refusing update.",
             asset.name
         )
     })?;
@@ -400,41 +852,27 @@ async fn download_and_verify(
         downloaded += chunk.len() as u64;
         if downloaded - last_emit >= 256 * 1024 || downloaded == total {
             last_emit = downloaded;
-            emit_progress(
-                app,
-                "downloading",
-                downloaded,
-                total,
-                &format!("Downloading {}...", asset.name),
-            );
+            on_progress(UpdateProgressEvent {
+                stage: "downloading".to_owned(),
+                downloaded_bytes: downloaded,
+                total_bytes: total,
+                message: format!("Downloading {}...", asset.name),
+            });
         }
     }
     drop(file);
 
-    emit_progress(
-        app,
-        "verifying",
-        downloaded,
-        total,
-        &format!("Verifying SHA-256 checksum for {}...", asset.name),
-    );
+    on_progress(UpdateProgressEvent {
+        stage: "verifying".to_owned(),
+        downloaded_bytes: downloaded,
+        total_bytes: total,
+        message: format!("Verifying SHA-256 checksum for {}...", asset.name),
+    });
     if let Err(err) = verify_sha256_file(&dest, expected_hex) {
         let _ = std::fs::remove_file(&dest);
         return Err(err);
     }
     Ok(dest)
-}
-
-fn emit_progress(app: &AppHandle, stage: &str, downloaded: u64, total: u64, message: &str) {
-    let _ = app.emit(
-        "update-progress",
-        UpdateProgressEvent {
-            stage: stage.to_owned(),
-            downloaded_bytes: downloaded,
-            total_bytes: total,
-            message: message.to_owned(),
-        },
-    );
 }
 
 pub fn normalize_version_str(raw: &str) -> Option<String> {
@@ -641,12 +1079,332 @@ pub fn select_release_assets(kind: &InstallKind, assets: &[ReleaseAssetDto]) -> 
     }
 }
 
+/// Archives the active installed files under `<data_dir>/rollback/<current_version>/` and
+/// applies a verified update atomically, refusing `InstallKind::SystemPackage` (#339).
+pub fn apply_verified_install_with_rollback(
+    kind: &InstallKind,
+    current_version: &str,
+    version_tag: &str,
+    data_dir: &Path,
+    primary_file: &Path,
+    companions: &[(String, PathBuf)],
+) -> Result<InstallUpdateResult, String> {
+    if let Some(reason) = kind.disabled_reason() {
+        return Err(reason.to_owned());
+    }
+    let _ = backup_current_install_for_rollback(data_dir, kind, current_version, version_tag)?;
+    apply_verified_install(kind, version_tag, primary_file, companions)
+}
+
+/// Returns the most recent persistent rollback record stored under `<data_dir>/rollback/`, if any (#339).
+#[allow(dead_code)] // Stage 3 Slint rollback consumer
+pub fn available_rollback(data_dir: &Path) -> Option<RollbackRecord> {
+    let (rec, _) = find_latest_rollback_slot(data_dir)?;
+    Some(rec)
+}
+
+/// Atomically restores the archived pre-update installation from `<data_dir>/rollback/`,
+/// removes the consumed rollback record, and returns the replaced version string so the caller
+/// can add it to `skipped_versions` (#339).
+///
+/// Refuses `InstallKind::SystemPackage`, and acquires `flock -w 30 /tmp/boxon-smoke-gate.lock`
+/// when modifying the shared Linux cache directory.
+#[allow(dead_code)] // Stage 3 Slint rollback consumer
+pub fn rollback_update(data_dir: &Path, kind: &InstallKind) -> Result<String, String> {
+    if let Some(reason) = kind.disabled_reason() {
+        return Err(reason.to_owned());
+    }
+    let (record, slot_dir) = find_latest_rollback_slot(data_dir)
+        .ok_or_else(|| "No rollback backup is available.".to_owned())?;
+    if record.files.is_empty() {
+        return Err("Rollback manifest contains no archived files.".to_owned());
+    }
+
+    let replaced_version = std::fs::read_to_string(slot_dir.join("replaced_version.txt"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| CURRENT_VERSION.to_owned());
+
+    // Verify every archived file exists before modifying any target path.
+    let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(record.files.len());
+    for (orig_path, archived_rel) in &record.files {
+        let archived = slot_dir.join(archived_rel);
+        if !archived.is_file() {
+            return Err(format!(
+                "Rollback archive is missing {}; cannot safely restore.",
+                archived.display()
+            ));
+        }
+        pairs.push((archived, PathBuf::from(orig_path)));
+    }
+
+    match kind {
+        InstallKind::LocalCacheLinux { .. } => {
+            #[cfg(unix)]
+            {
+                let mut cmd = Command::new("flock");
+                cmd.args([
+                    "-w",
+                    "30",
+                    "/tmp/boxon-smoke-gate.lock",
+                    "sh",
+                    "-c",
+                    "set -e; while [ $# -ge 2 ]; do \
+                       src=\"$1\"; dst=\"$2\"; shift 2; \
+                       mkdir -p \"$(dirname \"$dst\")\"; \
+                       tmp=\"$dst.boxon-rb.$$\"; \
+                       cp -p \"$src\" \"$tmp\" && mv -f \"$tmp\" \"$dst\"; \
+                     done",
+                    "--",
+                ]);
+                for (src, dst) in &pairs {
+                    cmd.arg(src).arg(dst);
+                }
+                match cmd.status() {
+                    Ok(st) if st.success() => {}
+                    Ok(st) => {
+                        return Err(format!(
+                            "Could not acquire /tmp/boxon-smoke-gate.lock or restore rollback files (exit {:?}).",
+                            st.code()
+                        ));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        for (src, dst) in &pairs {
+                            atomic_replace_file(src, dst)?;
+                        }
+                    }
+                    Err(e) => {
+                        return Err(format!("Failed running flock for rollback: {e}"));
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                for (src, dst) in &pairs {
+                    atomic_replace_file(src, dst)?;
+                }
+            }
+        }
+        InstallKind::Windows { .. } => {
+            for (src, dst) in &pairs {
+                replace_file_with_old_backup(src, dst)?;
+            }
+        }
+        InstallKind::AppImage { .. } | InstallKind::PortableLinux { .. } => {
+            for (src, dst) in &pairs {
+                atomic_replace_file(src, dst)?;
+            }
+        }
+        InstallKind::SystemPackage { .. } => {
+            return Err(kind.disabled_reason().unwrap_or("System package").to_owned());
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&slot_dir);
+    Ok(replaced_version)
+}
+
+fn rollback_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("rollback")
+}
+
+fn sanitize_slot_name(version: &str) -> String {
+    let clean: String = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "previous".to_owned()
+    } else {
+        clean
+    }
+}
+
+fn collect_backup_targets(kind: &InstallKind) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    match kind {
+        InstallKind::AppImage { path } => {
+            if path.is_file() {
+                out.push(path.clone());
+            }
+        }
+        InstallKind::PortableLinux { root, exe } => {
+            collect_regular_files(&root.join("bin"), &mut out);
+            collect_regular_files(&root.join("lib/boxon"), &mut out);
+            if exe.is_file() && !out.contains(exe) {
+                out.push(exe.clone());
+            }
+        }
+        InstallKind::LocalCacheLinux { exe, bin_dir } => {
+            if exe.is_file() {
+                out.push(exe.clone());
+            }
+            if let Some(exe_dir) = exe.parent() {
+                let sibling_gui = exe_dir.join("boxon-gui");
+                if sibling_gui.is_file() && !out.contains(&sibling_gui) {
+                    out.push(sibling_gui);
+                }
+            }
+            collect_regular_files(bin_dir, &mut out);
+        }
+        InstallKind::Windows { exe } => {
+            if exe.is_file() {
+                out.push(exe.clone());
+            }
+            if let Some(dir) = exe.parent() {
+                for name in ["boxon-release.exe", "boxon.exe"] {
+                    let p = dir.join(name);
+                    if p.is_file() && !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        InstallKind::SystemPackage { .. } => {}
+    }
+    out
+}
+
+fn collect_regular_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_regular_files(&path, out);
+        } else if meta.is_file() && !out.contains(&path) {
+            out.push(path);
+        }
+    }
+}
+
+fn backup_current_install_for_rollback(
+    data_dir: &Path,
+    kind: &InstallKind,
+    current_version: &str,
+    new_version: &str,
+) -> Result<Option<RollbackRecord>, String> {
+    let targets = collect_backup_targets(kind);
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let root = rollback_root(data_dir);
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let slot_name = sanitize_slot_name(current_version);
+    let slot_dir = root.join(&slot_name);
+    let stage_dir = root.join(format!(".staging-{slot_name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    std::fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
+
+    let mut archived_files = Vec::with_capacity(targets.len());
+    for (idx, orig) in targets.iter().enumerate() {
+        let base = orig
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file");
+        let archived_name = format!("{idx:03}-{base}");
+        let dst = stage_dir.join(&archived_name);
+        std::fs::copy(orig, &dst).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            format!("Failed archiving {} for rollback: {e}", orig.display())
+        })?;
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(orig) {
+            let _ = std::fs::set_permissions(&dst, meta.permissions());
+        }
+        archived_files.push((orig.display().to_string(), archived_name));
+    }
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let record = RollbackRecord {
+        version: current_version.trim().to_owned(),
+        backed_up_at_unix: now_unix,
+        files: archived_files,
+    };
+    let manifest_json = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
+    std::fs::write(stage_dir.join("manifest.json"), manifest_json).map_err(|e| e.to_string())?;
+    std::fs::write(stage_dir.join("replaced_version.txt"), new_version.trim())
+        .map_err(|e| e.to_string())?;
+
+    // Keep only the most recent rollback slot cleanly.
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p != stage_dir && p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            }
+        }
+    }
+    std::fs::rename(&stage_dir, &slot_dir).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        format!("Failed finalizing rollback slot {}: {e}", slot_dir.display())
+    })?;
+    Ok(Some(record))
+}
+
+#[allow(dead_code)] // Used by `available_rollback` and `rollback_update`
+fn find_latest_rollback_slot(data_dir: &Path) -> Option<(RollbackRecord, PathBuf)> {
+    let root = rollback_root(data_dir);
+    let rd = std::fs::read_dir(root).ok()?;
+    let mut best: Option<(RollbackRecord, PathBuf)> = None;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
+        let manifest_path = path.join("manifest.json");
+        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Ok(rec) = serde_json::from_str::<RollbackRecord>(&raw) else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some((prev, _)) => rec.backed_up_at_unix >= prev.backed_up_at_unix,
+        };
+        if replace {
+            best = Some((rec, path));
+        }
+    }
+    best
+}
+
 fn apply_verified_install(
     kind: &InstallKind,
     version_tag: &str,
     primary_file: &Path,
     companions: &[(String, PathBuf)],
 ) -> Result<InstallUpdateResult, String> {
+    if let Some(reason) = kind.disabled_reason() {
+        return Err(reason.to_owned());
+    }
     match kind {
         InstallKind::AppImage { path } => {
             #[cfg(unix)]
@@ -680,7 +1438,7 @@ fn apply_verified_install(
         InstallKind::LocalCacheLinux { exe, bin_dir } => {
             let lock_path = Path::new("/tmp/boxon-smoke-gate.lock");
             if let Ok(status) = Command::new("flock")
-                .args(["-w", "10", "/tmp/boxon-smoke-gate.lock", "true"])
+                .args(["-w", "30", "/tmp/boxon-smoke-gate.lock", "true"])
                 .status()
                 && !status.success()
                 && lock_path.exists()
@@ -704,7 +1462,7 @@ fn apply_verified_install(
                 // without non-atomic in-place `cp -a` overwrites (#326).
                 let cmd_res = Command::new("flock")
                     .arg("-w")
-                    .arg("10")
+                    .arg("30")
                     .arg("/tmp/boxon-smoke-gate.lock")
                     .arg("sh")
                     .arg("-c")
@@ -782,41 +1540,9 @@ fn apply_verified_install(
             })
         }
         InstallKind::SystemPackage { .. } => {
-            let downloads = default_downloads_dir();
-            std::fs::create_dir_all(&downloads).map_err(|e| e.to_string())?;
-            let fname = primary_file
-                .file_name()
-                .ok_or_else(|| "Missing asset filename.".to_owned())?;
-            let dest = downloads.join(fname);
-            atomic_replace_file(primary_file, &dest)?;
-            let _ = open_in_file_manager(&downloads);
-            Ok(InstallUpdateResult {
-                applied: false,
-                restart_required: false,
-                version: version_tag.to_owned(),
-                message: format!(
-                    "Verified SHA-256 and saved {} to {}. Install it with your package manager.",
-                    fname.to_string_lossy(),
-                    downloads.display()
-                ),
-                downloaded_path: Some(dest.display().to_string()),
-            })
+            Err(kind.disabled_reason().unwrap_or("System package").to_owned())
         }
     }
-}
-
-fn default_downloads_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DOWNLOAD_DIR")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg);
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join("Downloads");
-    }
-    PathBuf::from("/tmp")
 }
 
 fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1264,15 +1990,186 @@ bad-line
         ));
     }
 
+    fn sample_signed_entry(version: &str, channel: UpdateChannel, soak: Option<u32>) -> SignedReleaseEntry {
+        SignedReleaseEntry {
+            version: version.to_owned(),
+            channel,
+            promoted_from_beta: channel == UpdateChannel::Stable,
+            beta_soak_hours: soak,
+            shader_reprep_required: false,
+            notes: vec![format!("Release {version}")],
+            published_at: "2026-12-14T00:00:00Z".to_owned(),
+            assets: vec![ManifestArtifact {
+                name: "boxon-linux-x86_64.tar.gz".to_owned(),
+                sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
+                url: "https://example.invalid/boxon-linux-x86_64.tar.gz".to_owned(),
+                size: 1024,
+            }],
+        }
+    }
+
     #[test]
-    fn tauri_conf_version_matches_cargo_pkg_version() {
-        // INVARIANT (#328): keep Tauri bundle metadata version locked to workspace `Cargo.toml`.
-        let conf: serde_json::Value =
-            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
-        assert_eq!(
-            conf.get("version").and_then(serde_json::Value::as_str),
-            Some(CURRENT_VERSION),
-            "apps/boxon-gui/tauri.conf.json version must match Cargo.toml workspace version"
+    fn signed_manifest_verifies_valid_signature_and_rejects_tampering() {
+        // Verify embedded key is a valid Ed25519 point.
+        assert!(VerifyingKey::from_bytes(&EMBEDDED_RELEASE_PUBLIC_KEY).is_ok());
+
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let verifying_bytes = signing_key.verifying_key().to_bytes();
+
+        let releases = vec![
+            sample_signed_entry("1.2.0", UpdateChannel::Stable, Some(72)),
+            sample_signed_entry("1.2.1", UpdateChannel::Beta, Some(12)),
+        ];
+        let manifest = sign_manifest_with_key(1, releases, &signing_key).unwrap();
+        verify_manifest_with_key(&manifest, &verifying_bytes).unwrap();
+
+        // Tampered asset checksum must fail signature verification.
+        let mut tampered_checksum = manifest.clone();
+        tampered_checksum.releases[0].assets[0].sha256 =
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+        assert!(verify_manifest_with_key(&tampered_checksum, &verifying_bytes).is_err());
+
+        // Tampered signature must fail.
+        let mut tampered_sig = manifest.clone();
+        tampered_sig.signature_hex = "00".repeat(64);
+        assert!(verify_manifest_with_key(&tampered_sig, &verifying_bytes).is_err());
+
+        // Wrong verifying key must fail.
+        let wrong_key = SigningKey::from_bytes(&[9u8; 32]).verifying_key().to_bytes();
+        assert!(verify_manifest_with_key(&manifest, &wrong_key).is_err());
+
+        // Pre-1.0.0 vs 1.0+ signature requirement gate.
+        assert!(!requires_signed_manifest("0.13.1"));
+        assert!(requires_signed_manifest("1.0.0"));
+        assert!(requires_signed_manifest("v1.2.3"));
+    }
+
+    #[test]
+    fn channel_selection_uses_manifest_channel_never_version_digits() {
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        // Deliberately give Stable a `-beta.1` / odd minor tag and Beta a clean even `2.0.0` tag:
+        // INVARIANT (#339): channel comes ONLY from `entry.channel`, never version string patterns.
+        let releases = vec![
+            sample_signed_entry("1.3.0-beta.1", UpdateChannel::Stable, Some(72)),
+            sample_signed_entry("2.0.0", UpdateChannel::Beta, Some(24)),
+        ];
+        let manifest = sign_manifest_with_key(1, releases, &signing_key).unwrap();
+        let stable = select_latest_for_channel(&manifest, UpdateChannel::Stable).unwrap();
+        let beta = select_latest_for_channel(&manifest, UpdateChannel::Beta).unwrap();
+        assert_eq!(stable.version, "1.3.0-beta.1");
+        assert_eq!(stable.channel, UpdateChannel::Stable);
+        assert_eq!(beta.version, "2.0.0");
+        assert_eq!(beta.channel, UpdateChannel::Beta);
+    }
+
+    #[test]
+    fn promotion_gate_rejects_checksum_drift_short_soak_and_open_crashes() {
+        let beta = sample_signed_entry("1.1.0", UpdateChannel::Beta, Some(48));
+        let mut good_sums = BTreeMap::new();
+        good_sums.insert(
+            "boxon-linux-x86_64.tar.gz".to_owned(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
         );
+        verify_promotion_gate(&beta, &good_sums, 48, 0).unwrap();
+
+        // Insufficient soak hours.
+        let err_soak = verify_promotion_gate(&beta, &good_sums, 72, 0).unwrap_err();
+        assert!(err_soak.contains("soak gate"), "{err_soak}");
+
+        // Open crash reports.
+        let err_crash = verify_promotion_gate(&beta, &good_sums, 48, 2).unwrap_err();
+        assert!(err_crash.contains("open crash"), "{err_crash}");
+
+        // Checksum drift (rebuilt instead of promoted).
+        let mut drifted = good_sums.clone();
+        drifted.insert(
+            "boxon-linux-x86_64.tar.gz".to_owned(),
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_owned(),
+        );
+        let err_drift = verify_promotion_gate(&beta, &drifted, 48, 0).unwrap_err();
+        assert!(err_drift.contains("checksum drift"), "{err_drift}");
+
+        // Wrong source channel.
+        let stable_entry = sample_signed_entry("1.1.0", UpdateChannel::Stable, Some(72));
+        let err_chan = verify_promotion_gate(&stable_entry, &good_sums, 48, 0).unwrap_err();
+        assert!(err_chan.contains("expected Beta"), "{err_chan}");
+    }
+
+    #[test]
+    fn system_package_reports_disabled_reason_and_refuses_install_and_rollback() {
+        let sys = InstallKind::SystemPackage {
+            distro_hint: "arch".to_owned(),
+        };
+        assert_eq!(
+            sys.disabled_reason(),
+            Some("Installed by your system package manager; update with your system updates.")
+        );
+        assert!(
+            InstallKind::AppImage {
+                path: PathBuf::from("/opt/Boxon.AppImage")
+            }
+            .disabled_reason()
+            .is_none()
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dummy = tmp.path().join("pkg.tar.zst");
+        std::fs::write(&dummy, b"pkg").unwrap();
+        let err_inst = apply_verified_install_with_rollback(
+            &sys,
+            "0.13.1",
+            "v0.14.0",
+            tmp.path(),
+            &dummy,
+            &[],
+        )
+        .unwrap_err();
+        assert!(err_inst.contains("system package manager"), "{err_inst}");
+
+        let err_rb = rollback_update(tmp.path(), &sys).unwrap_err();
+        assert!(err_rb.contains("system package manager"), "{err_rb}");
+    }
+
+    #[test]
+    fn rollback_round_trip_backs_up_restores_and_tracks_skipped_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let appimage_path = tmp.path().join("Boxon.AppImage");
+        std::fs::write(&appimage_path, b"old-appimage-v0.13.1").unwrap();
+
+        let new_payload = tmp.path().join("downloaded.AppImage");
+        std::fs::write(&new_payload, b"new-appimage-v0.14.0").unwrap();
+
+        let kind = InstallKind::AppImage {
+            path: appimage_path.clone(),
+        };
+        assert!(available_rollback(&data_dir).is_none());
+
+        let res = apply_verified_install_with_rollback(
+            &kind,
+            "0.13.1",
+            "v0.14.0",
+            &data_dir,
+            &new_payload,
+            &[],
+        )
+        .unwrap();
+        assert!(res.applied);
+        assert_eq!(std::fs::read(&appimage_path).unwrap(), b"new-appimage-v0.14.0");
+
+        let rec = available_rollback(&data_dir).unwrap();
+        assert_eq!(rec.version, "0.13.1");
+        assert_eq!(rec.files.len(), 1);
+
+        let replaced = rollback_update(&data_dir, &kind).unwrap();
+        assert_eq!(replaced, "v0.14.0");
+        assert_eq!(std::fs::read(&appimage_path).unwrap(), b"old-appimage-v0.13.1");
+        assert!(available_rollback(&data_dir).is_none());
+
+        let mut skipped = Vec::new();
+        record_skipped_version(&mut skipped, &replaced);
+        assert!(is_version_skipped(&skipped, "0.14.0"));
+        assert!(is_version_skipped(&skipped, "v0.14.0"));
+        assert!(!is_version_skipped(&skipped, "0.14.1"));
     }
 }

@@ -80,6 +80,7 @@ VKB_RTCHECK            path   structure check: builder stages, header changes, b
 VKB_RTCHECK_OPS        debug  <frames>[:<times>]: per-op frames once a structure header is none for two frames (rtcheck.rs)
 VKB_SRV_SHADOW         ab     stable-SRV ReBAR VRAM shadow cache (default on = 1536 MiB budget; 0 = off; N >= 64 = N MiB; needs >= 3 GiB free VRAM and <= 78% VRAM usage; srvshadow.rs, #312)
 VKB_SHADER_OVERLAY     ab     "Compiling shaders N/M" line while draws wait for pipelines (default on; 0: no line, draws wait either way)
+VKB_OVERLAY_SHM        path   shared-memory path for external Slint overlay panel (present/ext_overlay.rs, #339)
 VKB_SHADER_STORE       path   shader store folder (default ~/.local/share/boxon/shader-store; 0: no recording, no warm-up; shaderstore.rs)
 BOXON_FOOTPRINT        tune   seconds between host-memory footprint samples (RSS/PSS/private + Boxon's buckets as `footprint:` log lines on its own thread); unset/0 = off, opt-in because smaps_rollup costs ms (footprint.rs, #275)
 BOXON_SHADER_RELEASE   ab     0 = keep shader containers a run holds in memory when the store's writer dropped their write; default on = a pass after the store's warm-up (then every 30 s) hands them back to the writer so the commit frees them; open until the live RSS A/B (shader/tools/release.rs, #275)

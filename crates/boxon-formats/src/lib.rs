@@ -9,6 +9,7 @@ pub mod asav;
 pub mod bcpack;
 mod detile;
 pub mod manifest;
+pub mod overlay_shm;
 pub mod texture;
 pub mod xma;
 pub mod xor;

@@ -1,0 +1,21 @@
+// Flat determinate progress bar in a well, filled with the neutral selected silver (never amber) (#339).
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { Motion } from "../tokens/motion.slint";
+
+export component ProgressBar inherits Rectangle {
+    in property <float> value: 0.0;
+
+    height: Scale.u * 2;
+    background: Surface.well;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        height: 100%;
+        width: parent.width * Math.clamp(root.value, 0.0, 1.0);
+        background: Surface.lid-selected;
+        animate width { duration: Motion.move; }
+    }
+}

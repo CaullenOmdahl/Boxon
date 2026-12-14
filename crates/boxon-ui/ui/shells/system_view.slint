@@ -1,0 +1,34 @@
+// System surface: General, Controls & Audio, Storage & Cache, Updates, Support and Developer tools (#339).
+// Sections and rows are supplied as a `[SettingSection]` model by the host; this view only renders them.
+
+import { Scale } from "../tokens/scale.slint";
+import { AppState } from "../model/state.slint";
+import { Scroller } from "scroller.slint";
+import { SettingsList } from "settings_list.slint";
+
+export component SystemView inherits Rectangle {
+    in property <bool> active: true;
+
+    background: transparent;
+
+    Scroller {
+        active: root.active;
+
+        VerticalLayout {
+            alignment: start;
+            padding-left: Scale.safe-x;
+            padding-right: Scale.safe-x;
+            padding-top: Scale.u * 4;
+            padding-bottom: Scale.u * 4;
+
+            SettingsList {
+                sections: AppState.system-sections;
+                active: root.active;
+                step(id, d) => { AppState.step(id, d); }
+                activate(id) => { AppState.activate(id); }
+                hold-confirmed(id) => { AppState.hold-confirmed(id); }
+                toggle-section(id) => { AppState.toggle-section(id); }
+            }
+        }
+    }
+}

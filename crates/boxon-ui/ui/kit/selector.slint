@@ -1,0 +1,80 @@
+// Inline value Selector with diamond facet pips (#339).
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+
+export component Selector inherits Rectangle {
+    in property <string> value-label;
+    in property <int> current-index: 0;
+    in property <int> count: 3;
+    in property <bool> disabled: false;
+    callback step(int);
+
+    min-width: Scale.u * 46;
+    height: Scale.row;
+    background: transparent;
+
+    HorizontalLayout {
+        alignment: space-between;
+        spacing: Scale.u * 2;
+
+        TouchArea {
+            width: Scale.u * 6;
+            enabled: !root.disabled;
+            clicked => { root.step(-1); }
+            Text {
+                text: "‹";
+                color: root.current-index > 0 ? Surface.ink : Surface.structure;
+                font-size: Scale.t-title;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: Scale.u;
+
+            Text {
+                text: root.value-label;
+                color: Surface.ink;
+                font-size: Scale.t-body;
+                font-weight: 600;
+                horizontal-alignment: center;
+            }
+
+            // Diamond facet pips (matching the cube mark's top face)
+            HorizontalLayout {
+                alignment: center;
+                spacing: Scale.u * 1.25;
+                for idx in root.count: Path {
+                    width: Scale.u * 2;
+                    height: Scale.u * 1.2;
+                    fill: idx == root.current-index ? Surface.lid-selected : Surface.structure;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 20;
+                    viewbox-height: 12;
+                    MoveTo { x: 10; y: 0; }
+                    LineTo { x: 20; y: 6; }
+                    LineTo { x: 10; y: 12; }
+                    LineTo { x: 0; y: 6; }
+                    Close {}
+                }
+            }
+        }
+
+        TouchArea {
+            width: Scale.u * 6;
+            enabled: !root.disabled;
+            clicked => { root.step(1); }
+            Text {
+                text: "›";
+                color: root.current-index + 1 < root.count ? Surface.ink : Surface.structure;
+                font-size: Scale.t-title;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

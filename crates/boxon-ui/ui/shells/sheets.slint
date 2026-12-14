@@ -1,0 +1,200 @@
+// Desktop / Leanback right-edge sheet host: one Sheet whose body follows `AppState.sheet` (#339).
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { BoxonButton, ButtonKind } from "../kit/button.slint";
+import { Sheet } from "../kit/sheet.slint";
+import { SaveCard } from "../kit/save_card.slint";
+import { TextField } from "../kit/text_field.slint";
+import { SheetKind } from "../model/types.slint";
+import { AppState } from "../model/state.slint";
+import { Scroller } from "scroller.slint";
+import { SettingsList } from "settings_list.slint";
+import { ReportForm } from "report_form.slint";
+
+export component AppSheetHost inherits Sheet {
+    open: AppState.sheet != SheetKind.none;
+    title: AppState.sheet-title;
+    close => { AppState.close-sheet(); }
+
+    if AppState.sheet == SheetKind.saves: Scroller {
+        vertical-stretch: 1;
+        VerticalLayout {
+            alignment: start;
+            spacing: Scale.seam;
+            HorizontalLayout {
+                spacing: Scale.seam;
+                BoxonButton {
+                    label: "Back up all saves";
+                    kind: ButtonKind.primary;
+                    node-id: "saves.backup-now";
+                    clicked => { AppState.activate("saves.backup-now"); }
+                }
+                BoxonButton {
+                    label: "Import save";
+                    node-id: "saves.import";
+                    clicked => { AppState.open-sheet(SheetKind.save-import); }
+                }
+            }
+            if AppState.saves.length == 0 && AppState.sheet-body != "": Text {
+                text: AppState.sheet-body;
+                color: Surface.muted;
+                font-size: Scale.t-body;
+                wrap: word-wrap;
+            }
+            for s in AppState.saves: SaveCard {
+                node-prefix: "saves";
+                card-id: s.id;
+                title: s.title;
+                when: s.when;
+                meta: s.meta;
+                primary-label: s.primary-label;
+                secondary-label: s.secondary-label;
+                can-delete: s.can-delete;
+                primary => { AppState.activate("saves.save." + s.id + ".primary"); }
+                secondary => { AppState.activate("saves.save." + s.id + ".secondary"); }
+                delete-save => { AppState.hold-confirmed("saves.save." + s.id + ".delete"); }
+            }
+        }
+    }
+
+    if AppState.sheet == SheetKind.preset-import || AppState.sheet == SheetKind.save-import: VerticalLayout {
+        vertical-stretch: 1;
+        spacing: Scale.u * 3;
+        Text {
+            text: AppState.sheet == SheetKind.preset-import ? "Path to a Boxon preset file" : "Path to a Boxon save file";
+            color: Surface.muted;
+            font-size: Scale.t-body;
+            wrap: word-wrap;
+        }
+        TextField {
+            node-id: "import.path";
+            placeholder: "Paste or choose a file path";
+            text <=> AppState.input-text;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: Scale.seam;
+            BoxonButton {
+                label: "Browse…";
+                node-id: "import.browse";
+                clicked => { AppState.activate("import.browse"); }
+            }
+            BoxonButton {
+                label: "Preview";
+                node-id: "import.preview";
+                clicked => { AppState.activate("import.preview"); }
+            }
+            BoxonButton {
+                label: "Import";
+                kind: ButtonKind.primary;
+                node-id: "import.submit";
+                clicked => { AppState.activate("import.submit"); }
+            }
+        }
+        Scroller {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                Text {
+                    text: AppState.sheet-body;
+                    color: Surface.muted;
+                    font-size: Scale.t-caption;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    if AppState.sheet == SheetKind.preset-save: VerticalLayout {
+        vertical-stretch: 1;
+        spacing: Scale.u * 3;
+        Text {
+            text: "Name your tuning preset. Host paths and personal settings are never saved inside presets.";
+            color: Surface.muted;
+            font-size: Scale.t-body;
+            wrap: word-wrap;
+        }
+        TextField {
+            node-id: "preset.save.name";
+            placeholder: "My custom preset";
+            text <=> AppState.input-text;
+        }
+        HorizontalLayout {
+            alignment: start;
+            BoxonButton {
+                label: "Save preset";
+                kind: ButtonKind.primary;
+                node-id: "preset.save.submit";
+                clicked => { AppState.activate("preset.save.submit"); }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+
+    if AppState.sheet == SheetKind.whats-new: Scroller {
+        vertical-stretch: 1;
+        VerticalLayout {
+            alignment: start;
+            Text {
+                text: AppState.sheet-body;
+                color: Surface.ink;
+                font-size: Scale.t-body;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    if AppState.sheet == SheetKind.report-problem: ReportForm {
+        vertical-stretch: 1;
+        prefix: "report";
+        text <=> AppState.report-text;
+        attach: AppState.report-attach;
+        preview: AppState.report-preview;
+        attach-toggled => { AppState.activate("report.attach"); }
+        quick-tag(tag) => { AppState.activate("report.tag." + tag); }
+        send => { AppState.activate("report.send"); }
+        save-file => { AppState.activate("report.save-file"); }
+        github => { AppState.activate("report.github"); }
+    }
+
+    if AppState.sheet == SheetKind.title-overrides || AppState.sheet == SheetKind.controllers || AppState.sheet == SheetKind.keyboard || AppState.sheet == SheetKind.storage-paths: Scroller {
+        vertical-stretch: 1;
+        VerticalLayout {
+            alignment: start;
+            SettingsList {
+                sections: AppState.sheet-sections;
+                step(id, d) => { AppState.step(id, d); }
+                activate(id) => { AppState.activate(id); }
+                hold-confirmed(id) => { AppState.hold-confirmed(id); }
+                toggle-section(id) => { AppState.toggle-section(id); }
+            }
+        }
+    }
+
+    if AppState.sheet == SheetKind.diagnostics: VerticalLayout {
+        vertical-stretch: 1;
+        spacing: Scale.u * 3;
+        Scroller {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                Text {
+                    text: AppState.sheet-body;
+                    color: Surface.muted;
+                    font-size: Scale.t-caption;
+                    font-family: Scale.f-mono;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: start;
+            BoxonButton {
+                label: "Copy diagnostics";
+                node-id: "diagnostics.copy";
+                clicked => { AppState.activate("diagnostics.copy"); }
+            }
+        }
+    }
+}

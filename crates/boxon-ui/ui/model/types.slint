@@ -1,0 +1,83 @@
+// Shared data model for the Machined Case shells: routes, sheets and the structs `boxon-gui` fills (#339).
+// Every struct here is plain data; the Rust host owns all state and re-publishes it through `AppState` / `OverlayState`.
+
+import { GlyphKind } from "../kit/glyph.slint";
+import { SettingKind, StatusTone } from "../kit/setting_row.slint";
+import { PresetOrigin } from "../kit/preset_tile.slint";
+
+export { GlyphKind, SettingKind, StatusTone, PresetOrigin }
+
+export enum UiRoute {
+    library,
+    tune,
+    system,
+}
+
+export enum SheetKind {
+    none,
+    saves,
+    preset-import,
+    preset-save,
+    save-import,
+    whats-new,
+    report-problem,
+    title-overrides,
+    controllers,
+    keyboard,
+    storage-paths,
+    diagnostics,
+}
+
+export enum ShaderState {
+    ready,
+    needed,
+    preparing,
+}
+
+export struct SettingItem {
+    id: string,
+    label: string,
+    consequence: string,
+    kind: SettingKind,
+    value-label: string,
+    index: int,
+    count: int,
+    checked: bool,
+    disabled: bool,
+    disabled-reason: string,
+    action-label: string,
+    tone: StatusTone,
+}
+
+export struct SettingSection {
+    id: string,
+    title: string,
+    collapsible: bool,
+    open: bool,
+    items: [SettingItem],
+}
+
+export struct PresetItem {
+    id: string,
+    name: string,
+    subtitle: string,
+    origin: PresetOrigin,
+    selected: bool,
+}
+
+export struct SaveItem {
+    id: string,
+    title: string,
+    when: string,
+    meta: string,
+    primary-label: string,
+    secondary-label: string,
+    can-delete: bool,
+}
+
+export struct LibraryTitle {
+    id: string,
+    title: string,
+    status: string,
+    selected: bool,
+}

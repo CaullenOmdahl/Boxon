@@ -1,0 +1,208 @@
+// Plain-English SettingRow: label, live consequence line (expands on focus / hover), and a control (#339).
+// A disabled row is never silent: it renders at 40% ink and always shows its `disabled-reason`.
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { Motion } from "../tokens/motion.slint";
+import { Selector } from "selector.slint";
+import { Toggle } from "toggle.slint";
+import { BoxonButton, ButtonKind } from "button.slint";
+import { HoldButton } from "hold_button.slint";
+import { Focus, NodeKind } from "lid.slint";
+import { FocusAnchor } from "focus_anchor.slint";
+
+export enum SettingKind {
+    selector,
+    toggle,
+    button,
+    hold,
+    readout,
+}
+
+// Crisp geometric status tone for readouts. Amber is never a status colour.
+export enum StatusTone {
+    none,
+    ok,
+    fault,
+    info,
+}
+
+export component SettingRow inherits Rectangle {
+    in property <string> node-id;
+    in property <string> label;
+    in property <string> consequence;
+    in property <SettingKind> kind: SettingKind.selector;
+    in property <string> value-label;
+    in property <int> current-index: 0;
+    in property <int> count: 3;
+    in property <bool> checked: false;
+    in property <bool> disabled: false;
+    in property <string> disabled-reason;
+    in property <string> action-label;
+    in property <StatusTone> tone: StatusTone.none;
+    in property <bool> active: true;
+    callback step(int);
+    callback toggled();
+    callback pressed();
+    callback held();
+
+    property <bool> focused: root.active && root.node-id != "" && Focus.current == root.node-id;
+    property <bool> expanded: root.focused || area.has-hover || root.kind == SettingKind.readout;
+    property <bool> focusable: root.kind != SettingKind.readout;
+
+    function focus-me() {
+        if (root.focusable && root.node-id != "") {
+            Focus.current = root.node-id;
+            Focus.pointer-focus(root.node-id);
+        }
+    }
+
+    preferred-height: lay.preferred-height;
+    min-height: lay.min-height;
+    background: root.focused ? Surface.raised : Surface.plate;
+    animate background { duration: Motion.instant; }
+
+    area := TouchArea {
+        // Row-wide pointer area sits under the controls: hover expands the consequence, a press focuses.
+        width: 100%;
+        height: 100%;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                root.focus-me();
+            }
+        }
+    }
+
+    lay := VerticalLayout {
+        padding-left: Scale.u * 4;
+        padding-right: Scale.u * 4;
+        padding-top: Scale.u * 1.5;
+        padding-bottom: Scale.u * 1.5;
+        spacing: Scale.u;
+
+        HorizontalLayout {
+            spacing: Scale.u * 4;
+            min-height: Scale.row - Scale.u * 3;
+            opacity: root.disabled ? 0.4 : 1.0;
+
+            Text {
+                text: root.label;
+                color: Surface.ink;
+                font-size: Scale.t-row;
+                font-weight: Scale.w-row;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+            }
+
+            if root.kind == SettingKind.selector: Selector {
+                value-label: root.value-label;
+                current-index: root.current-index;
+                count: root.count;
+                disabled: root.disabled;
+                step(d) => { root.focus-me(); root.step(d); }
+            }
+
+            if root.kind == SettingKind.toggle: Toggle {
+                y: (parent.height - self.height) / 2;
+                checked: root.checked;
+                disabled: root.disabled;
+                toggled => { root.focus-me(); root.toggled(); }
+            }
+
+            if root.kind == SettingKind.button || root.kind == SettingKind.hold: HorizontalLayout {
+                spacing: Scale.u * 3;
+                alignment: end;
+
+                Text {
+                    visible: root.value-label != "";
+                    text: root.value-label;
+                    color: Surface.muted;
+                    font-size: Scale.t-num;
+                    font-family: Scale.f-mono;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    max-width: Scale.u * 70;
+                }
+
+                if root.kind == SettingKind.button: BoxonButton {
+                    label: root.action-label;
+                    kind: ButtonKind.secondary;
+                    disabled: root.disabled;
+                    // The row owns the focus node; the button stays pointer-only.
+                    active: false;
+                    clicked => { root.focus-me(); root.pressed(); }
+                }
+
+                if root.kind == SettingKind.hold: HoldButton {
+                    label: root.action-label;
+                    disabled: root.disabled;
+                    active: false;
+                    held => { root.focus-me(); root.held(); }
+                }
+            }
+
+            if root.kind == SettingKind.readout: HorizontalLayout {
+                spacing: Scale.u * 2;
+                alignment: end;
+
+                // Crisp geometric status icon: check (ok), cross (fault), diamond (info).
+                if root.tone != StatusTone.none: Path {
+                    y: (parent.height - self.height) / 2;
+                    width: Scale.u * 3.5;
+                    height: Scale.u * 3.5;
+                    viewbox-width: 12;
+                    viewbox-height: 12;
+                    stroke-width: 1.6px;
+                    stroke: root.tone == StatusTone.ok ? Surface.ok : (root.tone == StatusTone.fault ? Surface.fault : transparent);
+                    fill: root.tone == StatusTone.info ? Surface.lid-selected : transparent;
+                    commands: root.tone == StatusTone.ok ? "M 1 6.5 L 4.5 10 L 11 2"
+                        : (root.tone == StatusTone.fault ? "M 1 1 L 11 11 M 11 1 L 1 11" : "M 6 0.5 L 11.5 6 L 6 11.5 L 0.5 6 Z");
+                }
+
+                Text {
+                    text: root.value-label;
+                    color: Surface.ink;
+                    font-size: Scale.t-num;
+                    font-family: Scale.f-mono;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                }
+            }
+        }
+
+        // Live consequence line: expands with an animated height on focus / hover.
+        Rectangle {
+            clip: true;
+            height: root.consequence != "" && root.expanded ? consequence-text.preferred-height : 0px;
+            animate height { duration: Motion.expand; }
+
+            consequence-text := Text {
+                y: 0px;
+                width: parent.width;
+                text: root.consequence;
+                color: Surface.muted;
+                font-size: Scale.t-caption;
+                wrap: word-wrap;
+            }
+        }
+
+        // Disabled reason is always visible, never a silent grey-out.
+        if root.disabled && root.disabled-reason != "": Text {
+            text: root.disabled-reason;
+            color: Surface.muted;
+            font-size: Scale.t-caption;
+            font-weight: Scale.w-row;
+            wrap: word-wrap;
+        }
+    }
+
+    FocusAnchor {
+        node-id: root.node-id;
+        active: root.active && root.focusable;
+        kind: root.disabled ? NodeKind.disabled
+            : (root.kind == SettingKind.selector ? NodeKind.selector
+            : (root.kind == SettingKind.toggle ? NodeKind.toggle
+            : (root.kind == SettingKind.hold ? NodeKind.hold : NodeKind.button)));
+    }
+}

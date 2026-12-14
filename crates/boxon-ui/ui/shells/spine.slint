@@ -1,0 +1,142 @@
+// Top spine: BOXON wordmark (amber X), route tabs with LB / RB hints (#339). Replaces the legacy sidebar.
+
+import { Mode } from "../tokens/mode.slint";
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { Motion } from "../tokens/motion.slint";
+import { Glyph, GlyphKind } from "../kit/glyph.slint";
+import { Focus, NodeKind } from "../kit/lid.slint";
+import { FocusAnchor } from "../kit/focus_anchor.slint";
+import { UiRoute } from "../model/types.slint";
+import { AppState } from "../model/state.slint";
+
+component Tab inherits Rectangle {
+    in property <string> label;
+    in property <string> node-id;
+    in property <bool> selected;
+    in property <bool> active: true;
+    callback picked();
+
+    min-width: Scale.u * 26;
+    height: Scale.hit-min;
+    background: root.selected ? Surface.raised : (ta.has-hover ? Surface.well : transparent);
+    animate background { duration: Motion.instant; }
+
+    // Persistent silver cap on the selected tab
+    Rectangle {
+        visible: root.selected;
+        y: 0px;
+        width: parent.width;
+        height: Scale.lid;
+        background: Surface.lid-selected;
+    }
+
+    Text {
+        text: root.label;
+        color: root.selected ? Surface.ink : Surface.muted;
+        font-size: Scale.t-body;
+        font-weight: root.selected ? 700 : Scale.w-row;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        clicked => {
+            Focus.current = root.node-id;
+            Focus.pointer-focus(root.node-id);
+            root.picked();
+        }
+    }
+
+    FocusAnchor {
+        node-id: root.node-id;
+        kind: NodeKind.button;
+        active: root.active;
+    }
+}
+
+export component Spine inherits Rectangle {
+    in property <bool> active: true;
+
+    height: Scale.hit-min + Scale.u * 6;
+    background: Mode.lean ? transparent : Surface.plate;
+
+    HorizontalLayout {
+        padding-left: Scale.safe-x;
+        padding-right: Scale.safe-x;
+        spacing: Scale.u * 8;
+
+        // Wordmark: the X is the only amber glyph outside the primary action and the Lid
+        HorizontalLayout {
+            alignment: start;
+            Text {
+                text: "BO";
+                color: Surface.ink;
+                font-size: Scale.t-title;
+                font-weight: 800;
+                letter-spacing: Scale.u * 0.5;
+                vertical-alignment: center;
+            }
+            Text {
+                text: "X";
+                color: Surface.signal;
+                font-size: Scale.t-title;
+                font-weight: 800;
+                letter-spacing: Scale.u * 0.5;
+                vertical-alignment: center;
+            }
+            Text {
+                text: "ON";
+                color: Surface.ink;
+                font-size: Scale.t-title;
+                font-weight: 800;
+                letter-spacing: Scale.u * 0.5;
+                vertical-alignment: center;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                spacing: Scale.seam;
+
+                Glyph {
+                    y: (parent.height - self.height) / 2;
+                    kind: Mode.keyboard-nav || Mode.lean ? GlyphKind.lb : GlyphKind.none;
+                }
+                Tab {
+                    label: "Library";
+                    node-id: "tab.library";
+                    selected: AppState.route == UiRoute.library;
+                    active: root.active;
+                    picked => { AppState.navigate(UiRoute.library); }
+                }
+                Tab {
+                    label: "Tune";
+                    node-id: "tab.tune";
+                    selected: AppState.route == UiRoute.tune;
+                    active: root.active;
+                    picked => { AppState.navigate(UiRoute.tune); }
+                }
+                Tab {
+                    label: "System";
+                    node-id: "tab.system";
+                    selected: AppState.route == UiRoute.system;
+                    active: root.active;
+                    picked => { AppState.navigate(UiRoute.system); }
+                }
+                Glyph {
+                    y: (parent.height - self.height) / 2;
+                    kind: Mode.keyboard-nav || Mode.lean ? GlyphKind.rb : GlyphKind.none;
+                }
+            }
+        }
+
+        // Balances the wordmark so the tabs stay centred.
+        Rectangle {
+            horizontal-stretch: 0;
+            width: Scale.u * 20;
+        }
+    }
+}

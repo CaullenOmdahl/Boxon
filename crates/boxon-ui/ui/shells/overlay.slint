@@ -1,0 +1,150 @@
+// In-game Quick Menu: a solid right-edge panel rendered offscreen and composited over the game (#339).
+// The window is exactly the panel (40% of the screen), so `Sheet` fills it; the game itself is dimmed by
+// the vkback present pass using `Surface.game-dim`, which is why no scrim is drawn here.
+
+import { Mode } from "../tokens/mode.slint";
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { BoxonButton, ButtonKind } from "../kit/button.slint";
+import { HoldButton } from "../kit/hold_button.slint";
+import { Sheet } from "../kit/sheet.slint";
+import { SaveCard } from "../kit/save_card.slint";
+import { HintBar } from "../kit/hint_bar.slint";
+import { Lid, Focus } from "../kit/lid.slint";
+import { OverlayState } from "../model/state.slint";
+import { Scroller } from "scroller.slint";
+import { SettingItemList } from "settings_list.slint";
+import { ReportForm } from "report_form.slint";
+
+export component OverlayWindow inherits Window {
+    default-font-family: Scale.f-ui;
+    preferred-width: 520px;
+    preferred-height: 1080px;
+    background: transparent;
+
+    // INVARIANT (339): the overlay is always dark with solid plates (Mode.overlay forces it).
+    init => { Mode.overlay = true; }
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(e) => {
+            if (OverlayState.key-pressed(e.text, e.modifiers.shift)) {
+                return accept;
+            }
+            return reject;
+        }
+        key-released(e) => {
+            OverlayState.key-released(e.text);
+            return accept;
+        }
+
+        Sheet {
+            open: true;
+            scrim: false;
+            closable: false;
+            panel-width: root.width;
+            content-opacity: 1.0 - report-sheet.open-progress;
+            title: OverlayState.title;
+
+            Scroller {
+                vertical-stretch: 1;
+                active: !OverlayState.report-open;
+
+                VerticalLayout {
+                    alignment: start;
+                    spacing: Scale.u * 4;
+
+                    SettingItemList {
+                        items: OverlayState.items;
+                        active: !OverlayState.report-open;
+                        step(id, d) => { OverlayState.step(id, d); }
+                        activate(id) => { OverlayState.activate(id); }
+                        hold-confirmed(id) => { OverlayState.hold-confirmed(id); }
+                    }
+
+                    Text {
+                        visible: OverlayState.saves.length > 0;
+                        text: "QUICK SAVES";
+                        color: Surface.muted;
+                        font-size: Scale.t-label;
+                        font-weight: Scale.w-label;
+                        letter-spacing: Scale.u * 0.4;
+                    }
+
+                    VerticalLayout {
+                        spacing: Scale.seam;
+                        for s in OverlayState.saves: SaveCard {
+                            node-prefix: "overlay";
+                            card-id: s.id;
+                            title: s.title;
+                            when: s.when;
+                            meta: s.meta;
+                            primary-label: s.primary-label;
+                            secondary-label: s.secondary-label;
+                            can-delete: false;
+                            active: !OverlayState.report-open;
+                            primary => { OverlayState.activate("overlay.save." + s.id + ".primary"); }
+                            secondary => { OverlayState.activate("overlay.save." + s.id + ".secondary"); }
+                        }
+                    }
+
+                    BoxonButton {
+                        label: "Report a problem";
+                        node-id: "overlay.report";
+                        active: !OverlayState.report-open;
+                        clicked => { OverlayState.activate("overlay.report"); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Scale.seam;
+                BoxonButton {
+                    label: "Resume";
+                    kind: ButtonKind.primary;
+                    node-id: "overlay.resume";
+                    active: !OverlayState.report-open;
+                    clicked => { OverlayState.resume(); }
+                }
+                HoldButton {
+                    label: "Quit";
+                    node-id: "overlay.quit";
+                    active: !OverlayState.report-open;
+                    held => { OverlayState.hold-confirmed("overlay.quit"); }
+                }
+            }
+
+            HintBar {
+                hints: OverlayState.hints;
+            }
+        }
+
+        // Report a problem sub-sheet slides over the Quick Menu panel
+        report-sheet := Sheet {
+            open: OverlayState.report-open;
+            scrim: false;
+            panel-width: root.width;
+            title: "Report a problem";
+            close-node-id: "overlay.report.close";
+            close => { OverlayState.report-open = false; }
+
+            ReportForm {
+                vertical-stretch: 1;
+                prefix: "overlay.report";
+                active: OverlayState.report-open;
+                text <=> OverlayState.report-text;
+                attach: OverlayState.report-attach;
+                preview: OverlayState.report-preview;
+                attach-toggled => { OverlayState.activate("overlay.report.attach"); }
+                quick-tag(tag) => { OverlayState.activate("overlay.report.tag." + tag); }
+                send => { OverlayState.report-send(); }
+                save-file => { OverlayState.report-save-file(); }
+                github => { OverlayState.report-github(); }
+            }
+        }
+
+        Lid {}
+    }
+}

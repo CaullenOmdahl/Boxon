@@ -1142,34 +1142,199 @@ impl LaunchController {
         {
             let pid = self.active_pid.load(Ordering::Acquire);
             if pid != 0 {
-                let _ = Command::new("kill")
-                    .args(["-TERM", "--", &format!("-{pid}")])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                // SAFETY: `-(pid as pid_t)` targets the child's isolated process group (`process_group(0)`).
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+                }
             }
         }
     }
 }
 
+/// RAII process-tree supervisor ensuring child and grandchild processes exit cleanly on stop or drop (#339).
+struct ProcessSupervisor {
+    #[cfg(unix)]
+    pid: u32,
+    #[cfg(windows)]
+    job: windows_sys::Win32::Foundation::HANDLE,
+    armed: bool,
+}
+
+impl ProcessSupervisor {
+    fn attach(child: &std::process::Child) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                pid: child.id(),
+                armed: true,
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows_sys::Win32::System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectExtendedLimitInformation, SetInformationJobObject,
+            };
+            // SAFETY: creates an unnamed job object configured to kill every assigned process on close.
+            let job: HANDLE = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if !job.is_null() {
+                // SAFETY: POD Win32 struct valid when all-zero initialized.
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                // SAFETY: `info` matches `JobObjectExtendedLimitInformation`.
+                let ok_info = unsafe {
+                    SetInformationJobObject(
+                        job,
+                        JobObjectExtendedLimitInformation,
+                        (&raw const info).cast(),
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    )
+                };
+                let ok_assign = if ok_info != 0 {
+                    // SAFETY: `job` and `child` are live Win32 handles.
+                    unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) }
+                } else {
+                    0
+                };
+                if ok_assign == 0 {
+                    // SAFETY: job handle is valid and unused on failure.
+                    unsafe { CloseHandle(job) };
+                    return Self {
+                        job: std::ptr::null_mut(),
+                        armed: false,
+                    };
+                }
+            }
+            Self {
+                job,
+                armed: !job.is_null(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = child;
+            Self { armed: false }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn terminate(
+        &mut self,
+        child: &mut std::process::Child,
+        program: &Path,
+        args: &[&str],
+        env: &[(String, String)],
+    ) {
+        self.armed = false;
+        #[cfg(unix)]
+        {
+            terminate_process_group(self.pid, Some(child));
+            terminate_wine_prefix(program, args, env);
+        }
+        #[cfg(windows)]
+        {
+            let _ = (program, args, env);
+            if !self.job.is_null() {
+                // SAFETY: valid job handle containing `child` and its descendants.
+                unsafe {
+                    windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job, 1);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (program, args, env);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ProcessSupervisor {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.armed && self.pid != 0 {
+            terminate_process_group(self.pid, None);
+        }
+        #[cfg(windows)]
+        if !self.job.is_null() {
+            // SAFETY: valid job handle created in `attach`.
+            unsafe {
+                if self.armed {
+                    windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job, 1);
+                }
+                windows_sys::Win32::Foundation::CloseHandle(self.job);
+            }
+            self.job = std::ptr::null_mut();
+        }
+    }
+}
+
 #[cfg(unix)]
-fn terminate_process_tree(pid: u32, program: &Path, args: &[&str], env: &[(String, String)]) {
-    if pid != 0 {
-        let pgid = format!("-{pid}");
-        let _ = Command::new("kill")
-            .args(["-TERM", "--", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        std::thread::sleep(Duration::from_millis(150));
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+fn terminate_process_group(pid: u32, mut child: Option<&mut std::process::Child>) {
+    if pid == 0 {
+        return;
+    }
+    let pgid = -(pid as libc::pid_t);
+    // SAFETY: `pgid` is the child's own process group (`process_group(0)`).
+    unsafe {
+        libc::kill(pgid, libc::SIGTERM);
+    }
+    let mut reaped = false;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        if !reaped
+            && let Some(c) = child.as_deref_mut()
+            && matches!(c.try_wait(), Ok(Some(_)) | Err(_))
+        {
+            reaped = true;
+        }
+        // SAFETY: signal 0 probes whether any process remains in the process group.
+        let alive = unsafe { libc::kill(pgid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // Escalate to SIGKILL for the whole process group if anything survived SIGTERM.
+    // SAFETY: `pgid` is the child's isolated process group.
+    let still_alive = unsafe { libc::kill(pgid, 0) } == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    if still_alive {
+        // SAFETY: escalate to SIGKILL on the child's isolated process group.
+        unsafe {
+            libc::kill(pgid, libc::SIGKILL);
+        }
+    }
+    if !reaped && let Some(c) = child {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+#[cfg(unix)]
+fn terminate_wine_prefix(program: &Path, args: &[&str], env: &[(String, String)]) {
+    let uses_wine = env
+        .iter()
+        .any(|(k, _)| k == "WINEPREFIX" || k == "STEAM_COMPAT_DATA_PATH")
+        || std::iter::once(program)
+            .chain(args.iter().copied().map(Path::new))
+            .any(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| matches!(n, "proton" | "wine" | "wine64"))
+            });
+    if !uses_wine {
+        return;
     }
 
     let wineprefix = env
@@ -1232,9 +1397,6 @@ fn terminate_process_tree(pid: u32, program: &Path, args: &[&str], env: &[(Strin
         }
     }
 }
-
-#[cfg(not(unix))]
-fn terminate_process_tree(_pid: u32, _program: &Path, _args: &[&str], _env: &[(String, String)]) {}
 
 /// One pipeline pre-compilation step executed after offline shader translation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1406,7 +1568,6 @@ impl LaunchPlan {
             fps_limit.to_string()
         };
         let mut base_env = vec![
-            ("BOXON_BACKEND".to_owned(), "vulkan".to_owned()),
             ("BOXON_CONSOLE".to_owned(), console.to_owned()),
             ("BOXON_FPS_LIMIT".to_owned(), fps_limit_env),
         ];
@@ -1433,35 +1594,23 @@ impl LaunchPlan {
             if is_pw || cfg.quad_sample_fades { "on" } else { "off" }.to_owned(),
         ));
         if is_pw {
-            if cfg.upscaler.eq_ignore_ascii_case("fsr") {
-                base_env.push(("BOXON_UPSCALER".to_owned(), "7".to_owned()));
-                base_env.push(("BOXON_FFX_SCALE".to_owned(), "0.67".to_owned()));
-            }
             base_env.push(("BOXON_RENDER_SCALE".to_owned(), "0.67".to_owned()));
-        } else if cfg.upscaler.eq_ignore_ascii_case("fsr") {
-            let scale = if cfg.render_scale_auto {
-                0.67
-            } else {
-                cfg.render_scale.clamp(0.67, 1.0)
-            };
-            base_env.push(("BOXON_UPSCALER".to_owned(), "7".to_owned()));
-            base_env.push(("BOXON_FFX_SCALE".to_owned(), format!("{scale:.2}")));
-            base_env.push(("BOXON_RENDER_SCALE".to_owned(), format!("{scale:.2}")));
-        } else if !cfg.render_scale_auto {
+        } else {
             base_env.push((
                 "BOXON_RENDER_SCALE".to_owned(),
                 format!("{:.2}", cfg.render_scale),
             ));
         }
-        // INVARIANT (#328): PortWatch locks present-scaling to `"auto"` (unless `"fsr"` is active)
-        // in `config::effective_overlay_config`; never leak `VKB_UPSCALER=builtin|blit` in
-        // PortWatch mode, since `vkback` prioritizes `VKB_UPSCALER` over `overlay.conf` (Rule 10).
+        // INVARIANT (#328, #339): PortWatch locks present-scaling to `"scale"` in
+        // `config::effective_overlay_config`; never leak `VKB_UPSCALER` in PortWatch mode, since
+        // `vkback` prioritizes `VKB_UPSCALER` over `overlay.conf` (Rule 10).
         if !is_pw {
-            // Present-path upscaler (vkback `UpscalerMode`); independent of the engine FSR path above.
-            if cfg.upscaler.eq_ignore_ascii_case("spatial") {
-                base_env.push(("VKB_UPSCALER".to_owned(), "builtin".to_owned()));
-            } else if cfg.upscaler.eq_ignore_ascii_case("bilinear") {
-                base_env.push(("VKB_UPSCALER".to_owned(), "blit".to_owned()));
+            // Unified scaling filter (#339): `"scale"` leaves `VKB_UPSCALER` unset (`present_filter = scale`),
+            // `"spatial"` exports `VKB_UPSCALER=spatial`, and `"blit"` exports `VKB_UPSCALER=bilinear`.
+            if cfg.scaling_filter.eq_ignore_ascii_case("spatial") {
+                base_env.push(("VKB_UPSCALER".to_owned(), "spatial".to_owned()));
+            } else if cfg.scaling_filter.eq_ignore_ascii_case("blit") {
+                base_env.push(("VKB_UPSCALER".to_owned(), "bilinear".to_owned()));
             }
         }
         if !cfg.gpu_selector.is_empty() {
@@ -1527,6 +1676,14 @@ impl LaunchPlan {
             crate::config::normalize_vrs_mode(&cfg.vrs_mode)
         };
         env.push(("VKB_VRS_MODE".to_owned(), vrs_mode.to_owned()));
+        // INVARIANT (#211): Always push explicit `VKB_DYNAMIC_PROFILE` (`off` | `30` | `45` | `60`);
+        // PortWatch and locked Series S/X profiles force `"off"` (Rules 8 & 10).
+        let dyn_prof = if is_pw || cfg.locked_profile().is_some() {
+            "off"
+        } else {
+            crate::config::normalize_dynamic_profile(&cfg.dynamic_profile)
+        };
+        env.push(("VKB_DYNAMIC_PROFILE".to_owned(), dyn_prof.to_owned()));
         // INVARIANT (#222): always push explicit controller haptics, which `dualsense_output::Haptics`
         // reads once at the first rumble, so a `BOXON_DS_*` left in the user's shell cannot override
         // the launcher; the locked Series profiles carry the console default (medium, dynamic).
@@ -1620,7 +1777,6 @@ impl LaunchPlan {
             (None, w_env)
         } else if let Some(ref host_bin) = runtime.host_boxon_bin {
             let mut w_env = base_env;
-            w_env.push(("BOXON_PROGRESS".to_owned(), "1".to_owned()));
             if !cfg.cache_dir.is_empty() {
                 w_env.push(("BOXON_CACHE_DIR".to_owned(), cfg.cache_dir.clone()));
             }
@@ -1642,7 +1798,6 @@ impl LaunchPlan {
             });
             (w_cmd, w_env)
         } else {
-            env.push(("BOXON_PROGRESS".to_owned(), "1".to_owned()));
             let w_cmd = shaders_dir.map(|sdir| {
                 let mut cmd = wine_prefix.clone();
                 cmd.push("translate".to_owned());
@@ -1661,7 +1816,7 @@ impl LaunchPlan {
         if let Some(sdir) = shaders_dir
             && let Some(ref vk_store) = runtime.vk_store_bin
         {
-            let mut vk_env = vec![("BOXON_BACKEND".to_owned(), "vulkan".to_owned())];
+            let mut vk_env = Vec::new();
             if !cfg.gpu_selector.is_empty() {
                 vk_env.push(("BOXON_GPU".to_owned(), cfg.gpu_selector.clone()));
             }
@@ -1682,7 +1837,7 @@ impl LaunchPlan {
                 if keep
                     && !matches!(
                         key.as_str(),
-                        "BOXON_BACKEND" | "BOXON_GPU" | "BOXON_CACHE_DIR" | "BOXON_DATA_DIR"
+                        "BOXON_GPU" | "BOXON_CACHE_DIR" | "BOXON_DATA_DIR"
                     )
                 {
                     vk_env.push((key.clone(), val.clone()));
@@ -1728,6 +1883,16 @@ impl LaunchPlan {
             pipeline_steps,
             run_cmd,
             env,
+        }
+    }
+
+    /// Attaches an external Slint overlay shared-memory path (`VKB_OVERLAY_SHM`) to this plan's
+    /// launch environment so `vkback` composites the Machined Case overlay sheet (#339).
+    pub fn attach_overlay_shm(&mut self, shm_path: &Path) {
+        let val = shm_path.display().to_string();
+        for list in [&mut self.env, &mut self.warm_env] {
+            list.retain(|(k, _)| k != "VKB_OVERLAY_SHM");
+            list.push(("VKB_OVERLAY_SHM".to_owned(), val.clone()));
         }
     }
 }
@@ -1952,6 +2117,15 @@ where
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` is async-signal-safe and ensures the
+        // child dies immediately if the launcher crashes or is killed unexpectedly (#339).
+        #[cfg(target_os = "linux")]
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
     }
     for (k, v) in env {
         cmd.env(k, v);
@@ -1969,6 +2143,7 @@ where
             );
         }
     };
+    let mut supervisor = ProcessSupervisor::attach(&child);
     let pid = child.id();
     ctrl.active_pid.store(pid, Ordering::Release);
 
@@ -2018,9 +2193,7 @@ where
     let exit_status = loop {
         if ctrl.is_stop_requested() {
             ctrl.active_pid.store(0, Ordering::Release);
-            terminate_process_tree(pid, program, args, env);
-            let _ = child.kill();
-            let _ = child.wait();
+            supervisor.terminate(&mut child, program, args, env);
             drop(stdout_handle);
             drop(stderr_handle);
             return (LaunchStatus::Stopped, String::new());
@@ -2028,9 +2201,7 @@ where
         let fatal_reason = fatal.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(reason) = fatal_reason {
             ctrl.active_pid.store(0, Ordering::Release);
-            terminate_process_tree(pid, program, args, env);
-            let _ = child.kill();
-            let _ = child.wait();
+            supervisor.terminate(&mut child, program, args, env);
             drop(stdout_handle);
             drop(stderr_handle);
             return (LaunchStatus::Failed(reason), String::new());
@@ -2038,11 +2209,13 @@ where
         match child.try_wait() {
             Ok(Some(st)) => {
                 ctrl.active_pid.store(0, Ordering::Release);
+                supervisor.disarm();
                 break Some(Ok(st));
             }
             Ok(None) => {}
             Err(e) => {
                 ctrl.active_pid.store(0, Ordering::Release);
+                supervisor.disarm();
                 break Some(Err(e));
             }
         }
@@ -2225,7 +2398,6 @@ mod tests {
             compat_client_path: Some(PathBuf::from("/home/user/.local/share/boxon-proton")),
         };
         let global = crate::config::GlobalConfig {
-            backend: "vulkan".to_owned(),
             console_profile: "series-x".to_owned(),
             cache_dir: "/home/user/.cache/boxon".to_owned(),
             data_dir: "/home/user/.local/share/boxon/saves".to_owned(),
@@ -2371,7 +2543,6 @@ mod tests {
             diagnostic_log: true,
             use_gamescope: false,
             window_mode: "fullscreen".to_owned(),
-            render_scale_auto: true,
             ..global.clone()
         };
         let ov_cfg = EffectiveConfig::resolve(&ov_global, None);
@@ -2401,8 +2572,10 @@ mod tests {
             env_get(&ov_plan.env, "BOXON_WINDOW_MODE").as_deref(),
             Some("fullscreen")
         );
-        assert!(env_get(&ov_plan.env, "BOXON_RENDER_SCALE").is_none());
+        assert_eq!(env_get(&ov_plan.env, "BOXON_RENDER_SCALE").as_deref(), Some("0.67"));
         assert!(env_get(&ov_plan.env, "BOXON_UPSCALER").is_none());
+        assert!(env_get(&ov_plan.env, "BOXON_BACKEND").is_none());
+        assert!(env_get(&ov_plan.env, "BOXON_PROGRESS").is_none());
 
         // A brand-new profile launches the safe Series S at 0.67x, not Series X at "Max".
         let fresh = EffectiveConfig::resolve(&crate::config::GlobalConfig::default(), None);
@@ -2415,27 +2588,15 @@ mod tests {
         assert_eq!(env_get(&fresh_plan.env, "BOXON_CONSOLE").as_deref(), Some("series-s"));
         assert_eq!(env_get(&fresh_plan.env, "BOXON_RENDER_SCALE").as_deref(), Some("0.67"));
 
-        let fsr_global = crate::config::GlobalConfig {
-            upscaler: "fsr".to_owned(),
-            render_scale_auto: false,
-            render_scale: 0.55,
-            ..global.clone()
-        };
-        let fsr_cfg = EffectiveConfig::resolve(&fsr_global, None);
-        let fsr_plan = LaunchPlan::build_warm_and_run_commands(
-            &rt,
-            Path::new("/path/to/game.exe"),
-            None,
-            &fsr_cfg,
-        );
-        assert_eq!(env_get(&fsr_plan.env, "BOXON_UPSCALER").as_deref(), Some("7"));
+        let mut shm_plan = fresh_plan.clone();
+        shm_plan.attach_overlay_shm(Path::new("/run/user/1000/boxon/overlay.shm"));
         assert_eq!(
-            env_get(&fsr_plan.env, "BOXON_FFX_SCALE").as_deref(),
-            Some("0.67")
+            env_get(&shm_plan.env, "VKB_OVERLAY_SHM").as_deref(),
+            Some("/run/user/1000/boxon/overlay.shm")
         );
         assert_eq!(
-            env_get(&fsr_plan.env, "BOXON_RENDER_SCALE").as_deref(),
-            Some("0.67")
+            env_get(&shm_plan.warm_env, "VKB_OVERLAY_SHM").as_deref(),
+            Some("/run/user/1000/boxon/overlay.shm")
         );
 
         let diag_global = crate::config::GlobalConfig {
@@ -2512,51 +2673,45 @@ mod tests {
             Some(live_file("portwatch-frametimes.csv").as_str())
         );
 
-        let pw_fsr_diag_global = crate::config::GlobalConfig {
+        let pw_diag_global = crate::config::GlobalConfig {
             launch_mode: "portwatch_rt_off".to_owned(),
-            upscaler: "fsr".to_owned(),
+            scaling_filter: "spatial".to_owned(),
             diagnostic_log: true,
             use_gamescope: true,
             ..global
         };
-        let mut pw_fsr_diag_cfg = EffectiveConfig::resolve(&pw_fsr_diag_global, None);
-        pw_fsr_diag_cfg.monitor_size = Some((3840, 2160));
-        let pw_fsr_diag_plan = LaunchPlan::build_warm_and_run_commands(
+        let mut pw_diag_cfg = EffectiveConfig::resolve(&pw_diag_global, None);
+        pw_diag_cfg.monitor_size = Some((3840, 2160));
+        let pw_diag_plan = LaunchPlan::build_warm_and_run_commands(
             &rt,
             Path::new("/path/to/game.exe"),
             None,
-            &pw_fsr_diag_cfg,
+            &pw_diag_cfg,
         );
+        assert!(env_get(&pw_diag_plan.env, "BOXON_UPSCALER").is_none());
+        assert!(env_get(&pw_diag_plan.env, "VKB_UPSCALER").is_none());
         assert_eq!(
-            env_get(&pw_fsr_diag_plan.env, "BOXON_UPSCALER").as_deref(),
-            Some("7")
-        );
-        assert_eq!(
-            env_get(&pw_fsr_diag_plan.env, "BOXON_FFX_SCALE").as_deref(),
+            env_get(&pw_diag_plan.env, "BOXON_RENDER_SCALE").as_deref(),
             Some("0.67")
         );
+        assert_eq!(env_get(&pw_diag_plan.env, "BOXON_RT").as_deref(), Some("0"));
         assert_eq!(
-            env_get(&pw_fsr_diag_plan.env, "BOXON_RENDER_SCALE").as_deref(),
-            Some("0.67")
-        );
-        assert_eq!(env_get(&pw_fsr_diag_plan.env, "BOXON_RT").as_deref(), Some("0"));
-        assert_eq!(
-            env_get(&pw_fsr_diag_plan.env, "VKB_LIVE_LOG").as_deref(),
+            env_get(&pw_diag_plan.env, "VKB_LIVE_LOG").as_deref(),
             Some(live_file("vk.log").as_str())
         );
         assert_eq!(
-            env_get(&pw_fsr_diag_plan.env, "VKB_STATS").as_deref(),
+            env_get(&pw_diag_plan.env, "VKB_STATS").as_deref(),
             Some("1")
         );
         assert_eq!(
-            env_get(&pw_fsr_diag_plan.env, "VKB_MARKS").as_deref(),
+            env_get(&pw_diag_plan.env, "VKB_MARKS").as_deref(),
             Some("1")
         );
         assert_eq!(
-            env_get(&pw_fsr_diag_plan.env, "VKB_LIVE_SHOT").as_deref(),
+            env_get(&pw_diag_plan.env, "VKB_LIVE_SHOT").as_deref(),
             Some(live_file("shot").as_str())
         );
-        assert!(!pw_fsr_diag_plan.run_cmd.iter().any(|a| a == "gamescope"));
+        assert!(!pw_diag_plan.run_cmd.iter().any(|a| a == "gamescope"));
 
         assert_eq!(env_get(&ov_plan.env, "BOXON_RT").as_deref(), Some("1"));
         let rt_off_global = crate::config::GlobalConfig {
@@ -2626,8 +2781,7 @@ mod tests {
         assert!(env_get(&hdr_custom_plan.env, "BOXON_HDR_PAPER_WHITE").is_none());
 
         let manual_scale_global = crate::config::GlobalConfig {
-            upscaler: "auto".to_owned(),
-            render_scale_auto: false,
+            scaling_filter: "scale".to_owned(),
             render_scale: 0.75,
             output_resolution: "1920x1080".to_owned(),
             window_mode: "fullscreen".to_owned(),
@@ -3148,12 +3302,11 @@ INVALID_LINE
                 console_profile: console.to_owned(),
                 output_resolution: output.to_owned(),
                 present_mode: "mailbox".to_owned(),
-                render_scale_auto: false,
                 render_scale: 0.67,
                 fps_title_native: true,
                 sharpen: 0.0,
                 aniso: "off".to_owned(),
-                upscaler: "auto".to_owned(),
+                scaling_filter: "scale".to_owned(),
                 ..Default::default()
             };
             let cfg = EffectiveConfig::resolve(&global, None);
@@ -3180,12 +3333,12 @@ INVALID_LINE
             );
             assert_eq!(env_get("BOXON_RENDER_SCALE").as_deref(), Some("0.67"));
             assert_eq!(env_get("VKB_UPSCALER"), None);
+            assert_eq!(env_get("VKB_DYNAMIC_PROFILE").as_deref(), Some("off"));
         }
 
         // Custom still exports an explicit render scale and frame cap.
         let custom = crate::config::GlobalConfig {
             present_mode: "mailbox".to_owned(),
-            render_scale_auto: false,
             render_scale: 0.75,
             fps_title_native: false,
             fps_limit: 30,
@@ -3207,6 +3360,29 @@ INVALID_LINE
         assert_eq!(env_get("BOXON_RENDER_SCALE").as_deref(), Some("0.75"));
         assert_eq!(env_get("BOXON_FPS_LIMIT").as_deref(), Some("30"));
         assert_eq!(env_get("BOXON_XDSP").as_deref(), Some("on"));
+        assert_eq!(env_get("VKB_DYNAMIC_PROFILE").as_deref(), Some("off"));
+
+        // #211: Custom exports normalized VKB_DYNAMIC_PROFILE target, while PortWatch forces off.
+        for (dyn_mode, launch_mode, want) in [
+            ("45", "normal", "45"),
+            ("on", "normal", "60"),
+            ("45", "portwatch_rt_on", "off"),
+        ] {
+            let dyn_cfg = crate::config::GlobalConfig {
+                dynamic_profile: dyn_mode.to_owned(),
+                launch_mode: launch_mode.to_owned(),
+                ..custom.clone()
+            };
+            let eff = EffectiveConfig::resolve(&dyn_cfg, None);
+            let plan =
+                LaunchPlan::build_warm_and_run_commands(&rt, Path::new("app.exe"), None, &eff);
+            let got = plan
+                .env
+                .iter()
+                .find(|(k, _)| k == "VKB_DYNAMIC_PROFILE")
+                .map(|(_, v)| v.as_str());
+            assert_eq!(got, Some(want), "{dyn_mode} / {launch_mode}");
+        }
 
         // #219: Custom may bypass the hardware convolution reverb; PortWatch always runs it.
         for (launch_mode, want) in [("normal", "bypass"), ("portwatch_rt_on", "on")] {
@@ -3293,18 +3469,20 @@ INVALID_LINE
 
     #[cfg(unix)]
     #[test]
-    fn stop_kills_process_group_without_hanging_on_inherited_stdout() {
+    fn stop_kills_process_group_and_grandchild_without_orphans() {
         let ctrl = Arc::new(LaunchController::default());
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel::<i32>();
         let ctrl_bg = Arc::clone(&ctrl);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<i32>();
         std::thread::spawn(move || {
-            if rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+            if let Ok(grandchild_pid) = rx.recv_timeout(Duration::from_secs(3)) {
                 ctrl_bg.request_stop();
+                let _ = done_tx.send(grandchild_pid);
             }
         });
 
         let started = Instant::now();
-        let args = ["-c", "sleep 30 & echo ready; sleep 30"];
+        let args = ["-c", "sleep 30 & echo $!; wait"];
         let (status, _out) = run_isolated_child_streaming(
             Path::new("sh"),
             &args,
@@ -3312,8 +3490,8 @@ INVALID_LINE
             None,
             &ctrl,
             move |line| {
-                if line.trim() == "ready" {
-                    let _ = tx.send(());
+                if let Ok(gpid) = line.trim().parse::<i32>() {
+                    let _ = tx.send(gpid);
                 }
             },
         );
@@ -3322,6 +3500,25 @@ INVALID_LINE
             started.elapsed() < Duration::from_secs(3),
             "stop took too long: {:?}",
             started.elapsed()
+        );
+        let grandchild_pid = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("grandchild pid captured");
+        let reap_deadline = Instant::now() + Duration::from_millis(500);
+        let mut grandchild_gone = false;
+        while Instant::now() < reap_deadline {
+            // SAFETY: signal 0 probes whether the grandchild PID still exists.
+            if unsafe { libc::kill(grandchild_pid, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                grandchild_gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            grandchild_gone,
+            "grandchild process {grandchild_pid} leaked as an orphan after stop"
         );
     }
 
@@ -3340,7 +3537,7 @@ INVALID_LINE
         );
     }
 
-    fn upscaler_test_plan(upscaler: &str, render_scale: f32) -> LaunchPlan {
+    fn scaling_filter_test_plan(scaling_filter: &str, render_scale: f32) -> LaunchPlan {
         let rt = RuntimePaths {
             boxon_bin: PathBuf::from("/home/user/.cache/boxon-vulkan/bin/boxon.exe"),
             host_boxon_bin: None,
@@ -3351,8 +3548,7 @@ INVALID_LINE
             compat_client_path: None,
         };
         let global = crate::config::GlobalConfig {
-            upscaler: upscaler.to_owned(),
-            render_scale_auto: false,
+            scaling_filter: scaling_filter.to_owned(),
             render_scale,
             ..Default::default()
         };
@@ -3369,52 +3565,47 @@ INVALID_LINE
     }
 
     #[test]
-    fn present_upscaler_options_map_to_vkb_upscaler_without_engine_fsr() {
-        let spatial = upscaler_test_plan("spatial", 0.75);
-        assert_eq!(plan_env(&spatial, "VKB_UPSCALER").as_deref(), Some("builtin"));
+    fn scaling_filter_options_map_to_vkb_upscaler_without_legacy_fsr() {
+        let spatial = scaling_filter_test_plan("spatial", 0.75);
+        assert_eq!(plan_env(&spatial, "VKB_UPSCALER").as_deref(), Some("spatial"));
         assert!(plan_env(&spatial, "BOXON_UPSCALER").is_none());
         assert!(plan_env(&spatial, "BOXON_FFX_SCALE").is_none());
         assert_eq!(plan_env(&spatial, "BOXON_RENDER_SCALE").as_deref(), Some("0.75"));
 
-        let bilinear = upscaler_test_plan("bilinear", 0.75);
-        assert_eq!(plan_env(&bilinear, "VKB_UPSCALER").as_deref(), Some("blit"));
-        assert!(plan_env(&bilinear, "BOXON_UPSCALER").is_none());
-        assert!(plan_env(&bilinear, "BOXON_FFX_SCALE").is_none());
-        assert_eq!(plan_env(&bilinear, "BOXON_RENDER_SCALE").as_deref(), Some("0.75"));
+        let blit = scaling_filter_test_plan("blit", 0.75);
+        assert_eq!(plan_env(&blit, "VKB_UPSCALER").as_deref(), Some("bilinear"));
+        assert!(plan_env(&blit, "BOXON_UPSCALER").is_none());
+        assert!(plan_env(&blit, "BOXON_FFX_SCALE").is_none());
+        assert_eq!(plan_env(&blit, "BOXON_RENDER_SCALE").as_deref(), Some("0.75"));
 
-        let auto = upscaler_test_plan("auto", 0.75);
-        assert!(plan_env(&auto, "VKB_UPSCALER").is_none());
-        assert!(plan_env(&auto, "BOXON_UPSCALER").is_none());
-        assert_eq!(plan_env(&auto, "BOXON_RENDER_SCALE").as_deref(), Some("0.75"));
-
-        let fsr = upscaler_test_plan("fsr", 0.75);
-        assert!(plan_env(&fsr, "VKB_UPSCALER").is_none());
-        assert_eq!(plan_env(&fsr, "BOXON_UPSCALER").as_deref(), Some("7"));
-        assert_eq!(plan_env(&fsr, "BOXON_FFX_SCALE").as_deref(), Some("0.75"));
+        let scale = scaling_filter_test_plan("scale", 0.75);
+        assert!(plan_env(&scale, "VKB_UPSCALER").is_none());
+        assert!(plan_env(&scale, "BOXON_UPSCALER").is_none());
+        assert_eq!(plan_env(&scale, "BOXON_RENDER_SCALE").as_deref(), Some("0.75"));
     }
 
     #[test]
-    fn upscaler_config_round_trips_and_unknown_normalizes_to_auto() {
+    fn scaling_filter_config_round_trips_and_unknown_normalizes_to_scale() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("boxon-gui.toml");
-        for value in ["auto", "fsr", "spatial", "bilinear"] {
+        for value in ["scale", "spatial", "blit"] {
             let cfg = crate::config::GlobalConfig {
-                upscaler: value.to_owned(),
+                scaling_filter: value.to_owned(),
                 ..Default::default()
             };
             crate::config::save_global_config(&path, &cfg).unwrap();
             let loaded = crate::config::load_global_config(&path).unwrap();
-            assert_eq!(loaded.upscaler, value);
-            assert_eq!(EffectiveConfig::resolve(&loaded, None).upscaler, value);
+            assert_eq!(loaded.scaling_filter, value);
+            assert_eq!(EffectiveConfig::resolve(&loaded, None).scaling_filter, value);
         }
-        std::fs::write(&path, "upscaler = \"dlss\"\n").unwrap();
+        std::fs::write(&path, "scaling_filter = \"dlss\"\n").unwrap();
         let loaded = crate::config::load_global_config(&path).unwrap();
-        assert_eq!(loaded.upscaler, "auto");
+        assert_eq!(loaded.scaling_filter, "scale");
         let unknown = crate::config::GlobalConfig {
-            upscaler: "bogus".to_owned(),
+            scaling_filter: "bogus".to_owned(),
             ..Default::default()
         };
-        assert_eq!(EffectiveConfig::resolve(&unknown, None).upscaler, "auto");
+        assert_eq!(EffectiveConfig::resolve(&unknown, None).scaling_filter, "scale");
     }
 
     #[cfg(unix)]
@@ -3878,10 +4069,10 @@ INVALID_LINE
             compat_client_path: None,
         };
         for mode in ["portwatch_rt_on", "portwatch_rt_off"] {
-            for upscaler in ["spatial", "bilinear"] {
+            for scaling_filter in ["spatial", "blit"] {
                 let global = crate::config::GlobalConfig {
                     launch_mode: mode.to_owned(),
-                    upscaler: upscaler.to_owned(),
+                    scaling_filter: scaling_filter.to_owned(),
                     ..crate::config::GlobalConfig::default()
                 };
                 let eff = EffectiveConfig::resolve(&global, None);
@@ -3894,14 +4085,14 @@ INVALID_LINE
                 assert_eq!(
                     env_val(&plan.env, "VKB_UPSCALER"),
                     None,
-                    "{mode} leaked VKB_UPSCALER for upscaler={upscaler}"
+                    "{mode} leaked VKB_UPSCALER for scaling_filter={scaling_filter}"
                 );
             }
         }
         // Standard release mode still exports VKB_UPSCALER as configured.
         let global_rel = crate::config::GlobalConfig {
             launch_mode: "release".to_owned(),
-            upscaler: "bilinear".to_owned(),
+            scaling_filter: "blit".to_owned(),
             ..crate::config::GlobalConfig::default()
         };
         let eff_rel = EffectiveConfig::resolve(&global_rel, None);
@@ -3911,6 +4102,6 @@ INVALID_LINE
             None,
             &eff_rel,
         );
-        assert_eq!(env_val(&plan_rel.env, "VKB_UPSCALER").as_deref(), Some("blit"));
+        assert_eq!(env_val(&plan_rel.env, "VKB_UPSCALER").as_deref(), Some("bilinear"));
     }
 }

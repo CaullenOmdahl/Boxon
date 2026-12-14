@@ -1,0 +1,72 @@
+// Library update banner: channel tag, version, shader re-prep notice, Restart now / What's new / Later (#339).
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { NotchedPlate } from "../kit/notched_plate.slint";
+import { Badge, BadgeTone } from "../kit/badge.slint";
+import { BoxonButton, ButtonKind } from "../kit/button.slint";
+import { SheetKind } from "../model/types.slint";
+import { AppState } from "../model/state.slint";
+
+export component UpdateBanner inherits Rectangle {
+    in property <bool> active: true;
+
+    preferred-height: lay.preferred-height;
+    min-height: lay.min-height;
+    background: transparent;
+
+    NotchedPlate {
+        width: 100%;
+        height: 100%;
+        fill: Surface.raised;
+    }
+
+    lay := HorizontalLayout {
+        padding: Scale.u * 3;
+        spacing: Scale.u * 3;
+
+        Badge {
+            y: (parent.height - self.height) / 2;
+            text: AppState.update-channel;
+            tone: AppState.update-channel == "Beta" ? BadgeTone.silver : BadgeTone.slate;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: "Boxon " + AppState.update-version + " is ready";
+                color: Surface.ink;
+                font-size: Scale.t-body;
+                font-weight: 700;
+            }
+            Text {
+                visible: AppState.update-reprep;
+                text: "Shaders will be prepared again after this update.";
+                color: Surface.muted;
+                font-size: Scale.t-caption;
+            }
+        }
+
+        if AppState.update-can-restart: BoxonButton {
+            label: "Restart now";
+            node-id: "update.restart";
+            active: root.active;
+            clicked => { AppState.activate("update.restart"); }
+        }
+        BoxonButton {
+            label: "What's new";
+            kind: ButtonKind.quiet;
+            node-id: "update.whats-new";
+            active: root.active;
+            clicked => { AppState.open-sheet(SheetKind.whats-new); }
+        }
+        BoxonButton {
+            label: "Later";
+            kind: ButtonKind.quiet;
+            node-id: "update.later";
+            active: root.active;
+            clicked => { AppState.activate("update.later"); }
+        }
+    }
+}

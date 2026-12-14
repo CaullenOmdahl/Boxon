@@ -1,4 +1,5 @@
-//! GPU discovery (`boxon config --gpu-json` + sysfs fallback) and Rev 3 setup health checks.
+//! GPU discovery (`boxon config --gpu-json` + sysfs fallback), Rev 3 setup health checks,
+//! and measured Vulkan compute/bandwidth auto-tuning (#339).
 //!
 //! The same `--gpu-json` report carries the host display's HDR10 answer (#217: vkback's
 //! throwaway-surface probe, top-level `"hdr10"`), which gates the launcher's HDR10 choice.
@@ -6,13 +7,20 @@
 //! Each adapter also carries its Vulkan device-local heap (`local_heap_bytes` → `vram_mb`), the
 //! only VRAM source auto-tune uses; unknown VRAM is read as a small (<= 8 GB) card (`O75`).
 //!
+//! [`probe_gpu_throughput`] dynamically loads `libvulkan.so.1` / `vulkan-1.dll` without linking
+//! `ash`, runs a short (~150–250 ms) headless Vulkan 1.0 compute + bandwidth burst from embedded
+//! SPIR-V words, and feeds [`recommend_settings_measured`] alongside VRAM tier and [`TuneGoal`].
+//!
 //! On Linux the report comes from the Windows build under the runner (`runner::query_gpu_report`),
 //! the host `boxon` being unable to enumerate; the sysfs list is only the last, unverified fallback.
 
+use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 use std::process::Command;
+use std::ptr;
+use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::runner::{RuntimePaths, RuntimeProbe, missing_runtime_tools, query_gpu_report};
 
@@ -507,11 +515,49 @@ pub struct SystemProfile {
     pub gamescope_available: bool,
 }
 
-/// Video memory (MiB) from which auto-tune offers Series X at all (0.90x); below it, or unknown,
-/// it keeps the safe Series S 0.67x profile.
+/// User tuning preference balancing frame rate smoothness against higher visual fidelity (#339).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TuneGoal {
+    Smoothness60,
+    Visuals30,
+}
+
+/// Measured headless Vulkan GPU throughput and capability snapshot (#339).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MeasuredGpuProbe {
+    pub compute_gflops: f64,
+    pub bandwidth_gbps: f64,
+    pub rt_supported: bool,
+    pub vrs_supported: bool,
+    pub measured: bool,
+    pub elapsed_ms: u64,
+}
+
+/// Human-readable performance/latency consequence line for one settings knob (#339).
+#[allow(dead_code)] // Stage 3 Slint settings consumer
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SettingConsequence {
+    pub key: &'static str,
+    pub measured: bool,
+    pub text: String,
+}
+
+/// Actionable post-session tuning recommendation derived from measured frame times (#339).
+#[allow(dead_code)] // Stage 3 Slint post-session consumer
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionTuneSuggestion {
+    pub title: String,
+    pub detail: String,
+    pub recommended_scale: f32,
+    pub recommended_rt: Option<bool>,
+    pub recommended_fps_limit: Option<u32>,
+}
+
+/// Video memory (MiB) from which auto-tune offers Series X at all; below it, or unknown,
+/// it keeps the safe Series S profile.
 const SERIES_X_BALANCED_VRAM_MB: u64 = 10240;
 
-/// Video memory (MiB) from which auto-tune offers Series X at the full 1.00x render scale.
+/// Video memory (MiB) from which auto-tune permits Series X up to 1.00x when throughput supports it.
 const SERIES_X_FULL_VRAM_MB: u64 = 12288;
 
 /// Recommended configuration paired with the detected system profile and rationales.
@@ -591,47 +637,221 @@ pub fn probe_system_profile(
 }
 
 /// Computes recommended overlay and performance defaults while preserving user preferences.
+///
+/// Delegates to [`recommend_settings_measured`] with an unmeasured conservative fallback probe
+/// and [`TuneGoal::Smoothness60`].
+#[cfg(test)]
 pub fn recommend_settings(
     base: &crate::config::GlobalConfig,
     p: &SystemProfile,
 ) -> AutoTuneReport {
+    recommend_settings_measured(base, p, &MeasuredGpuProbe::default(), TuneGoal::Smoothness60)
+}
+
+/// Monotonic quality ladder step (`0..=5`) shared by [`recommend_settings_measured`].
+#[derive(Debug, Clone, Copy)]
+struct QualityStepSpec {
+    console_profile: &'static str,
+    render_scale: f32,
+    shadow_scale: &'static str,
+    mip_drop: u8,
+    aniso_discrete: &'static str,
+    aniso_integrated: &'static str,
+}
+
+const QUALITY_LADDER: [QualityStepSpec; 6] = [
+    // Step 0: iGPU / < 6 GB VRAM / very low measured throughput
+    QualityStepSpec {
+        console_profile: "series-s",
+        render_scale: 0.67,
+        shadow_scale: "half",
+        mip_drop: 1,
+        aniso_discrete: "4x",
+        aniso_integrated: "4x",
+    },
+    // Step 1: 6 GB discrete / 8 GB or unknown VRAM conservative / entry throughput
+    QualityStepSpec {
+        console_profile: "series-s",
+        render_scale: 0.67,
+        shadow_scale: "native",
+        mip_drop: 0,
+        aniso_discrete: "8x",
+        aniso_integrated: "4x",
+    },
+    // Step 2: 8 GB discrete with strong measured throughput or Visuals30
+    QualityStepSpec {
+        console_profile: "series-s",
+        render_scale: 0.75,
+        shadow_scale: "native",
+        mip_drop: 0,
+        aniso_discrete: "16x",
+        aniso_integrated: "8x",
+    },
+    // Step 3: >= 10 GB discrete at midrange throughput (or unmeasured 10–12 GB)
+    QualityStepSpec {
+        console_profile: "series-x",
+        render_scale: 0.75,
+        shadow_scale: "native",
+        mip_drop: 0,
+        aniso_discrete: "16x",
+        aniso_integrated: "8x",
+    },
+    // Step 4: >= 10 GB discrete at high throughput (or unmeasured 16+ GB)
+    QualityStepSpec {
+        console_profile: "series-x",
+        render_scale: 0.90,
+        shadow_scale: "native",
+        mip_drop: 0,
+        aniso_discrete: "16x",
+        aniso_integrated: "8x",
+    },
+    // Step 5: >= 12 GB discrete with flagship measured throughput (or high + Visuals30)
+    QualityStepSpec {
+        console_profile: "series-x",
+        render_scale: 1.00,
+        shadow_scale: "native",
+        mip_drop: 0,
+        aniso_discrete: "16x",
+        aniso_integrated: "8x",
+    },
+];
+
+/// Classifies GPU VRAM + discreteness into a strictly monotonic capability tier (`0..=5`).
+fn classify_vram_tier(p: &SystemProfile) -> u8 {
+    // INVARIANT (#gui-defaults, #339): Unknown VRAM is treated conservatively as <= 8 GB discrete
+    // (tier 2), never as a >= 10 GB card, and iGPU / < 6 GB is strictly tier 0 so it can never
+    // receive a higher render scale than an 8 GB discrete GPU.
+    if !p.gpu_discrete || p.vram_mb.is_some_and(|v| v < 6144) {
+        return 0;
+    }
+    match p.vram_mb {
+        Some(v) if v < 7680 => 1,
+        None => 2,
+        Some(v) if v < SERIES_X_BALANCED_VRAM_MB => 2,
+        Some(v) if v < SERIES_X_FULL_VRAM_MB => 3,
+        Some(v) if v < 15360 => 4,
+        Some(_) => 5,
+    }
+}
+
+/// Classifies measured GPU compute/bandwidth into a strictly monotonic throughput tier (`0..=4`).
+/// When `probe.measured == false`, derives a conservative fallback from `vram_tier` that never
+/// blindly promotes `>= 12 GB` cards to `Series X @ 1.00x`.
+fn classify_perf_tier(vram_tier: u8, probe: &MeasuredGpuProbe) -> u8 {
+    if !probe.measured {
+        return match vram_tier {
+            0 => 0,
+            1 | 2 => 1,
+            3 | 4 => 2,
+            _ => 3,
+        };
+    }
+    let gflops = if probe.compute_gflops.is_finite() && probe.compute_gflops > 0.0 {
+        probe.compute_gflops
+    } else {
+        0.0
+    };
+    let score = if probe.bandwidth_gbps.is_finite() && probe.bandwidth_gbps > 0.0 {
+        // Strictly monotonic in both compute GFLOPS and memory bandwidth GB/s.
+        gflops * 0.75 + (probe.bandwidth_gbps * 50.0) * 0.25
+    } else {
+        gflops
+    };
+    if score < 3_500.0 {
+        0
+    } else if score < 7_500.0 {
+        1
+    } else if score < 14_000.0 {
+        2
+    } else if score < 22_000.0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Computes recommended settings combining VRAM tier, measured GPU throughput (`probe`), and
+/// user [`TuneGoal`] while preserving unrelated user preferences (#339).
+///
+/// INVARIANT (#339): Output fidelity (`console_profile`, `render_scale`, `shadow_scale`,
+/// `mip_drop`, `aniso`, `refresh_mb`) is strictly monotonically non-decreasing across both
+/// VRAM tier (`iGPU 4 GB <= dGPU 6 GB <= dGPU 8 GB <= dGPU 12 GB <= dGPU 16 GB`) and measured
+/// throughput (`low <= mid <= high`) for each [`TuneGoal`].
+pub fn recommend_settings_measured(
+    base: &crate::config::GlobalConfig,
+    p: &SystemProfile,
+    probe: &MeasuredGpuProbe,
+    goal: TuneGoal,
+) -> AutoTuneReport {
     let mut cfg = base.clone();
     let mut notes = Vec::new();
 
-    // INVARIANT (#gui-defaults): VRAM that the Vulkan enumerator did not report is read as a
-    // small (<= 8 GB) card, never as a big one: Series X at 1.00x exhausts an 8 GB GPU.
-    let vram = p.vram_mb;
-    if !p.gpu_discrete || vram.is_some_and(|v| v < 6144) {
-        cfg.console_profile = "series-s".to_owned();
-        cfg.render_scale = 0.85;
-        notes.push(
-            "Console & scale: Series S @ 0.85x to keep GPU memory and shader bandwidth comfortable."
-                .to_owned(),
-        );
-    } else if vram.is_none_or(|v| v < SERIES_X_BALANCED_VRAM_MB) {
-        cfg.console_profile = "series-s".to_owned();
-        cfg.render_scale = 0.67;
-        notes.push(format!(
-            "Console & scale: Series S @ 0.67x ({} of video memory; Series X would not fit).",
-            vram.map_or("unknown amount".to_owned(), |v| format!("{} GB", (v + 512) / 1024))
-        ));
-    } else if vram.is_some_and(|v| v < SERIES_X_FULL_VRAM_MB) {
-        cfg.console_profile = "series-x".to_owned();
-        cfg.render_scale = 0.90;
-        notes.push(
-            "Console & scale: Series X @ 0.90x for balanced visual fidelity and headroom."
-                .to_owned(),
-        );
+    let vram_tier = classify_vram_tier(p);
+    let perf_tier = classify_perf_tier(vram_tier, probe);
+
+    let vram_cap: usize = match vram_tier {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        _ => 5,
+    };
+    let perf_cap: usize = match goal {
+        TuneGoal::Smoothness60 => match perf_tier {
+            0 => 0,
+            1 => 1,
+            2 => 3,
+            3 => 4,
+            _ => 5,
+        },
+        TuneGoal::Visuals30 => match perf_tier {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            _ => 5,
+        },
+    };
+    let step_idx = vram_cap.min(perf_cap);
+    let spec = QUALITY_LADDER[step_idx];
+
+    cfg.console_profile = spec.console_profile.to_owned();
+    cfg.render_scale = spec.render_scale;
+    cfg.shadow_scale = spec.shadow_scale.to_owned();
+    cfg.mip_drop = spec.mip_drop;
+
+    let goal_label = match goal {
+        TuneGoal::Smoothness60 => "Smoothness (60 FPS)",
+        TuneGoal::Visuals30 => "Visuals (30 FPS)",
+    };
+    let vram_label = p
+        .vram_mb
+        .map_or("unknown VRAM".to_owned(), |v| format!("{} GB VRAM", (v + 512) / 1024));
+    let probe_label = if probe.measured {
+        format!(
+            "measured {:.1} TFLOPS, {:.0} GB/s",
+            probe.compute_gflops / 1000.0,
+            probe.bandwidth_gbps
+        )
     } else {
-        cfg.console_profile = "series-x".to_owned();
-        cfg.render_scale = 1.0;
+        "conservative unmeasured fallback".to_owned()
+    };
+    let profile_pretty = if spec.console_profile == "series-x" {
+        "Series X"
+    } else {
+        "Series S"
+    };
+    notes.push(format!(
+        "Console & scale: {profile_pretty} @ {:.2}x for {goal_label} ({vram_label}, {probe_label}).",
+        cfg.render_scale
+    ));
+    if cfg.shadow_scale != "native" || cfg.mip_drop > 0 {
         notes.push(format!(
-            "Console & scale: Series X @ 1.00x ({} handles full 4K target cleanly).",
-            p.gpu_name
+            "Memory & shader headroom: shadows {}, mip drop {} to keep frame times steady.",
+            cfg.shadow_scale, cfg.mip_drop
         ));
     }
 
-    let capped_1080p = !p.gpu_discrete || vram.is_none_or(|v| v < SERIES_X_BALANCED_VRAM_MB);
+    let capped_1080p = step_idx < 3;
     let preset = if capped_1080p {
         if p.display_height >= 1080 {
             "1920x1080"
@@ -686,10 +906,15 @@ pub fn recommend_settings(
         }
     ));
 
-    cfg.fps_limit = if p.vrr_capable || p.display_hz >= 120 {
-        0
-    } else {
-        60
+    cfg.fps_limit = match goal {
+        TuneGoal::Visuals30 => 30,
+        TuneGoal::Smoothness60 => {
+            if p.vrr_capable || p.display_hz >= 120 {
+                0
+            } else {
+                60
+            }
+        }
     };
     notes.push(format!(
         "FPS target: {} ({}Hz panel{}).",
@@ -703,15 +928,15 @@ pub fn recommend_settings(
     ));
 
     cfg.aniso = if p.gpu_discrete {
-        "16x".to_owned()
+        spec.aniso_discrete.to_owned()
     } else {
-        "4x".to_owned()
+        spec.aniso_integrated.to_owned()
     };
     notes.push(format!(
         "Anisotropic filtering: {} ({}).",
         cfg.aniso.to_uppercase(),
         if p.gpu_discrete {
-            "virtually free on discrete GPU"
+            "matched to discrete GPU tier"
         } else {
             "moderate bandwidth for integrated graphics"
         }
@@ -727,12 +952,12 @@ pub fn recommend_settings(
         "Present sharpening: Off at native 1.00x render scale.".to_owned()
     });
 
-    cfg.refresh_mb = if p.cpu_threads >= 12
+    cfg.refresh_mb = if step_idx >= 4
+        && p.cpu_threads >= 12
         && p.ram_mb.unwrap_or(0) >= 24576
-        && p.vram_mb.unwrap_or(8192) >= 10240
     {
         128
-    } else if p.cpu_threads <= 4 || (!p.gpu_discrete && p.vram_mb.unwrap_or(0) < 6144) {
+    } else if step_idx == 0 || p.cpu_threads <= 4 {
         32
     } else {
         64
@@ -756,6 +981,1661 @@ pub fn recommend_settings(
         config: cfg,
         profile: p.clone(),
         notes,
+    }
+}
+
+/// Estimates per-setting FPS and frame-time impact lines for Render Scale steps and Ray Tracing (#339).
+#[allow(dead_code)] // Stage 3 Slint settings consumer
+pub fn consequence_estimates(
+    profile: &SystemProfile,
+    probe: &MeasuredGpuProbe,
+    cfg: &crate::config::GlobalConfig,
+) -> Vec<SettingConsequence> {
+    let measured = probe.measured;
+    let vram_tier = classify_vram_tier(profile);
+    let eff_gflops = if measured && probe.compute_gflops > 0.0 {
+        if probe.bandwidth_gbps > 0.0 {
+            probe.compute_gflops * 0.75 + (probe.bandwidth_gbps * 50.0) * 0.25
+        } else {
+            probe.compute_gflops
+        }
+    } else {
+        match vram_tier {
+            0 => 2_200.0,
+            1 => 5_500.0,
+            2 => 7_500.0,
+            3 => 12_000.0,
+            4 => 14_500.0,
+            _ => 18_500.0,
+        }
+    };
+    let is_series_x = cfg.console_profile.eq_ignore_ascii_case("series-x");
+    // Reference 60 FPS throughput at 0.75x scale (Series X draws ~1.6x pixels vs Series S).
+    let ref_gflops_at_075 = if is_series_x { 14_000.0 } else { 7_500.0 };
+    let estimate_fps = |scale: f32, rt: bool| -> f64 {
+        let s = scale.clamp(0.5, 1.0) as f64;
+        // Blend pixel-bound (s^2) and fixed geometry/CPU cost (0.25 floor).
+        let load_ratio = 0.25 + 0.75 * (s / 0.75).powi(2);
+        let rt_factor = if rt { 0.80 } else { 1.0 };
+        ((eff_gflops / ref_gflops_at_075) * 60.0 / load_ratio * rt_factor).clamp(12.0, 240.0)
+    };
+
+    let tag = if measured { "Measured est." } else { "VRAM est." };
+    let mut out = Vec::with_capacity(5);
+    for (key, scale) in [
+        ("render_scale_067", 0.67_f32),
+        ("render_scale_075", 0.75_f32),
+        ("render_scale_090", 0.90_f32),
+        ("render_scale_100", 1.00_f32),
+    ] {
+        let fps = estimate_fps(scale, cfg.rt_enabled);
+        let ms = 1000.0 / fps;
+        out.push(SettingConsequence {
+            key,
+            measured,
+            text: format!("{tag} at {:.0}% scale: ~{fps:.0} FPS ({ms:.1} ms/frame).", scale * 100.0),
+        });
+    }
+
+    let rt_text = if measured && !probe.rt_supported {
+        "Hardware ray tracing extensions were not reported by this Vulkan adapter; keep RT Off."
+            .to_owned()
+    } else {
+        let fps_off = estimate_fps(cfg.render_scale, false);
+        let fps_on = estimate_fps(cfg.render_scale, true);
+        let delta_ms = (1000.0 / fps_on) - (1000.0 / fps_off);
+        format!(
+            "{tag} for Ray Tracing at {:.0}% scale: ~{fps_on:.0} FPS vs ~{fps_off:.0} FPS Off (+{delta_ms:.1} ms/frame).",
+            cfg.render_scale * 100.0
+        )
+    };
+    out.push(SettingConsequence {
+        key: "rt_enabled",
+        measured,
+        text: rt_text,
+    });
+    out
+}
+
+/// Suggests a post-session tuning adjustment when measured frame times miss the target goal or
+/// leave substantial unused GPU headroom (#339).
+#[allow(dead_code)] // Stage 3 Slint post-session consumer
+pub fn suggest_from_session(
+    cfg: &crate::config::GlobalConfig,
+    goal: TuneGoal,
+    metrics: &crate::telemetry::SessionMetrics,
+) -> Option<SessionTuneSuggestion> {
+    if metrics.frames.is_some_and(|f| f < 30) {
+        return None;
+    }
+    let fps_p50 = metrics.fps_p50?;
+    if !fps_p50.is_finite() || fps_p50 <= 0.0 {
+        return None;
+    }
+
+    const SCALE_STEPS: [f32; 5] = [0.50, 0.67, 0.75, 0.90, 1.00];
+    let target_fps = match goal {
+        TuneGoal::Smoothness60 => 60.0,
+        TuneGoal::Visuals30 => 30.0,
+    };
+    let severe_low = metrics
+        .fps_1pct_low
+        .is_some_and(|low| low.is_finite() && low < target_fps * 0.60);
+    let below_target = fps_p50 < target_fps * 0.85;
+
+    if below_target || severe_low {
+        let lower_scale = SCALE_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&s| s < cfg.render_scale - 0.02);
+
+        if cfg.rt_enabled && (fps_p50 < target_fps * 0.75 || lower_scale.is_none()) {
+            let next_scale = lower_scale.unwrap_or(cfg.render_scale);
+            return Some(SessionTuneSuggestion {
+                title: "Disable Ray Tracing for smoother frame times".to_owned(),
+                detail: format!(
+                    "Last session averaged {fps_p50:.1} FPS (target {target_fps:.0} FPS). Turning off Ray Tracing{} will recover GPU headroom.",
+                    if (next_scale - cfg.render_scale).abs() > 0.01 {
+                        format!(" and stepping render scale to {:.0}%", next_scale * 100.0)
+                    } else {
+                        String::new()
+                    }
+                ),
+                recommended_scale: next_scale,
+                recommended_rt: Some(false),
+                recommended_fps_limit: None,
+            });
+        }
+
+        if let Some(next_scale) = lower_scale {
+            return Some(SessionTuneSuggestion {
+                title: format!("Lower render scale to {:.0}%", next_scale * 100.0),
+                detail: format!(
+                    "Last session ran at {fps_p50:.1} FPS{} (below {target_fps:.0} FPS goal). Stepping down from {:.0}% to {:.0}% improves frame pacing.",
+                    metrics
+                        .fps_1pct_low
+                        .map(|l| format!(" (1% low {l:.1} FPS)"))
+                        .unwrap_or_default(),
+                    cfg.render_scale * 100.0,
+                    next_scale * 100.0
+                ),
+                recommended_scale: next_scale,
+                recommended_rt: None,
+                recommended_fps_limit: None,
+            });
+        }
+
+        if goal == TuneGoal::Smoothness60 && cfg.fps_limit != 30 {
+            return Some(SessionTuneSuggestion {
+                title: "Switch to a steady 30 FPS cap".to_owned(),
+                detail: format!(
+                    "Last session ran at {fps_p50:.1} FPS at minimum render scale. Capping to 30 FPS removes frame-time jitter."
+                ),
+                recommended_scale: cfg.render_scale,
+                recommended_rt: None,
+                recommended_fps_limit: Some(30),
+            });
+        }
+        return None;
+    }
+
+    let steady_lows = metrics
+        .fps_1pct_low
+        .is_none_or(|low| low.is_finite() && low >= target_fps * 0.95);
+    if fps_p50 > target_fps * 1.35 && steady_lows {
+        let higher_scale = SCALE_STEPS
+            .iter()
+            .copied()
+            .find(|&s| s > cfg.render_scale + 0.02);
+        if let Some(next_scale) = higher_scale {
+            return Some(SessionTuneSuggestion {
+                title: format!("Raise render scale to {:.0}%", next_scale * 100.0),
+                detail: format!(
+                    "Last session held {fps_p50:.1} FPS with plenty of headroom above {target_fps:.0} FPS. Raising render scale to {:.0}% sharpens image clarity.",
+                    next_scale * 100.0
+                ),
+                recommended_scale: next_scale,
+                recommended_rt: None,
+                recommended_fps_limit: None,
+            });
+        }
+    }
+
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Headless Vulkan 1.0 compute/bandwidth micro-benchmark (#339)
+// ---------------------------------------------------------------------------
+
+/// Runs a short (~150–250 ms) headless Vulkan 1.0 compute + memory-bandwidth probe on the
+/// selected adapter without linking `ash`. Returns `measured: false` cleanly (< 5 ms) whenever
+/// Vulkan cannot be loaded or no compute-capable GPU is available.
+#[allow(dead_code)] // Stage 3 Slint auto-tune consumer
+pub fn probe_gpu_throughput(gpu_selector: Option<&str>) -> MeasuredGpuProbe {
+    let t0 = Instant::now();
+    match vk_probe::run_vulkan_probe(gpu_selector) {
+        Some(mut res) => {
+            res.elapsed_ms = t0.elapsed().as_millis() as u64;
+            res
+        }
+        None => MeasuredGpuProbe {
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            ..MeasuredGpuProbe::default()
+        },
+    }
+}
+
+#[allow(dead_code)] // Stage 3 Slint auto-tune consumer
+mod vk_probe {
+    use super::*;
+
+    type VkHandle = *mut c_void;
+    type VkNonDispatchable = u64;
+    type VkResult = i32;
+    type VkFlags = u32;
+    type PfnVoid = Option<unsafe extern "system" fn()>;
+
+    const VK_SUCCESS: VkResult = 0;
+    const VK_MAKE_VERSION_1_0: u32 = 1 << 22;
+    const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
+    const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
+    const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
+    const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: u32 = 3;
+    const VK_STRUCTURE_TYPE_SUBMIT_INFO: u32 = 4;
+    const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
+    const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
+    const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: u32 = 16;
+    const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
+    const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
+    const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
+    const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
+    const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
+    const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
+    const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
+    const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
+    const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
+    const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
+
+    const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
+    const VK_QUEUE_COMPUTE_BIT: VkFlags = 0x0000_0002;
+    const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: VkFlags = 0x0000_0020;
+    const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
+    const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: VkFlags = 0x0000_0001;
+    const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
+    const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x0000_0020;
+    const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
+    const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
+    const VK_WHOLE_SIZE: u64 = u64::MAX;
+
+    /// 1 MiB storage buffer = 65,536 `vec4` elements = 1,024 workgroups of 64 invocations.
+    const BUF_BYTES: u64 = 1024 * 1024;
+    const INVOCATIONS: u64 = BUF_BYTES / 16;
+    const WORKGROUPS: u32 = (INVOCATIONS / 64) as u32;
+    const DISPATCHES_PER_SUBMIT: u32 = 32;
+    /// 64 loop iterations * 40 FLOPs/iteration = 2,560 FLOPs per invocation in `BENCH_COMPUTE_SPIRV`.
+    const FLOPS_PER_INVOCATION: f64 = 2_560.0;
+    /// 16 B read + 16 B write per invocation in `BENCH_BANDWIDTH_SPIRV`.
+    const BYTES_PER_INVOCATION: f64 = 32.0;
+
+    /// Validated Vulkan 1.0 SPIR-V compute shader (`local_size_x = 64`):
+    /// loads `vec4`, performs 64 iterations of bounded FMA arithmetic (2,560 FLOPs/thread), stores back.
+    const BENCH_COMPUTE_SPIRV: &[u32] = &[
+        0x07230203, 0x00010000, 0x0008000b, 0x00000056, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+        0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+        0x0006000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000b, 0x00060010, 0x00000004,
+        0x00000011, 0x00000040, 0x00000001, 0x00000001, 0x00030003, 0x00000002, 0x000001c2, 0x00040005,
+        0x00000004, 0x6e69616d, 0x00000000, 0x00030005, 0x00000008, 0x00786469, 0x00080005, 0x0000000b,
+        0x475f6c67, 0x61626f6c, 0x766e496c, 0x7461636f, 0x496e6f69, 0x00000044, 0x00030005, 0x00000013,
+        0x00000061, 0x00030005, 0x00000015, 0x00667542, 0x00050006, 0x00000015, 0x00000000, 0x61746164,
+        0x00000000, 0x00030005, 0x00000017, 0x00000000, 0x00030005, 0x0000001e, 0x00000062, 0x00030005,
+        0x00000029, 0x00000069, 0x00040047, 0x0000000b, 0x0000000b, 0x0000001c, 0x00040047, 0x00000014,
+        0x00000006, 0x00000010, 0x00030047, 0x00000015, 0x00000003, 0x00050048, 0x00000015, 0x00000000,
+        0x00000023, 0x00000000, 0x00040047, 0x00000017, 0x00000021, 0x00000000, 0x00040047, 0x00000017,
+        0x00000022, 0x00000000, 0x00040047, 0x00000055, 0x0000000b, 0x00000019, 0x00020013, 0x00000002,
+        0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x00040020,
+        0x00000007, 0x00000007, 0x00000006, 0x00040017, 0x00000009, 0x00000006, 0x00000003, 0x00040020,
+        0x0000000a, 0x00000001, 0x00000009, 0x0004003b, 0x0000000a, 0x0000000b, 0x00000001, 0x0004002b,
+        0x00000006, 0x0000000c, 0x00000000, 0x00040020, 0x0000000d, 0x00000001, 0x00000006, 0x00030016,
+        0x00000010, 0x00000020, 0x00040017, 0x00000011, 0x00000010, 0x00000004, 0x00040020, 0x00000012,
+        0x00000007, 0x00000011, 0x0003001d, 0x00000014, 0x00000011, 0x0003001e, 0x00000015, 0x00000014,
+        0x00040020, 0x00000016, 0x00000002, 0x00000015, 0x0004003b, 0x00000016, 0x00000017, 0x00000002,
+        0x00040015, 0x00000018, 0x00000020, 0x00000001, 0x0004002b, 0x00000018, 0x00000019, 0x00000000,
+        0x00040020, 0x0000001b, 0x00000002, 0x00000011, 0x0004002b, 0x00000010, 0x00000020, 0x3f000000,
+        0x0007002c, 0x00000011, 0x00000021, 0x00000020, 0x00000020, 0x00000020, 0x00000020, 0x0004002b,
+        0x00000010, 0x00000023, 0x3e000000, 0x0004002b, 0x00000010, 0x00000024, 0x3e800000, 0x0004002b,
+        0x00000010, 0x00000025, 0x3ec00000, 0x0007002c, 0x00000011, 0x00000026, 0x00000023, 0x00000024,
+        0x00000025, 0x00000020, 0x00040020, 0x00000028, 0x00000007, 0x00000018, 0x0004002b, 0x00000018,
+        0x00000030, 0x00000040, 0x00020014, 0x00000031, 0x0004002b, 0x00000010, 0x00000034, 0x3f7ff972,
+        0x0007002c, 0x00000011, 0x00000035, 0x00000034, 0x00000034, 0x00000034, 0x00000034, 0x0004002b,
+        0x00000010, 0x00000037, 0x38d1b717, 0x0007002c, 0x00000011, 0x00000038, 0x00000037, 0x00000037,
+        0x00000037, 0x00000037, 0x0004002b, 0x00000010, 0x0000003b, 0x3f7ff2e5, 0x0007002c, 0x00000011,
+        0x0000003c, 0x0000003b, 0x0000003b, 0x0000003b, 0x0000003b, 0x0004002b, 0x00000010, 0x0000003e,
+        0x3951b717, 0x0007002c, 0x00000011, 0x0000003f, 0x0000003e, 0x0000003e, 0x0000003e, 0x0000003e,
+        0x0004002b, 0x00000018, 0x0000004c, 0x00000001, 0x0004002b, 0x00000006, 0x00000053, 0x00000040,
+        0x0004002b, 0x00000006, 0x00000054, 0x00000001, 0x0006002c, 0x00000009, 0x00000055, 0x00000053,
+        0x00000054, 0x00000054, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
+        0x00000005, 0x0004003b, 0x00000007, 0x00000008, 0x00000007, 0x0004003b, 0x00000012, 0x00000013,
+        0x00000007, 0x0004003b, 0x00000012, 0x0000001e, 0x00000007, 0x0004003b, 0x00000028, 0x00000029,
+        0x00000007, 0x00050041, 0x0000000d, 0x0000000e, 0x0000000b, 0x0000000c, 0x0004003d, 0x00000006,
+        0x0000000f, 0x0000000e, 0x0003003e, 0x00000008, 0x0000000f, 0x0004003d, 0x00000006, 0x0000001a,
+        0x00000008, 0x00060041, 0x0000001b, 0x0000001c, 0x00000017, 0x00000019, 0x0000001a, 0x0004003d,
+        0x00000011, 0x0000001d, 0x0000001c, 0x0003003e, 0x00000013, 0x0000001d, 0x0004003d, 0x00000011,
+        0x0000001f, 0x00000013, 0x00050085, 0x00000011, 0x00000022, 0x0000001f, 0x00000021, 0x00050081,
+        0x00000011, 0x00000027, 0x00000022, 0x00000026, 0x0003003e, 0x0000001e, 0x00000027, 0x0003003e,
+        0x00000029, 0x00000019, 0x000200f9, 0x0000002a, 0x000200f8, 0x0000002a, 0x000400f6, 0x0000002c,
+        0x0000002d, 0x00000000, 0x000200f9, 0x0000002e, 0x000200f8, 0x0000002e, 0x0004003d, 0x00000018,
+        0x0000002f, 0x00000029, 0x000500b1, 0x00000031, 0x00000032, 0x0000002f, 0x00000030, 0x000400fa,
+        0x00000032, 0x0000002b, 0x0000002c, 0x000200f8, 0x0000002b, 0x0004003d, 0x00000011, 0x00000033,
+        0x00000013, 0x00050085, 0x00000011, 0x00000036, 0x00000033, 0x00000035, 0x00050081, 0x00000011,
+        0x00000039, 0x00000036, 0x00000038, 0x0003003e, 0x00000013, 0x00000039, 0x0004003d, 0x00000011,
+        0x0000003a, 0x0000001e, 0x00050085, 0x00000011, 0x0000003d, 0x0000003a, 0x0000003c, 0x00050081,
+        0x00000011, 0x00000040, 0x0000003d, 0x0000003f, 0x0003003e, 0x0000001e, 0x00000040, 0x0004003d,
+        0x00000011, 0x00000041, 0x00000013, 0x00050085, 0x00000011, 0x00000042, 0x00000041, 0x00000021,
+        0x0004003d, 0x00000011, 0x00000043, 0x0000001e, 0x00050085, 0x00000011, 0x00000044, 0x00000043,
+        0x00000021, 0x00050081, 0x00000011, 0x00000045, 0x00000042, 0x00000044, 0x0003003e, 0x00000013,
+        0x00000045, 0x0004003d, 0x00000011, 0x00000046, 0x0000001e, 0x00050085, 0x00000011, 0x00000047,
+        0x00000046, 0x00000021, 0x0004003d, 0x00000011, 0x00000048, 0x00000013, 0x00050085, 0x00000011,
+        0x00000049, 0x00000048, 0x00000021, 0x00050081, 0x00000011, 0x0000004a, 0x00000047, 0x00000049,
+        0x0003003e, 0x0000001e, 0x0000004a, 0x000200f9, 0x0000002d, 0x000200f8, 0x0000002d, 0x0004003d,
+        0x00000018, 0x0000004b, 0x00000029, 0x00050080, 0x00000018, 0x0000004d, 0x0000004b, 0x0000004c,
+        0x0003003e, 0x00000029, 0x0000004d, 0x000200f9, 0x0000002a, 0x000200f8, 0x0000002c, 0x0004003d,
+        0x00000006, 0x0000004e, 0x00000008, 0x0004003d, 0x00000011, 0x0000004f, 0x00000013, 0x0004003d,
+        0x00000011, 0x00000050, 0x0000001e, 0x00050081, 0x00000011, 0x00000051, 0x0000004f, 0x00000050,
+        0x00060041, 0x0000001b, 0x00000052, 0x00000017, 0x00000019, 0x0000004e, 0x0003003e, 0x00000052,
+        0x00000051, 0x000100fd, 0x00010038,
+    ];
+
+    /// Validated Vulkan 1.0 SPIR-V compute shader (`local_size_x = 64`):
+    /// streams `vec4` read + write (32 B/thread) to measure device-local memory bandwidth.
+    const BENCH_BANDWIDTH_SPIRV: &[u32] = &[
+        0x07230203, 0x00010000, 0x0008000b, 0x0000002a, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+        0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+        0x0006000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000b, 0x00060010, 0x00000004,
+        0x00000011, 0x00000040, 0x00000001, 0x00000001, 0x00030003, 0x00000002, 0x000001c2, 0x00040005,
+        0x00000004, 0x6e69616d, 0x00000000, 0x00030005, 0x00000008, 0x00786469, 0x00080005, 0x0000000b,
+        0x475f6c67, 0x61626f6c, 0x766e496c, 0x7461636f, 0x496e6f69, 0x00000044, 0x00030005, 0x00000013,
+        0x00000076, 0x00030005, 0x00000015, 0x00667542, 0x00050006, 0x00000015, 0x00000000, 0x61746164,
+        0x00000000, 0x00030005, 0x00000017, 0x00000000, 0x00040047, 0x0000000b, 0x0000000b, 0x0000001c,
+        0x00040047, 0x00000014, 0x00000006, 0x00000010, 0x00030047, 0x00000015, 0x00000003, 0x00050048,
+        0x00000015, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000017, 0x00000021, 0x00000000,
+        0x00040047, 0x00000017, 0x00000022, 0x00000000, 0x00040047, 0x00000029, 0x0000000b, 0x00000019,
+        0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020,
+        0x00000000, 0x00040020, 0x00000007, 0x00000007, 0x00000006, 0x00040017, 0x00000009, 0x00000006,
+        0x00000003, 0x00040020, 0x0000000a, 0x00000001, 0x00000009, 0x0004003b, 0x0000000a, 0x0000000b,
+        0x00000001, 0x0004002b, 0x00000006, 0x0000000c, 0x00000000, 0x00040020, 0x0000000d, 0x00000001,
+        0x00000006, 0x00030016, 0x00000010, 0x00000020, 0x00040017, 0x00000011, 0x00000010, 0x00000004,
+        0x00040020, 0x00000012, 0x00000007, 0x00000011, 0x0003001d, 0x00000014, 0x00000011, 0x0003001e,
+        0x00000015, 0x00000014, 0x00040020, 0x00000016, 0x00000002, 0x00000015, 0x0004003b, 0x00000016,
+        0x00000017, 0x00000002, 0x00040015, 0x00000018, 0x00000020, 0x00000001, 0x0004002b, 0x00000018,
+        0x00000019, 0x00000000, 0x00040020, 0x0000001b, 0x00000002, 0x00000011, 0x0004002b, 0x00000010,
+        0x00000020, 0x3f000000, 0x0007002c, 0x00000011, 0x00000021, 0x00000020, 0x00000020, 0x00000020,
+        0x00000020, 0x0004002b, 0x00000010, 0x00000023, 0x3e800000, 0x0007002c, 0x00000011, 0x00000024,
+        0x00000023, 0x00000023, 0x00000023, 0x00000023, 0x0004002b, 0x00000006, 0x00000027, 0x00000040,
+        0x0004002b, 0x00000006, 0x00000028, 0x00000001, 0x0006002c, 0x00000009, 0x00000029, 0x00000027,
+        0x00000028, 0x00000028, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
+        0x00000005, 0x0004003b, 0x00000007, 0x00000008, 0x00000007, 0x0004003b, 0x00000012, 0x00000013,
+        0x00000007, 0x00050041, 0x0000000d, 0x0000000e, 0x0000000b, 0x0000000c, 0x0004003d, 0x00000006,
+        0x0000000f, 0x0000000e, 0x0003003e, 0x00000008, 0x0000000f, 0x0004003d, 0x00000006, 0x0000001a,
+        0x00000008, 0x00060041, 0x0000001b, 0x0000001c, 0x00000017, 0x00000019, 0x0000001a, 0x0004003d,
+        0x00000011, 0x0000001d, 0x0000001c, 0x0003003e, 0x00000013, 0x0000001d, 0x0004003d, 0x00000006,
+        0x0000001e, 0x00000008, 0x0004003d, 0x00000011, 0x0000001f, 0x00000013, 0x00050085, 0x00000011,
+        0x00000022, 0x0000001f, 0x00000021, 0x00050081, 0x00000011, 0x00000025, 0x00000022, 0x00000024,
+        0x00060041, 0x0000001b, 0x00000026, 0x00000017, 0x00000019, 0x0000001e, 0x0003003e, 0x00000026,
+        0x00000025, 0x000100fd, 0x00010038,
+    ];
+
+    #[repr(C)]
+    struct VkApplicationInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        p_application_name: *const c_char,
+        application_version: u32,
+        p_engine_name: *const c_char,
+        engine_version: u32,
+        api_version: u32,
+    }
+
+    #[repr(C)]
+    struct VkInstanceCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: VkFlags,
+        p_application_info: *const VkApplicationInfo,
+        enabled_layer_count: u32,
+        pp_enabled_layer_names: *const *const c_char,
+        enabled_extension_count: u32,
+        pp_enabled_extension_names: *const *const c_char,
+    }
+
+    #[repr(C, align(8))]
+    struct VkPhysicalDevicePropertiesBuf {
+        api_version: u32,
+        driver_version: u32,
+        vendor_id: u32,
+        device_id: u32,
+        device_type: u32,
+        device_name: [u8; 256],
+        _limits_and_sparse: [u8; 1024],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct VkQueueFamilyProperties {
+        queue_flags: VkFlags,
+        queue_count: u32,
+        timestamp_valid_bits: u32,
+        min_image_transfer_granularity: [u32; 3],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VkExtensionProperties {
+        extension_name: [u8; 256],
+        spec_version: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct VkMemoryType {
+        property_flags: VkFlags,
+        heap_index: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct VkMemoryHeap {
+        size: u64,
+        flags: VkFlags,
+    }
+
+    #[repr(C)]
+    struct VkPhysicalDeviceMemoryProperties {
+        memory_type_count: u32,
+        memory_types: [VkMemoryType; 32],
+        memory_heap_count: u32,
+        memory_heaps: [VkMemoryHeap; 16],
+    }
+
+    #[repr(C)]
+    struct VkDeviceQueueCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: VkFlags,
+        queue_family_index: u32,
+        queue_count: u32,
+        p_queue_priorities: *const f32,
+    }
+
+    #[repr(C)]
+    struct VkDeviceCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: VkFlags,
+        queue_create_info_count: u32,
+        p_queue_create_infos: *const VkDeviceQueueCreateInfo,
+        enabled_layer_count: u32,
+        pp_enabled_layer_names: *const *const c_char,
+        enabled_extension_count: u32,
+        pp_enabled_extension_names: *const *const c_char,
+        p_enabled_features: *const c_void,
+    }
+
+    #[repr(C)]
+    struct VkBufferCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: VkFlags,
+        size: u64,
+        usage: VkFlags,
+        sharing_mode: u32,
+        queue_family_index_count: u32,
+        p_queue_family_indices: *const u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct VkMemoryRequirements {
+        size: u64,
+        alignment: u64,
+        memory_type_bits: u32,
+    }
+
+    #[repr(C)]
+    struct VkMemoryAllocateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        allocation_size: u64,
+        memory_type_index: u32,
+    }
+
+    #[repr(C)]
+    struct VkShaderModuleCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: VkFlags,
+        code_size: usize,
+        p_code: *const u32,
+    }
+
+    #[repr(C)]
+    struct VkDescriptorSetLayoutBinding {
+        binding: u32,
+        descriptor_type: u32,
+        descriptor_count: u32,
+        stage_flags: VkFlags,
+        p_immutable_samplers: *const VkNonDispatchable,
+    }
+
+    #[repr(C)]
+    struct VkDescriptorSetLayoutCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: VkFlags,
+        binding_count: u32,
+        p_bindings: *const VkDescriptorSetLayoutBinding,
+    }
+
+    #[repr(C)]
+    struct VkPipelineLayoutCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: VkFlags,
+        set_layout_count: u32,
+        p_set_layouts: *const VkNonDispatchable,
+        push_constant_range_count: u32,
+        p_push_constant_ranges: *const c_void,
+    }
+
+    #[repr(C)]
+    struct VkPipelineShaderStageCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: VkFlags,
+        stage: VkFlags,
+        module: VkNonDispatchable,
+        p_name: *const c_char,
+        p_specialization_info: *const c_void,
+    }
+
+    #[repr(C)]
+    struct VkComputePipelineCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: VkFlags,
+        stage: VkPipelineShaderStageCreateInfo,
+        layout: VkNonDispatchable,
+        base_pipeline_handle: VkNonDispatchable,
+        base_pipeline_index: i32,
+    }
+
+    #[repr(C)]
+    struct VkDescriptorPoolSize {
+        ty: u32,
+        descriptor_count: u32,
+    }
+
+    #[repr(C)]
+    struct VkDescriptorPoolCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: VkFlags,
+        max_sets: u32,
+        pool_size_count: u32,
+        p_pool_sizes: *const VkDescriptorPoolSize,
+    }
+
+    #[repr(C)]
+    struct VkDescriptorSetAllocateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        descriptor_pool: VkNonDispatchable,
+        descriptor_set_count: u32,
+        p_set_layouts: *const VkNonDispatchable,
+    }
+
+    #[repr(C)]
+    struct VkDescriptorBufferInfo {
+        buffer: VkNonDispatchable,
+        offset: u64,
+        range: u64,
+    }
+
+    #[repr(C)]
+    struct VkWriteDescriptorSet {
+        s_type: u32,
+        p_next: *const c_void,
+        dst_set: VkNonDispatchable,
+        dst_binding: u32,
+        dst_array_element: u32,
+        descriptor_count: u32,
+        descriptor_type: u32,
+        p_image_info: *const c_void,
+        p_buffer_info: *const VkDescriptorBufferInfo,
+        p_texel_buffer_view: *const VkNonDispatchable,
+    }
+
+    #[repr(C)]
+    struct VkCommandPoolCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: VkFlags,
+        queue_family_index: u32,
+    }
+
+    #[repr(C)]
+    struct VkCommandBufferAllocateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        command_pool: VkNonDispatchable,
+        level: u32,
+        command_buffer_count: u32,
+    }
+
+    #[repr(C)]
+    struct VkCommandBufferBeginInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: VkFlags,
+        p_inheritance_info: *const c_void,
+    }
+
+    #[repr(C)]
+    struct VkSubmitInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        wait_semaphore_count: u32,
+        p_wait_semaphores: *const VkNonDispatchable,
+        p_wait_dst_stage_mask: *const VkFlags,
+        command_buffer_count: u32,
+        p_command_buffers: *const VkHandle,
+        signal_semaphore_count: u32,
+        p_signal_semaphores: *const VkNonDispatchable,
+    }
+
+    type PfnVkGetInstanceProcAddr =
+        unsafe extern "system" fn(VkHandle, *const c_char) -> PfnVoid;
+    type PfnVkGetDeviceProcAddr =
+        unsafe extern "system" fn(VkHandle, *const c_char) -> PfnVoid;
+    type PfnVkCreateInstance =
+        unsafe extern "system" fn(*const VkInstanceCreateInfo, *const c_void, *mut VkHandle) -> VkResult;
+    type PfnVkDestroyInstance = unsafe extern "system" fn(VkHandle, *const c_void);
+    type PfnVkEnumeratePhysicalDevices =
+        unsafe extern "system" fn(VkHandle, *mut u32, *mut VkHandle) -> VkResult;
+    type PfnVkGetPhysicalDeviceProperties =
+        unsafe extern "system" fn(VkHandle, *mut VkPhysicalDevicePropertiesBuf);
+    type PfnVkGetPhysicalDeviceQueueFamilyProperties =
+        unsafe extern "system" fn(VkHandle, *mut u32, *mut VkQueueFamilyProperties);
+    type PfnVkGetPhysicalDeviceMemoryProperties =
+        unsafe extern "system" fn(VkHandle, *mut VkPhysicalDeviceMemoryProperties);
+    type PfnVkEnumerateDeviceExtensionProperties = unsafe extern "system" fn(
+        VkHandle,
+        *const c_char,
+        *mut u32,
+        *mut VkExtensionProperties,
+    ) -> VkResult;
+    type PfnVkCreateDevice = unsafe extern "system" fn(
+        VkHandle,
+        *const VkDeviceCreateInfo,
+        *const c_void,
+        *mut VkHandle,
+    ) -> VkResult;
+    type PfnVkDestroyDevice = unsafe extern "system" fn(VkHandle, *const c_void);
+    type PfnVkGetDeviceQueue = unsafe extern "system" fn(VkHandle, u32, u32, *mut VkHandle);
+    type PfnVkCreateBuffer = unsafe extern "system" fn(
+        VkHandle,
+        *const VkBufferCreateInfo,
+        *const c_void,
+        *mut VkNonDispatchable,
+    ) -> VkResult;
+    type PfnVkDestroyBuffer = unsafe extern "system" fn(VkHandle, VkNonDispatchable, *const c_void);
+    type PfnVkGetBufferMemoryRequirements =
+        unsafe extern "system" fn(VkHandle, VkNonDispatchable, *mut VkMemoryRequirements);
+    type PfnVkAllocateMemory = unsafe extern "system" fn(
+        VkHandle,
+        *const VkMemoryAllocateInfo,
+        *const c_void,
+        *mut VkNonDispatchable,
+    ) -> VkResult;
+    type PfnVkFreeMemory = unsafe extern "system" fn(VkHandle, VkNonDispatchable, *const c_void);
+    type PfnVkBindBufferMemory =
+        unsafe extern "system" fn(VkHandle, VkNonDispatchable, VkNonDispatchable, u64) -> VkResult;
+    type PfnVkCreateShaderModule = unsafe extern "system" fn(
+        VkHandle,
+        *const VkShaderModuleCreateInfo,
+        *const c_void,
+        *mut VkNonDispatchable,
+    ) -> VkResult;
+    type PfnVkDestroyShaderModule =
+        unsafe extern "system" fn(VkHandle, VkNonDispatchable, *const c_void);
+    type PfnVkCreateDescriptorSetLayout = unsafe extern "system" fn(
+        VkHandle,
+        *const VkDescriptorSetLayoutCreateInfo,
+        *const c_void,
+        *mut VkNonDispatchable,
+    ) -> VkResult;
+    type PfnVkDestroyDescriptorSetLayout =
+        unsafe extern "system" fn(VkHandle, VkNonDispatchable, *const c_void);
+    type PfnVkCreatePipelineLayout = unsafe extern "system" fn(
+        VkHandle,
+        *const VkPipelineLayoutCreateInfo,
+        *const c_void,
+        *mut VkNonDispatchable,
+    ) -> VkResult;
+    type PfnVkDestroyPipelineLayout =
+        unsafe extern "system" fn(VkHandle, VkNonDispatchable, *const c_void);
+    type PfnVkCreateComputePipelines = unsafe extern "system" fn(
+        VkHandle,
+        VkNonDispatchable,
+        u32,
+        *const VkComputePipelineCreateInfo,
+        *const c_void,
+        *mut VkNonDispatchable,
+    ) -> VkResult;
+    type PfnVkDestroyPipeline =
+        unsafe extern "system" fn(VkHandle, VkNonDispatchable, *const c_void);
+    type PfnVkCreateDescriptorPool = unsafe extern "system" fn(
+        VkHandle,
+        *const VkDescriptorPoolCreateInfo,
+        *const c_void,
+        *mut VkNonDispatchable,
+    ) -> VkResult;
+    type PfnVkDestroyDescriptorPool =
+        unsafe extern "system" fn(VkHandle, VkNonDispatchable, *const c_void);
+    type PfnVkAllocateDescriptorSets = unsafe extern "system" fn(
+        VkHandle,
+        *const VkDescriptorSetAllocateInfo,
+        *mut VkNonDispatchable,
+    ) -> VkResult;
+    type PfnVkUpdateDescriptorSets =
+        unsafe extern "system" fn(VkHandle, u32, *const VkWriteDescriptorSet, u32, *const c_void);
+    type PfnVkCreateCommandPool = unsafe extern "system" fn(
+        VkHandle,
+        *const VkCommandPoolCreateInfo,
+        *const c_void,
+        *mut VkNonDispatchable,
+    ) -> VkResult;
+    type PfnVkDestroyCommandPool =
+        unsafe extern "system" fn(VkHandle, VkNonDispatchable, *const c_void);
+    type PfnVkAllocateCommandBuffers = unsafe extern "system" fn(
+        VkHandle,
+        *const VkCommandBufferAllocateInfo,
+        *mut VkHandle,
+    ) -> VkResult;
+    type PfnVkBeginCommandBuffer =
+        unsafe extern "system" fn(VkHandle, *const VkCommandBufferBeginInfo) -> VkResult;
+    type PfnVkEndCommandBuffer = unsafe extern "system" fn(VkHandle) -> VkResult;
+    type PfnVkCmdBindPipeline = unsafe extern "system" fn(VkHandle, u32, VkNonDispatchable);
+    type PfnVkCmdBindDescriptorSets = unsafe extern "system" fn(
+        VkHandle,
+        u32,
+        VkNonDispatchable,
+        u32,
+        u32,
+        *const VkNonDispatchable,
+        u32,
+        *const u32,
+    );
+    type PfnVkCmdDispatch = unsafe extern "system" fn(VkHandle, u32, u32, u32);
+    type PfnVkQueueSubmit =
+        unsafe extern "system" fn(VkHandle, u32, *const VkSubmitInfo, VkNonDispatchable) -> VkResult;
+    type PfnVkQueueWaitIdle = unsafe extern "system" fn(VkHandle) -> VkResult;
+
+    struct VulkanLib {
+        handle: *mut c_void,
+        get_instance_proc_addr: PfnVkGetInstanceProcAddr,
+    }
+
+    impl VulkanLib {
+        #[cfg(unix)]
+        fn open() -> Option<Self> {
+            for lib_name in [c"libvulkan.so.1", c"libvulkan.so"] {
+                // SAFETY: `lib_name` is a valid NUL-terminated C string; `dlopen` returns null on failure.
+                let handle = unsafe { libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+                if handle.is_null() {
+                    continue;
+                }
+                // SAFETY: `handle` is a valid open shared library handle and symbol name is NUL-terminated.
+                let sym = unsafe { libc::dlsym(handle, c"vkGetInstanceProcAddr".as_ptr()) };
+                if sym.is_null() {
+                    // SAFETY: `handle` was successfully returned by `dlopen`.
+                    unsafe { libc::dlclose(handle) };
+                    continue;
+                }
+                // SAFETY: Vulkan loader exports `vkGetInstanceProcAddr` with this exact ABI signature.
+                let get_instance_proc_addr: PfnVkGetInstanceProcAddr = unsafe { std::mem::transmute(sym) };
+                return Some(Self {
+                    handle,
+                    get_instance_proc_addr,
+                });
+            }
+            None
+        }
+
+        #[cfg(windows)]
+        fn open() -> Option<Self> {
+            use windows_sys::Win32::Foundation::FreeLibrary;
+            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+            // SAFETY: NUL-terminated ASCII DLL name.
+            let handle = unsafe { LoadLibraryA(c"vulkan-1.dll".as_ptr().cast()) };
+            if handle.is_null() {
+                return None;
+            }
+            // SAFETY: `handle` is a valid loaded HMODULE and symbol name is NUL-terminated.
+            let sym = unsafe {
+                GetProcAddress(handle, c"vkGetInstanceProcAddr".as_ptr().cast())
+            };
+            let Some(sym_fn) = sym else {
+                // SAFETY: `handle` was returned by `LoadLibraryA`.
+                unsafe { FreeLibrary(handle) };
+                return None;
+            };
+            // SAFETY: Vulkan loader exports `vkGetInstanceProcAddr` with this exact ABI signature.
+            let get_instance_proc_addr: PfnVkGetInstanceProcAddr = unsafe { std::mem::transmute(sym_fn) };
+            Some(Self {
+                handle,
+                get_instance_proc_addr,
+            })
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        fn open() -> Option<Self> {
+            None
+        }
+
+        unsafe fn load_instance_fn<T: Copy>(&self, instance: VkHandle, name: &CStr) -> Option<T> {
+            // SAFETY: Caller supplies a valid `VkInstance` (or null for global commands) and NUL-terminated name.
+            let pfn = unsafe { (self.get_instance_proc_addr)(instance, name.as_ptr()) }?;
+            // SAFETY: Caller matches `T` to the Vulkan specification prototype for `name`.
+            Some(unsafe { std::mem::transmute_copy(&pfn) })
+        }
+    }
+
+    impl Drop for VulkanLib {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                #[cfg(unix)]
+                // SAFETY: `self.handle` was returned by `dlopen` and has not been closed yet.
+                unsafe {
+                    libc::dlclose(self.handle);
+                }
+                #[cfg(windows)]
+                // SAFETY: `self.handle` was returned by `LoadLibraryA` and has not been freed yet.
+                unsafe {
+                    windows_sys::Win32::Foundation::FreeLibrary(self.handle as _);
+                }
+            }
+        }
+    }
+
+    unsafe fn load_device_fn<T: Copy>(
+        get_device_proc_addr: PfnVkGetDeviceProcAddr,
+        device: VkHandle,
+        name: &CStr,
+    ) -> Option<T> {
+        // SAFETY: Caller supplies a live `VkDevice` and valid NUL-terminated Vulkan command name.
+        let pfn = unsafe { get_device_proc_addr(device, name.as_ptr()) }?;
+        // SAFETY: Caller matches `T` to the Vulkan specification prototype for `name`.
+        Some(unsafe { std::mem::transmute_copy(&pfn) })
+    }
+
+    fn cstr_from_buf(buf: &[u8]) -> String {
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..len]).into_owned()
+    }
+
+    struct InstanceGuard {
+        instance: VkHandle,
+        destroy: PfnVkDestroyInstance,
+    }
+
+    impl Drop for InstanceGuard {
+        fn drop(&mut self) {
+            if !self.instance.is_null() {
+                // SAFETY: `self.instance` was created by `vkCreateInstance` and all child devices are already destroyed.
+                unsafe { (self.destroy)(self.instance, ptr::null()) };
+            }
+        }
+    }
+
+    struct DeviceGuard {
+        device: VkHandle,
+        destroy_device: PfnVkDestroyDevice,
+        cmd_pool: VkNonDispatchable,
+        destroy_cmd_pool: PfnVkDestroyCommandPool,
+        desc_pool: VkNonDispatchable,
+        destroy_desc_pool: PfnVkDestroyDescriptorPool,
+        pipe_compute: VkNonDispatchable,
+        pipe_bw: VkNonDispatchable,
+        destroy_pipeline: PfnVkDestroyPipeline,
+        pipe_layout: VkNonDispatchable,
+        destroy_pipe_layout: PfnVkDestroyPipelineLayout,
+        desc_layout: VkNonDispatchable,
+        destroy_desc_layout: PfnVkDestroyDescriptorSetLayout,
+        shader_compute: VkNonDispatchable,
+        shader_bw: VkNonDispatchable,
+        destroy_shader: PfnVkDestroyShaderModule,
+        buffer: VkNonDispatchable,
+        destroy_buffer: PfnVkDestroyBuffer,
+        memory: VkNonDispatchable,
+        free_memory: PfnVkFreeMemory,
+    }
+
+    impl Drop for DeviceGuard {
+        fn drop(&mut self) {
+            // SAFETY: Destroy every created device child handle in reverse dependency order before `vkDestroyDevice`.
+            unsafe {
+                if self.cmd_pool != 0 {
+                    (self.destroy_cmd_pool)(self.device, self.cmd_pool, ptr::null());
+                }
+                if self.desc_pool != 0 {
+                    (self.destroy_desc_pool)(self.device, self.desc_pool, ptr::null());
+                }
+                if self.pipe_bw != 0 {
+                    (self.destroy_pipeline)(self.device, self.pipe_bw, ptr::null());
+                }
+                if self.pipe_compute != 0 {
+                    (self.destroy_pipeline)(self.device, self.pipe_compute, ptr::null());
+                }
+                if self.pipe_layout != 0 {
+                    (self.destroy_pipe_layout)(self.device, self.pipe_layout, ptr::null());
+                }
+                if self.desc_layout != 0 {
+                    (self.destroy_desc_layout)(self.device, self.desc_layout, ptr::null());
+                }
+                if self.shader_bw != 0 {
+                    (self.destroy_shader)(self.device, self.shader_bw, ptr::null());
+                }
+                if self.shader_compute != 0 {
+                    (self.destroy_shader)(self.device, self.shader_compute, ptr::null());
+                }
+                if self.buffer != 0 {
+                    (self.destroy_buffer)(self.device, self.buffer, ptr::null());
+                }
+                if self.memory != 0 {
+                    (self.free_memory)(self.device, self.memory, ptr::null());
+                }
+                if !self.device.is_null() {
+                    (self.destroy_device)(self.device, ptr::null());
+                }
+            }
+        }
+    }
+
+    pub(super) fn run_vulkan_probe(gpu_selector: Option<&str>) -> Option<MeasuredGpuProbe> {
+        let lib = VulkanLib::open()?;
+
+        // SAFETY: Loading global Vulkan 1.0 `vkCreateInstance` with exact spec signature.
+        let create_instance: PfnVkCreateInstance =
+            unsafe { lib.load_instance_fn(ptr::null_mut(), c"vkCreateInstance") }?;
+
+        let app_info = VkApplicationInfo {
+            s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            p_next: ptr::null(),
+            p_application_name: c"boxon-gpu-probe".as_ptr(),
+            application_version: 1,
+            p_engine_name: c"boxon".as_ptr(),
+            engine_version: 1,
+            api_version: VK_MAKE_VERSION_1_0,
+        };
+        let inst_ci = VkInstanceCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            p_application_info: &app_info,
+            enabled_layer_count: 0,
+            pp_enabled_layer_names: ptr::null(),
+            enabled_extension_count: 0,
+            pp_enabled_extension_names: ptr::null(),
+        };
+        let mut instance: VkHandle = ptr::null_mut();
+        // SAFETY: `inst_ci` is a valid Vulkan 1.0 `VkInstanceCreateInfo`.
+        if unsafe { create_instance(&inst_ci, ptr::null(), &mut instance) } != VK_SUCCESS
+            || instance.is_null()
+        {
+            return None;
+        }
+        // SAFETY: Loading `vkDestroyInstance` for the live `instance`.
+        let destroy_instance: PfnVkDestroyInstance =
+            unsafe { lib.load_instance_fn(instance, c"vkDestroyInstance") }?;
+        let _inst_guard = InstanceGuard {
+            instance,
+            destroy: destroy_instance,
+        };
+
+        // SAFETY: Loading core Vulkan 1.0 instance commands on the live `instance` with exact spec prototypes.
+        let (
+            enum_phys,
+            get_props,
+            get_qfam,
+            get_mem_props,
+            enum_exts,
+            create_device,
+            get_dev_proc,
+        ): (
+            PfnVkEnumeratePhysicalDevices,
+            PfnVkGetPhysicalDeviceProperties,
+            PfnVkGetPhysicalDeviceQueueFamilyProperties,
+            PfnVkGetPhysicalDeviceMemoryProperties,
+            PfnVkEnumerateDeviceExtensionProperties,
+            PfnVkCreateDevice,
+            PfnVkGetDeviceProcAddr,
+        ) = unsafe {
+            (
+                lib.load_instance_fn(instance, c"vkEnumeratePhysicalDevices")?,
+                lib.load_instance_fn(instance, c"vkGetPhysicalDeviceProperties")?,
+                lib.load_instance_fn(instance, c"vkGetPhysicalDeviceQueueFamilyProperties")?,
+                lib.load_instance_fn(instance, c"vkGetPhysicalDeviceMemoryProperties")?,
+                lib.load_instance_fn(instance, c"vkEnumerateDeviceExtensionProperties")?,
+                lib.load_instance_fn(instance, c"vkCreateDevice")?,
+                lib.load_instance_fn(instance, c"vkGetDeviceProcAddr")?,
+            )
+        };
+
+        let mut dev_count = 0u32;
+        // SAFETY: Standard two-call Vulkan enumeration pattern.
+        if unsafe { enum_phys(instance, &mut dev_count, ptr::null_mut()) } != VK_SUCCESS
+            || dev_count == 0
+        {
+            return None;
+        }
+        let mut phys_devs = vec![ptr::null_mut(); dev_count as usize];
+        // SAFETY: `phys_devs` has capacity `dev_count`.
+        if unsafe { enum_phys(instance, &mut dev_count, phys_devs.as_mut_ptr()) } != VK_SUCCESS {
+            return None;
+        }
+        phys_devs.truncate(dev_count as usize);
+
+        let selector_norm = gpu_selector
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+
+        let mut chosen: Option<(VkHandle, u32, bool, bool)> = None;
+        let mut chosen_rank: u8 = 0;
+
+        for phys in phys_devs {
+            let mut qcount = 0u32;
+            // SAFETY: Querying queue family count for valid physical device `phys`.
+            unsafe { get_qfam(phys, &mut qcount, ptr::null_mut()) };
+            if qcount == 0 {
+                continue;
+            }
+            let mut qfams = vec![VkQueueFamilyProperties::default(); qcount as usize];
+            // SAFETY: `qfams` has length `qcount`.
+            unsafe { get_qfam(phys, &mut qcount, qfams.as_mut_ptr()) };
+            let Some(qfam_idx) = qfams
+                .iter()
+                .position(|q| q.queue_count > 0 && (q.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0)
+            else {
+                continue;
+            };
+
+            let mut props = VkPhysicalDevicePropertiesBuf {
+                api_version: 0,
+                driver_version: 0,
+                vendor_id: 0,
+                device_id: 0,
+                device_type: 0,
+                device_name: [0u8; 256],
+                _limits_and_sparse: [0u8; 1024],
+            };
+            // SAFETY: `props` is aligned and larger than `VkPhysicalDeviceProperties`.
+            unsafe { get_props(phys, &mut props) };
+            let name_lower = cstr_from_buf(&props.device_name).to_ascii_lowercase();
+
+            let rank = if let Some(ref sel) = selector_norm {
+                if name_lower == *sel || name_lower.contains(sel.as_str()) {
+                    3
+                } else if props.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
+                    2
+                } else {
+                    1
+                }
+            } else if props.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
+                2
+            } else {
+                1
+            };
+
+            if rank > chosen_rank {
+                let (rt_supported, vrs_supported) = query_rt_vrs(enum_exts, phys);
+                chosen = Some((phys, qfam_idx as u32, rt_supported, vrs_supported));
+                chosen_rank = rank;
+            }
+        }
+
+        let (phys, qfam_idx, rt_supported, vrs_supported) = chosen?;
+
+        let prio = 1.0f32;
+        let qci = VkDeviceQueueCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            queue_family_index: qfam_idx,
+            queue_count: 1,
+            p_queue_priorities: &prio,
+        };
+        let dci = VkDeviceCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            queue_create_info_count: 1,
+            p_queue_create_infos: &qci,
+            enabled_layer_count: 0,
+            pp_enabled_layer_names: ptr::null(),
+            enabled_extension_count: 0,
+            pp_enabled_extension_names: ptr::null(),
+            p_enabled_features: ptr::null(),
+        };
+        let mut device: VkHandle = ptr::null_mut();
+        // SAFETY: Creating a headless Vulkan 1.0 logical device with 1 compute queue.
+        if unsafe { create_device(phys, &dci, ptr::null(), &mut device) } != VK_SUCCESS
+            || device.is_null()
+        {
+            return None;
+        }
+
+        struct DeviceFns {
+            destroy_device: PfnVkDestroyDevice,
+            get_queue: PfnVkGetDeviceQueue,
+            create_buffer: PfnVkCreateBuffer,
+            destroy_buffer: PfnVkDestroyBuffer,
+            get_buf_reqs: PfnVkGetBufferMemoryRequirements,
+            alloc_mem: PfnVkAllocateMemory,
+            free_mem: PfnVkFreeMemory,
+            bind_buf_mem: PfnVkBindBufferMemory,
+            create_shader: PfnVkCreateShaderModule,
+            destroy_shader: PfnVkDestroyShaderModule,
+            create_dsl: PfnVkCreateDescriptorSetLayout,
+            destroy_dsl: PfnVkDestroyDescriptorSetLayout,
+            create_pipe_layout: PfnVkCreatePipelineLayout,
+            destroy_pipe_layout: PfnVkDestroyPipelineLayout,
+            create_compute_pipes: PfnVkCreateComputePipelines,
+            destroy_pipeline: PfnVkDestroyPipeline,
+            create_desc_pool: PfnVkCreateDescriptorPool,
+            destroy_desc_pool: PfnVkDestroyDescriptorPool,
+            alloc_desc_sets: PfnVkAllocateDescriptorSets,
+            update_desc_sets: PfnVkUpdateDescriptorSets,
+            create_cmd_pool: PfnVkCreateCommandPool,
+            destroy_cmd_pool: PfnVkDestroyCommandPool,
+            alloc_cmd_bufs: PfnVkAllocateCommandBuffers,
+            begin_cmd: PfnVkBeginCommandBuffer,
+            end_cmd: PfnVkEndCommandBuffer,
+            cmd_bind_pipe: PfnVkCmdBindPipeline,
+            cmd_bind_desc: PfnVkCmdBindDescriptorSets,
+            cmd_dispatch: PfnVkCmdDispatch,
+            queue_submit: PfnVkQueueSubmit,
+            queue_wait_idle: PfnVkQueueWaitIdle,
+        }
+
+        // SAFETY: Loading core Vulkan 1.0 device commands on the live `device` with exact spec prototypes.
+        let fns = unsafe {
+            DeviceFns {
+                destroy_device: load_device_fn(get_dev_proc, device, c"vkDestroyDevice")?,
+                get_queue: load_device_fn(get_dev_proc, device, c"vkGetDeviceQueue")?,
+                create_buffer: load_device_fn(get_dev_proc, device, c"vkCreateBuffer")?,
+                destroy_buffer: load_device_fn(get_dev_proc, device, c"vkDestroyBuffer")?,
+                get_buf_reqs: load_device_fn(get_dev_proc, device, c"vkGetBufferMemoryRequirements")?,
+                alloc_mem: load_device_fn(get_dev_proc, device, c"vkAllocateMemory")?,
+                free_mem: load_device_fn(get_dev_proc, device, c"vkFreeMemory")?,
+                bind_buf_mem: load_device_fn(get_dev_proc, device, c"vkBindBufferMemory")?,
+                create_shader: load_device_fn(get_dev_proc, device, c"vkCreateShaderModule")?,
+                destroy_shader: load_device_fn(get_dev_proc, device, c"vkDestroyShaderModule")?,
+                create_dsl: load_device_fn(get_dev_proc, device, c"vkCreateDescriptorSetLayout")?,
+                destroy_dsl: load_device_fn(get_dev_proc, device, c"vkDestroyDescriptorSetLayout")?,
+                create_pipe_layout: load_device_fn(get_dev_proc, device, c"vkCreatePipelineLayout")?,
+                destroy_pipe_layout: load_device_fn(get_dev_proc, device, c"vkDestroyPipelineLayout")?,
+                create_compute_pipes: load_device_fn(get_dev_proc, device, c"vkCreateComputePipelines")?,
+                destroy_pipeline: load_device_fn(get_dev_proc, device, c"vkDestroyPipeline")?,
+                create_desc_pool: load_device_fn(get_dev_proc, device, c"vkCreateDescriptorPool")?,
+                destroy_desc_pool: load_device_fn(get_dev_proc, device, c"vkDestroyDescriptorPool")?,
+                alloc_desc_sets: load_device_fn(get_dev_proc, device, c"vkAllocateDescriptorSets")?,
+                update_desc_sets: load_device_fn(get_dev_proc, device, c"vkUpdateDescriptorSets")?,
+                create_cmd_pool: load_device_fn(get_dev_proc, device, c"vkCreateCommandPool")?,
+                destroy_cmd_pool: load_device_fn(get_dev_proc, device, c"vkDestroyCommandPool")?,
+                alloc_cmd_bufs: load_device_fn(get_dev_proc, device, c"vkAllocateCommandBuffers")?,
+                begin_cmd: load_device_fn(get_dev_proc, device, c"vkBeginCommandBuffer")?,
+                end_cmd: load_device_fn(get_dev_proc, device, c"vkEndCommandBuffer")?,
+                cmd_bind_pipe: load_device_fn(get_dev_proc, device, c"vkCmdBindPipeline")?,
+                cmd_bind_desc: load_device_fn(get_dev_proc, device, c"vkCmdBindDescriptorSets")?,
+                cmd_dispatch: load_device_fn(get_dev_proc, device, c"vkCmdDispatch")?,
+                queue_submit: load_device_fn(get_dev_proc, device, c"vkQueueSubmit")?,
+                queue_wait_idle: load_device_fn(get_dev_proc, device, c"vkQueueWaitIdle")?,
+            }
+        };
+        let DeviceFns {
+            destroy_device,
+            get_queue,
+            create_buffer,
+            destroy_buffer,
+            get_buf_reqs,
+            alloc_mem,
+            free_mem,
+            bind_buf_mem,
+            create_shader,
+            destroy_shader,
+            create_dsl,
+            destroy_dsl,
+            create_pipe_layout,
+            destroy_pipe_layout,
+            create_compute_pipes,
+            destroy_pipeline,
+            create_desc_pool,
+            destroy_desc_pool,
+            alloc_desc_sets,
+            update_desc_sets,
+            create_cmd_pool,
+            destroy_cmd_pool,
+            alloc_cmd_bufs,
+            begin_cmd,
+            end_cmd,
+            cmd_bind_pipe,
+            cmd_bind_desc,
+            cmd_dispatch,
+            queue_submit,
+            queue_wait_idle,
+        } = fns;
+
+        let mut g = DeviceGuard {
+            device,
+            destroy_device,
+            cmd_pool: 0,
+            destroy_cmd_pool,
+            desc_pool: 0,
+            destroy_desc_pool,
+            pipe_compute: 0,
+            pipe_bw: 0,
+            destroy_pipeline,
+            pipe_layout: 0,
+            destroy_pipe_layout,
+            desc_layout: 0,
+            destroy_desc_layout: destroy_dsl,
+            shader_compute: 0,
+            shader_bw: 0,
+            destroy_shader,
+            buffer: 0,
+            destroy_buffer,
+            memory: 0,
+            free_memory: free_mem,
+        };
+
+        let mut queue: VkHandle = ptr::null_mut();
+        // SAFETY: Queue index 0 in `qfam_idx` was requested in `VkDeviceCreateInfo`.
+        unsafe { get_queue(device, qfam_idx, 0, &mut queue) };
+        if queue.is_null() {
+            return None;
+        }
+
+        let buf_ci = VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            size: BUF_BYTES,
+            usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+        };
+        // SAFETY: Creating a 1 MiB storage buffer on `device`.
+        if unsafe { create_buffer(device, &buf_ci, ptr::null(), &mut g.buffer) } != VK_SUCCESS {
+            return None;
+        }
+
+        let mut mem_reqs = VkMemoryRequirements::default();
+        // SAFETY: Querying memory requirements for live `g.buffer`.
+        unsafe { get_buf_reqs(device, g.buffer, &mut mem_reqs) };
+        let mut mem_props = VkPhysicalDeviceMemoryProperties {
+            memory_type_count: 0,
+            memory_types: [VkMemoryType::default(); 32],
+            memory_heap_count: 0,
+            memory_heaps: [VkMemoryHeap::default(); 16],
+        };
+        // SAFETY: Querying memory properties for valid `phys`.
+        unsafe { get_mem_props(phys, &mut mem_props) };
+
+        let count = (mem_props.memory_type_count as usize).min(32);
+        let mem_type_idx = (0..count)
+            .find(|&i| {
+                (mem_reqs.memory_type_bits & (1u32 << i)) != 0
+                    && (mem_props.memory_types[i].property_flags
+                        & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                        != 0
+            })
+            .or_else(|| (0..count).find(|&i| (mem_reqs.memory_type_bits & (1u32 << i)) != 0))?
+            as u32;
+
+        let alloc_info = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            allocation_size: mem_reqs.size,
+            memory_type_index: mem_type_idx,
+        };
+        // SAFETY: Allocating compatible device memory for `g.buffer`.
+        if unsafe { alloc_mem(device, &alloc_info, ptr::null(), &mut g.memory) } != VK_SUCCESS {
+            return None;
+        }
+        // SAFETY: Binding allocated memory at offset 0 to `g.buffer`.
+        if unsafe { bind_buf_mem(device, g.buffer, g.memory, 0) } != VK_SUCCESS {
+            return None;
+        }
+
+        g.shader_compute = create_shader_mod(create_shader, device, BENCH_COMPUTE_SPIRV)?;
+        g.shader_bw = create_shader_mod(create_shader, device, BENCH_BANDWIDTH_SPIRV)?;
+
+        let binding = VkDescriptorSetLayoutBinding {
+            binding: 0,
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_count: 1,
+            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+            p_immutable_samplers: ptr::null(),
+        };
+        let dsl_ci = VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            binding_count: 1,
+            p_bindings: &binding,
+        };
+        // SAFETY: Valid single-binding storage buffer descriptor set layout.
+        if unsafe { create_dsl(device, &dsl_ci, ptr::null(), &mut g.desc_layout) } != VK_SUCCESS {
+            return None;
+        }
+
+        let pl_ci = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: 1,
+            p_set_layouts: &g.desc_layout,
+            push_constant_range_count: 0,
+            p_push_constant_ranges: ptr::null(),
+        };
+        // SAFETY: Valid single-set pipeline layout.
+        if unsafe { create_pipe_layout(device, &pl_ci, ptr::null(), &mut g.pipe_layout) }
+            != VK_SUCCESS
+        {
+            return None;
+        }
+
+        g.pipe_compute =
+            create_compute_pipe(create_compute_pipes, device, g.shader_compute, g.pipe_layout)?;
+        g.pipe_bw =
+            create_compute_pipe(create_compute_pipes, device, g.shader_bw, g.pipe_layout)?;
+
+        let pool_size = VkDescriptorPoolSize {
+            ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_count: 1,
+        };
+        let dp_ci = VkDescriptorPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            max_sets: 1,
+            pool_size_count: 1,
+            p_pool_sizes: &pool_size,
+        };
+        // SAFETY: Valid single-set descriptor pool.
+        if unsafe { create_desc_pool(device, &dp_ci, ptr::null(), &mut g.desc_pool) } != VK_SUCCESS
+        {
+            return None;
+        }
+
+        let ds_ai = VkDescriptorSetAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            descriptor_pool: g.desc_pool,
+            descriptor_set_count: 1,
+            p_set_layouts: &g.desc_layout,
+        };
+        let mut desc_set: VkNonDispatchable = 0;
+        // SAFETY: Allocating 1 descriptor set from `g.desc_pool`.
+        if unsafe { alloc_desc_sets(device, &ds_ai, &mut desc_set) } != VK_SUCCESS {
+            return None;
+        }
+
+        let buf_info = VkDescriptorBufferInfo {
+            buffer: g.buffer,
+            offset: 0,
+            range: VK_WHOLE_SIZE,
+        };
+        let write_ds = VkWriteDescriptorSet {
+            s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            p_next: ptr::null(),
+            dst_set: desc_set,
+            dst_binding: 0,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            p_image_info: ptr::null(),
+            p_buffer_info: &buf_info,
+            p_texel_buffer_view: ptr::null(),
+        };
+        // SAFETY: Writing live `g.buffer` binding to `desc_set`.
+        unsafe { update_desc_sets(device, 1, &write_ds, 0, ptr::null()) };
+
+        let cp_ci = VkCommandPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            queue_family_index: qfam_idx,
+        };
+        // SAFETY: Creating command pool for compute queue family `qfam_idx`.
+        if unsafe { create_cmd_pool(device, &cp_ci, ptr::null(), &mut g.cmd_pool) } != VK_SUCCESS {
+            return None;
+        }
+
+        let cb_ai = VkCommandBufferAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            command_pool: g.cmd_pool,
+            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            command_buffer_count: 2,
+        };
+        let mut cmd_bufs = [ptr::null_mut(); 2];
+        // SAFETY: Allocating 2 primary command buffers (compute + bandwidth) from `g.cmd_pool`.
+        if unsafe { alloc_cmd_bufs(device, &cb_ai, cmd_bufs.as_mut_ptr()) } != VK_SUCCESS {
+            return None;
+        }
+
+        record_burst(
+            cmd_bufs[0],
+            g.pipe_compute,
+            g.pipe_layout,
+            desc_set,
+            begin_cmd,
+            end_cmd,
+            cmd_bind_pipe,
+            cmd_bind_desc,
+            cmd_dispatch,
+        )?;
+        record_burst(
+            cmd_bufs[1],
+            g.pipe_bw,
+            g.pipe_layout,
+            desc_set,
+            begin_cmd,
+            end_cmd,
+            cmd_bind_pipe,
+            cmd_bind_desc,
+            cmd_dispatch,
+        )?;
+
+        let (compute_submits, compute_secs) =
+            run_timed_burst(queue, cmd_bufs[0], queue_submit, queue_wait_idle)?;
+        let (bw_submits, bw_secs) =
+            run_timed_burst(queue, cmd_bufs[1], queue_submit, queue_wait_idle)?;
+
+        // SAFETY: Ensure queue is idle before `DeviceGuard::drop` destroys resources.
+        let _ = unsafe { queue_wait_idle(queue) };
+
+        let total_flops =
+            (compute_submits as f64) * (DISPATCHES_PER_SUBMIT as f64) * (INVOCATIONS as f64) * FLOPS_PER_INVOCATION;
+        let total_bytes =
+            (bw_submits as f64) * (DISPATCHES_PER_SUBMIT as f64) * (INVOCATIONS as f64) * BYTES_PER_INVOCATION;
+
+        Some(MeasuredGpuProbe {
+            compute_gflops: (total_flops / compute_secs / 1e9 * 10.0).round() / 10.0,
+            bandwidth_gbps: (total_bytes / bw_secs / 1e9 * 10.0).round() / 10.0,
+            rt_supported,
+            vrs_supported,
+            measured: true,
+            elapsed_ms: 0,
+        })
+    }
+
+    fn query_rt_vrs(
+        enum_exts: PfnVkEnumerateDeviceExtensionProperties,
+        phys: VkHandle,
+    ) -> (bool, bool) {
+        let mut count = 0u32;
+        // SAFETY: Standard two-call Vulkan extension enumeration on valid `phys`.
+        if unsafe { enum_exts(phys, ptr::null(), &mut count, ptr::null_mut()) } != VK_SUCCESS
+            || count == 0
+        {
+            return (false, false);
+        }
+        let mut exts = vec![
+            VkExtensionProperties {
+                extension_name: [0u8; 256],
+                spec_version: 0,
+            };
+            count as usize
+        ];
+        // SAFETY: `exts` has length `count`.
+        if unsafe { enum_exts(phys, ptr::null(), &mut count, exts.as_mut_ptr()) } != VK_SUCCESS {
+            return (false, false);
+        }
+        let mut has_accel = false;
+        let mut has_rt = false;
+        let mut has_vrs = false;
+        for ext in &exts[..(count as usize).min(exts.len())] {
+            let name = cstr_from_buf(&ext.extension_name);
+            match name.as_str() {
+                "VK_KHR_acceleration_structure" => has_accel = true,
+                "VK_KHR_ray_tracing_pipeline" | "VK_KHR_ray_query" => has_rt = true,
+                "VK_KHR_fragment_shading_rate" => has_vrs = true,
+                _ => {}
+            }
+        }
+        (has_accel && has_rt, has_vrs)
+    }
+
+    fn create_shader_mod(
+        create_shader: PfnVkCreateShaderModule,
+        device: VkHandle,
+        words: &[u32],
+    ) -> Option<VkNonDispatchable> {
+        let ci = VkShaderModuleCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            code_size: std::mem::size_of_val(words),
+            p_code: words.as_ptr(),
+        };
+        let mut module: VkNonDispatchable = 0;
+        // SAFETY: `words` is a validated Vulkan 1.0 SPIR-V word slice with `code_size = 4 * words.len()`.
+        if unsafe { create_shader(device, &ci, ptr::null(), &mut module) } == VK_SUCCESS
+            && module != 0
+        {
+            Some(module)
+        } else {
+            None
+        }
+    }
+
+    fn create_compute_pipe(
+        create_compute_pipes: PfnVkCreateComputePipelines,
+        device: VkHandle,
+        module: VkNonDispatchable,
+        layout: VkNonDispatchable,
+    ) -> Option<VkNonDispatchable> {
+        let ci = VkComputePipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module,
+                p_name: c"main".as_ptr(),
+                p_specialization_info: ptr::null(),
+            },
+            layout,
+            base_pipeline_handle: 0,
+            base_pipeline_index: -1,
+        };
+        let mut pipe: VkNonDispatchable = 0;
+        // SAFETY: `ci` references live shader module `module` and pipeline layout `layout`.
+        if unsafe { create_compute_pipes(device, 0, 1, &ci, ptr::null(), &mut pipe) } == VK_SUCCESS
+            && pipe != 0
+        {
+            Some(pipe)
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_burst(
+        cmd: VkHandle,
+        pipeline: VkNonDispatchable,
+        layout: VkNonDispatchable,
+        desc_set: VkNonDispatchable,
+        begin_cmd: PfnVkBeginCommandBuffer,
+        end_cmd: PfnVkEndCommandBuffer,
+        cmd_bind_pipe: PfnVkCmdBindPipeline,
+        cmd_bind_desc: PfnVkCmdBindDescriptorSets,
+        cmd_dispatch: PfnVkCmdDispatch,
+    ) -> Option<()> {
+        let bi = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            p_inheritance_info: ptr::null(),
+        };
+        // SAFETY: Recording valid compute bind + dispatch commands into `cmd`.
+        unsafe {
+            if begin_cmd(cmd, &bi) != VK_SUCCESS {
+                return None;
+            }
+            cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            cmd_bind_desc(
+                cmd,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                layout,
+                0,
+                1,
+                &desc_set,
+                0,
+                ptr::null(),
+            );
+            for _ in 0..DISPATCHES_PER_SUBMIT {
+                cmd_dispatch(cmd, WORKGROUPS, 1, 1);
+            }
+            if end_cmd(cmd) != VK_SUCCESS {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn run_timed_burst(
+        queue: VkHandle,
+        cmd: VkHandle,
+        queue_submit: PfnVkQueueSubmit,
+        queue_wait_idle: PfnVkQueueWaitIdle,
+    ) -> Option<(u32, f64)> {
+        let submit = VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: ptr::null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: ptr::null(),
+            p_wait_dst_stage_mask: ptr::null(),
+            command_buffer_count: 1,
+            p_command_buffers: &cmd,
+            signal_semaphore_count: 0,
+            p_signal_semaphores: ptr::null(),
+        };
+        // Warmup submit to wake GPU clocks and JIT caches.
+        // SAFETY: `cmd` is recorded and valid for submission to `queue`.
+        unsafe {
+            if queue_submit(queue, 1, &submit, 0) != VK_SUCCESS {
+                return None;
+            }
+            if queue_wait_idle(queue) != VK_SUCCESS {
+                return None;
+            }
+        }
+
+        let target = Duration::from_millis(80);
+        let hard_cap = Duration::from_millis(120);
+        let start = Instant::now();
+        let mut submits = 0u32;
+        while submits < 2048 {
+            // SAFETY: Re-submitting immutable recorded `cmd` after previous `vkQueueWaitIdle`.
+            unsafe {
+                if queue_submit(queue, 1, &submit, 0) != VK_SUCCESS {
+                    return None;
+                }
+                if queue_wait_idle(queue) != VK_SUCCESS {
+                    return None;
+                }
+            }
+            submits += 1;
+            let elapsed = start.elapsed();
+            if elapsed >= target || elapsed >= hard_cap {
+                break;
+            }
+        }
+        let secs = start.elapsed().as_secs_f64();
+        if submits == 0 || !secs.is_finite() || secs <= 0.0 {
+            return None;
+        }
+        Some((submits, secs))
     }
 }
 
@@ -921,9 +2801,10 @@ mod tests {
         assert_eq!(high.config.aniso, "16x");
         assert_eq!(high.config.refresh_mb, 128);
         assert_eq!(high.config.console_profile, "series-x");
-        assert_eq!(high.config.render_scale, 1.0);
+        // Conservative unmeasured fallback stays at 0.90x until measured throughput confirms 1.00x (#339).
+        assert!((high.config.render_scale - 0.90).abs() < 0.001);
         assert_eq!(high.config.fps_limit, 0);
-        assert_eq!(high.config.sharpen, 0.0);
+        assert!((high.config.sharpen - 0.2).abs() < 0.001);
         assert_eq!(high.config.window_mode, "borderless");
         assert_eq!(high.config.mini_hud, "compact");
         assert!(high.config.diagnostic_log);
@@ -931,6 +2812,23 @@ mod tests {
         assert!(!high.config.dark_theme);
         assert_eq!(high.config.library_root, "/games");
         assert_eq!(high.config.extra_args, vec!["--flag"]);
+
+        let measured_high = recommend_settings_measured(
+            &base,
+            &desktop,
+            &MeasuredGpuProbe {
+                compute_gflops: 28_000.0,
+                bandwidth_gbps: 720.0,
+                rt_supported: true,
+                vrs_supported: true,
+                measured: true,
+                elapsed_ms: 180,
+            },
+            TuneGoal::Smoothness60,
+        );
+        assert_eq!(measured_high.config.console_profile, "series-x");
+        assert_eq!(measured_high.config.render_scale, 1.0);
+        assert_eq!(measured_high.config.sharpen, 0.0);
 
         let laptop = SystemProfile {
             gpu_name: "Intel UHD Graphics".to_owned(),
@@ -947,7 +2845,10 @@ mod tests {
         };
         let low = recommend_settings(&base, &laptop);
         assert_eq!(low.config.console_profile, "series-s");
-        assert!((low.config.render_scale - 0.85).abs() < 0.001);
+        // Fixed VRAM tier inversion (#339): iGPU / < 6 GB stays at safe 0.67x, never above 8 GB dGPU.
+        assert!((low.config.render_scale - 0.67).abs() < 0.001);
+        assert_eq!(low.config.shadow_scale, "half");
+        assert_eq!(low.config.mip_drop, 1);
         assert!((low.config.sharpen - 0.2).abs() < 0.001);
         assert_eq!(low.config.aniso, "4x");
         assert_eq!(low.config.refresh_mb, 32);
@@ -1006,10 +2907,10 @@ mod tests {
         }
         let mid = recommend_settings(&base, &card(Some(10240)));
         assert_eq!(mid.config.console_profile, "series-x");
-        assert!((mid.config.render_scale - 0.90).abs() < 0.001);
+        assert!((mid.config.render_scale - 0.75).abs() < 0.001);
         let big = recommend_settings(&base, &card(Some(16384)));
         assert_eq!(big.config.console_profile, "series-x");
-        assert_eq!(big.config.render_scale, 1.0);
+        assert!((big.config.render_scale - 0.90).abs() < 0.001);
         assert_eq!(big.config.output_resolution, "3840x2160");
     }
 
@@ -1095,5 +2996,183 @@ mod tests {
             resolve_selected_gpu(&gpus, Some("missing-gpu")).as_deref(),
             Some("0000:01:00.0")
         );
+    }
+
+    #[test]
+    fn measured_auto_tune_is_strictly_monotonic_across_vram_compute_and_goals() {
+        let base = crate::config::GlobalConfig::default();
+        let make_profile = |discrete: bool, vram_mb: u64| SystemProfile {
+            gpu_name: format!("GPU {}GB", vram_mb / 1024),
+            gpu_discrete: discrete,
+            vram_mb: Some(vram_mb),
+            cpu_threads: 12,
+            ram_mb: Some(32768),
+            display_width: 3840,
+            display_height: 2160,
+            display_hz: 60,
+            vrr_capable: false,
+            mailbox_supported: discrete,
+            gamescope_available: false,
+        };
+        let tiers = [
+            make_profile(false, 4096),  // iGPU 4 GB
+            make_profile(true, 6144),   // dGPU 6 GB
+            make_profile(true, 8192),   // dGPU 8 GB
+            make_profile(true, 12288),  // dGPU 12 GB
+            make_profile(true, 16384),  // dGPU 16 GB
+        ];
+        let probes = [
+            MeasuredGpuProbe::default(), // unmeasured fallback
+            MeasuredGpuProbe {
+                compute_gflops: 2_500.0,
+                bandwidth_gbps: 90.0,
+                rt_supported: false,
+                vrs_supported: false,
+                measured: true,
+                elapsed_ms: 170,
+            },
+            MeasuredGpuProbe {
+                compute_gflops: 12_000.0,
+                bandwidth_gbps: 320.0,
+                rt_supported: true,
+                vrs_supported: true,
+                measured: true,
+                elapsed_ms: 170,
+            },
+            MeasuredGpuProbe {
+                compute_gflops: 26_000.0,
+                bandwidth_gbps: 680.0,
+                rt_supported: true,
+                vrs_supported: true,
+                measured: true,
+                elapsed_ms: 170,
+            },
+        ];
+
+        let quality_rank = |cfg: &crate::config::GlobalConfig| -> (u8, i32, u8, i8, u32) {
+            let prof = if cfg.console_profile == "series-x" { 1 } else { 0 };
+            let scale_bp = (cfg.render_scale * 1000.0).round() as i32;
+            let shadow = if cfg.shadow_scale == "native" { 1 } else { 0 };
+            let mip = -(cfg.mip_drop as i8);
+            (prof, scale_bp, shadow, mip, cfg.refresh_mb)
+        };
+
+        for goal in [TuneGoal::Smoothness60, TuneGoal::Visuals30] {
+            // Monotonic across VRAM tiers for every fixed probe.
+            for probe in &probes {
+                let mut prev = None;
+                for p in &tiers {
+                    let rep = recommend_settings_measured(&base, p, probe, goal);
+                    let rank = quality_rank(&rep.config);
+                    if let Some(prev_rank) = prev {
+                        assert!(
+                            rank >= prev_rank,
+                            "VRAM non-monotonic for goal={goal:?} probe={probe:?}: prev={prev_rank:?} > cur={rank:?} on {}",
+                            p.gpu_name
+                        );
+                    }
+                    if goal == TuneGoal::Visuals30 {
+                        assert_eq!(rep.config.fps_limit, 30);
+                    }
+                    prev = Some(rank);
+                }
+            }
+
+            // Monotonic across low -> mid -> high measured GFLOPS for every fixed VRAM tier.
+            for p in &tiers {
+                let mut prev = None;
+                for probe in &probes[1..] {
+                    let rep = recommend_settings_measured(&base, p, probe, goal);
+                    let rank = quality_rank(&rep.config);
+                    if let Some(prev_rank) = prev {
+                        assert!(
+                            rank >= prev_rank,
+                            "GFLOPS non-monotonic for goal={goal:?} gpu={}: prev={prev_rank:?} > cur={rank:?}",
+                            p.gpu_name
+                        );
+                    }
+                    prev = Some(rank);
+                }
+            }
+        }
+
+        // A 12 GB card with low measured throughput must NOT blindly receive Series X @ 1.00x.
+        let slow_12g = recommend_settings_measured(
+            &base,
+            &tiers[3],
+            &probes[1],
+            TuneGoal::Smoothness60,
+        );
+        assert_eq!(slow_12g.config.console_profile, "series-s");
+        assert!(slow_12g.config.render_scale <= 0.671);
+
+        // Consequence lines report measured vs unmeasured honestly.
+        let lines = consequence_estimates(&tiers[4], &probes[2], &base);
+        assert!(lines.len() >= 5);
+        assert!(lines.iter().all(|l| l.measured));
+        assert!(lines.iter().any(|l| l.key == "rt_enabled" && l.text.contains("Ray Tracing")));
+    }
+
+    #[test]
+    fn suggest_from_session_detects_pressure_and_headroom() {
+        let mut cfg = crate::config::GlobalConfig {
+            render_scale: 0.90,
+            rt_enabled: true,
+            ..Default::default()
+        };
+
+        // Severe pressure with RT enabled -> suggests turning off RT.
+        let low_metrics = crate::telemetry::SessionMetrics {
+            frames: Some(600),
+            fps_p50: Some(38.0),
+            fps_1pct_low: Some(24.0),
+            ..Default::default()
+        };
+        let s1 = suggest_from_session(&cfg, TuneGoal::Smoothness60, &low_metrics).unwrap();
+        assert_eq!(s1.recommended_rt, Some(false));
+        assert!(s1.recommended_scale < cfg.render_scale);
+
+        // Moderate pressure with RT off -> suggests stepping render scale down.
+        cfg.rt_enabled = false;
+        let mod_metrics = crate::telemetry::SessionMetrics {
+            frames: Some(600),
+            fps_p50: Some(48.0),
+            fps_1pct_low: Some(40.0),
+            ..Default::default()
+        };
+        let s2 = suggest_from_session(&cfg, TuneGoal::Smoothness60, &mod_metrics).unwrap();
+        assert_eq!(s2.recommended_rt, None);
+        assert!((s2.recommended_scale - 0.75).abs() < 0.001);
+
+        // Huge headroom -> suggests raising render scale.
+        cfg.render_scale = 0.67;
+        let high_metrics = crate::telemetry::SessionMetrics {
+            frames: Some(600),
+            fps_p50: Some(95.0),
+            fps_1pct_low: Some(72.0),
+            ..Default::default()
+        };
+        let s3 = suggest_from_session(&cfg, TuneGoal::Smoothness60, &high_metrics).unwrap();
+        assert!((s3.recommended_scale - 0.75).abs() < 0.001);
+
+        // On-target run -> no suggestion.
+        let ok_metrics = crate::telemetry::SessionMetrics {
+            frames: Some(600),
+            fps_p50: Some(60.0),
+            fps_1pct_low: Some(54.0),
+            ..Default::default()
+        };
+        assert!(suggest_from_session(&cfg, TuneGoal::Smoothness60, &ok_metrics).is_none());
+    }
+
+    #[test]
+    fn probe_gpu_throughput_handles_unavailable_vulkan_gracefully() {
+        // Offline test runs under VK_ICD_FILENAMES=/nonexistent; must return cleanly without panic.
+        if std::env::var("VK_ICD_FILENAMES").as_deref() == Ok("/nonexistent") {
+            let probe = probe_gpu_throughput(None);
+            assert!(!probe.measured);
+            assert_eq!(probe.compute_gflops, 0.0);
+            assert_eq!(probe.bandwidth_gbps, 0.0);
+        }
     }
 }

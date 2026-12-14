@@ -1,0 +1,134 @@
+// "Report a problem" form shared by the System sheet and the in-game Overlay sub-sheet (#339).
+// The screenshot is opt-in and off by default; the raw preview shows exactly what would be sent.
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { BoxonButton, ButtonKind } from "../kit/button.slint";
+import { TextField } from "../kit/text_field.slint";
+import { SettingRow, SettingKind } from "../kit/setting_row.slint";
+import { Scroller } from "scroller.slint";
+
+export component ReportForm inherits Scroller {
+    in-out property <string> text;
+    in property <bool> attach: false;
+    in property <string> preview;
+    in property <string> prefix: "report";
+    callback attach-toggled();
+    callback quick-tag(string);
+    callback send();
+    callback save-file();
+    callback github();
+
+    VerticalLayout {
+        alignment: start;
+        spacing: Scale.u * 3;
+
+        Text {
+            text: "What happened?";
+            color: Surface.ink;
+            font-size: Scale.t-row;
+            font-weight: Scale.w-row;
+        }
+
+        HorizontalLayout {
+            spacing: Scale.seam;
+            BoxonButton {
+                label: "Crash";
+                kind: ButtonKind.quiet;
+                min-width: Scale.u * 14;
+                node-id: root.prefix + ".tag.crash";
+                active: root.active;
+                clicked => { root.quick-tag("crash"); }
+            }
+            BoxonButton {
+                label: "Visual";
+                kind: ButtonKind.quiet;
+                min-width: Scale.u * 14;
+                node-id: root.prefix + ".tag.visual";
+                active: root.active;
+                clicked => { root.quick-tag("visual"); }
+            }
+            BoxonButton {
+                label: "Stutter";
+                kind: ButtonKind.quiet;
+                min-width: Scale.u * 14;
+                node-id: root.prefix + ".tag.perf";
+                active: root.active;
+                clicked => { root.quick-tag("perf"); }
+            }
+            BoxonButton {
+                label: "Input";
+                kind: ButtonKind.quiet;
+                min-width: Scale.u * 14;
+                node-id: root.prefix + ".tag.input";
+                active: root.active;
+                clicked => { root.quick-tag("input"); }
+            }
+        }
+
+        TextField {
+            node-id: root.prefix + ".text";
+            placeholder: "Describe the problem in your own words";
+            multiline: true;
+            active: root.active;
+            text <=> root.text;
+        }
+
+        SettingRow {
+            node-id: root.prefix + ".attach";
+            active: root.active;
+            label: "Attach screenshot";
+            consequence: "Off by default. When on, a capture of the current frame is included.";
+            kind: SettingKind.toggle;
+            checked: root.attach;
+            toggled => { root.attach-toggled(); }
+        }
+
+        Text {
+            text: "EXACTLY WHAT WILL BE SENT";
+            color: Surface.muted;
+            font-size: Scale.t-label;
+            font-weight: Scale.w-label;
+            letter-spacing: Scale.u * 0.4;
+        }
+
+        Rectangle {
+            background: Surface.well;
+            preferred-height: raw.preferred-height + Scale.u * 6;
+            raw := Text {
+                x: Scale.u * 3;
+                y: Scale.u * 3;
+                width: parent.width - Scale.u * 6;
+                text: root.preview;
+                color: Surface.muted;
+                font-size: Scale.t-caption;
+                font-family: Scale.f-mono;
+                wrap: word-wrap;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Scale.seam;
+            BoxonButton {
+                label: "Send";
+                kind: ButtonKind.primary;
+                node-id: root.prefix + ".send";
+                active: root.active;
+                clicked => { root.send(); }
+            }
+            BoxonButton {
+                label: "Save file";
+                node-id: root.prefix + ".save-file";
+                active: root.active;
+                clicked => { root.save-file(); }
+            }
+            BoxonButton {
+                label: "GitHub issue";
+                kind: ButtonKind.quiet;
+                node-id: root.prefix + ".github";
+                active: root.active;
+                clicked => { root.github(); }
+            }
+        }
+    }
+}

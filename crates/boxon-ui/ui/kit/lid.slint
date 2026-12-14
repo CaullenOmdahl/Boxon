@@ -1,0 +1,69 @@
+// Root-level traveling amber focus Lid and the shared `Focus` registry (#339).
+// The Lid slides across the window to mark the focused control; it is hidden during pure mouse use.
+
+import { Mode } from "../tokens/mode.slint";
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { Motion } from "../tokens/motion.slint";
+
+// What a focus node does when confirmed; drives the Rust nav engine's hint bar and hold logic.
+export enum NodeKind {
+    button,
+    selector,
+    toggle,
+    hold,
+    field,
+    disabled,
+}
+
+export global Focus {
+    // Identifier of the currently focused node (written by the Rust nav engine or by pointer focus).
+    in-out property <string> current: "";
+    in-out property <bool> visible: false;
+    in-out property <length> x: 0px;
+    in-out property <length> y: 0px;
+    in-out property <length> width: 0px;
+    in-out property <length> height: 0px;
+    // Hold-to-confirm: the node being held and its 0.0 ..= 1.0 progress (600 ms).
+    in-out property <string> hold-id: "";
+    in-out property <float> hold-progress: 0.0;
+
+    // Bumped by the nav engine on every route / sheet change so live anchors re-report their rect.
+    in-out property <int> epoch: 0;
+
+    // Every `FocusAnchor` reports its window rect here; `active == false` removes the node.
+    callback report(string, length, length, length, length, NodeKind, bool);
+    // A pointer press moved focus to this node (Lid stays hidden unless keyboard nav is active).
+    callback pointer-focus(string);
+}
+
+export component Lid inherits Rectangle {
+    x: Focus.x;
+    y: Focus.y;
+    width: Focus.width;
+    height: Scale.lid;
+    opacity: Focus.visible && Mode.keyboard-nav ? 1.0 : 0.0;
+    background: Focus.hold-progress > 0.0 ? Surface.structure : Surface.lid-focus;
+
+    // INVARIANT (#339): Track Focus.{x,y,width} directly so scrolling or SettingRow consequence
+    // expansion never restarts/stalls Lid positioning.
+    animate opacity { duration: Motion.instant; }
+
+    // Hold-to-confirm fill (0.0 ..= 1.0 of the Lid width)
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        height: parent.height;
+        width: parent.width * Focus.hold-progress;
+        background: Surface.lid-focus;
+    }
+
+    // Machined contrast groove underneath the amber Lid (keeps primary buttons distinct from focus Lid)
+    Rectangle {
+        x: 0px;
+        y: parent.height;
+        width: parent.width;
+        height: Scale.seam;
+        background: Surface.on-signal;
+    }
+}

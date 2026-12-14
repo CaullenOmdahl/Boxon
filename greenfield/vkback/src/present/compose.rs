@@ -269,6 +269,8 @@ pub struct Push {
     pub ui_src: [f32; 4],
     /// #217: x = SDR reference white / 10000 (`hdr::SDR_REFERENCE_WHITE_NITS`; SDR white in the absolute working space and the PQ output);
     /// zero for an SDR frame (unused there).
+    /// #339: y = `overlay_dim` (`0.0` = off, `0.60` = keep `0.40` game brightness in SDR, `0.75` = keep `0.25` in HDR);
+    /// z = `overlay_max_y` (`0.0` = off, else `ui_nits / 10000.0` in absolute linear BT.2020 space).
     pub hdr: [f32; 4],
 }
 const _: () = assert!(std::mem::size_of::<Push>() == 112);
@@ -346,6 +348,15 @@ impl Frame {
     }
 
     pub fn push(&self) -> Push {
+        self.push_with_overlay(0.0, 0.0)
+    }
+
+    /// Builds [`Push`] with optional external-overlay scene dimming (`overlay_dim` in `p.hdr.y`)
+    /// and HDR highlight roll-off ceiling (`overlay_max_y` in `p.hdr.z`) (#339).
+    ///
+    /// INVARIANT (#217, #339): when `overlay_dim <= 0.0`, `p.hdr` is bit-identical to
+    /// `[paper_white, 0.0, 0.0, 0.0]` (or `[0.0; 4]` for SDR), leaving normal frames unchanged.
+    pub fn push_with_overlay(&self, overlay_dim: f32, overlay_max_y: f32) -> Push {
         let (scene_dst, scene_src) = self
             .scene
             .desc
@@ -357,6 +368,21 @@ impl Frame {
             }
             None => ([0.0; 4], [0.0; 4], [0, 0]),
         };
+        let paper_white = if self.hdr() {
+            crate::hdr::SDR_REFERENCE_WHITE_NITS / crate::hdr::PQ_MAX_NITS
+        } else {
+            0.0
+        };
+        let dim = if overlay_dim.is_finite() && overlay_dim > 0.0 {
+            overlay_dim.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let max_y = if dim > 0.0 && overlay_max_y.is_finite() && overlay_max_y > 0.0 {
+            overlay_max_y
+        } else {
+            0.0
+        };
         Push {
             src: [self.scene.w as i32, self.scene.h as i32],
             dst: [self.out.0 as i32, self.out.1 as i32],
@@ -367,16 +393,7 @@ impl Frame {
             scene_src,
             ui_dst,
             ui_src,
-            hdr: if self.hdr() {
-                [
-                    crate::hdr::SDR_REFERENCE_WHITE_NITS / crate::hdr::PQ_MAX_NITS,
-                    0.0,
-                    0.0,
-                    0.0,
-                ]
-            } else {
-                [0.0; 4]
-            },
+            hdr: [paper_white, dim, max_y, 0.0],
         }
     }
 
@@ -386,10 +403,17 @@ impl Frame {
     /// an HDR scene, which only the shader converts); with the `scale` filter a shrink or an allowed
     /// enlargement does too, with `blit` the plain blit takes those.
     pub fn needs_compute(&self, fsr_on: bool) -> bool {
+        self.needs_compute_with_overlay(fsr_on, 0.0)
+    }
+
+    /// Like [`Frame::needs_compute`], also requiring the compute compositor whenever external
+    /// overlay dimming (`overlay_dim > 0.0`) is active (#339).
+    pub fn needs_compute_with_overlay(&self, fsr_on: bool, overlay_dim: f32) -> bool {
         let (w, h, (bw, bh)) = (self.scene.w, self.scene.h, self.out);
         let shrink = bw < w || bh < h;
         let enlarge = bw > w || bh > h;
-        self.hdr()
+        (overlay_dim.is_finite() && overlay_dim > 0.0)
+            || self.hdr()
             || self.ui.is_some()
             || self.sharpen > 0.0
             || self.scene.desc.has_rects()
@@ -422,3 +446,58 @@ pub fn sdr_from_absolute(rgb: [f32; 3]) -> [f32; 3] {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_dim_and_hdr_rolloff_push_constants_preserve_invariants() {
+        let sdr = Frame {
+            scene: PlaneIn {
+                w: 1920,
+                h: 1080,
+                enc: Encoding::SrgbValues,
+                desc: PlaneDesc::default(),
+            },
+            ui: None,
+            out: (1920, 1080),
+            filter: PresentFilter::Scale,
+            sharpen: 0.0,
+            pq_out: false,
+        };
+        // INVARIANT (#217): overlay_dim == 0.0 keeps SDR push constants identically zero.
+        assert_eq!(sdr.push_with_overlay(0.0, 0.025).hdr, [0.0; 4]);
+        assert!(!sdr.needs_compute_with_overlay(false, 0.0));
+
+        // Open overlay in SDR forces compute path and packs dim in hdr.y.
+        assert!(sdr.needs_compute_with_overlay(false, 0.60));
+        let p_sdr = sdr.push_with_overlay(0.60, 0.0203);
+        assert_eq!(p_sdr.hdr[0], 0.0);
+        assert!((p_sdr.hdr[1] - 0.60).abs() < 1e-6);
+        assert!((p_sdr.hdr[2] - 0.0203).abs() < 1e-6);
+        assert_eq!(p_sdr.hdr[3], 0.0);
+
+        // HDR10 scene packs paper white in hdr.x, dim in hdr.y, and max_y in hdr.z.
+        let hdr = Frame {
+            scene: PlaneIn {
+                w: 3840,
+                h: 2160,
+                enc: Encoding::Pq,
+                desc: PlaneDesc::default(),
+            },
+            ui: None,
+            out: (3840, 2160),
+            filter: PresentFilter::Scale,
+            sharpen: 0.0,
+            pq_out: true,
+        };
+        let pw = crate::hdr::SDR_REFERENCE_WHITE_NITS / crate::hdr::PQ_MAX_NITS;
+        assert_eq!(hdr.push_with_overlay(0.0, 0.025).hdr, [pw, 0.0, 0.0, 0.0]);
+        let p_hdr = hdr.push_with_overlay(0.75, 0.025);
+        assert_eq!(p_hdr.hdr[0], pw);
+        assert!((p_hdr.hdr[1] - 0.75).abs() < 1e-6);
+        assert!((p_hdr.hdr[2] - 0.025).abs() < 1e-6);
+        assert_eq!(p_hdr.hdr[3], 0.0);
+    }
+}

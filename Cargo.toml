@@ -29,7 +29,7 @@ exclude = ["tests/fixtures"]
 [workspace.package]
 version = "0.13.2"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "GPL-3.0-or-later"
 publish = false
 
@@ -43,6 +43,7 @@ boxon-gpu-vk = { path = "crates/boxon-gpu-vk" }
 boxon-formats = { path = "crates/boxon-formats" }
 boxon-pipeline = { path = "crates/boxon-pipeline" }
 boxon-game = { path = "crates/boxon-game" }
+boxon-ui = { path = "crates/boxon-ui" }
 
 # External crates
 anyhow = "1.0.104"
@@ -65,6 +66,7 @@ tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
 rusqlite = { version = "0.43", features = ["bundled"] }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "fast"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

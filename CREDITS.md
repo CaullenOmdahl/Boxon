@@ -77,7 +77,7 @@ Thank you to the maintainers and contributors of the broader Linux gaming, Vulka
   >    misrepresented as being the original software.
   > 3. This notice may not be removed or altered from any source distribution.
 
-- **Rust & Desktop Libraries:** `ash`, `tauri`, `rusqlite`, `opus-pure` (`BSD-3-Clause`), `miniz_oxide`, `object`, `windows` / `windows-sys`, `serde` / `toml`, and `cargo-xwin`.
+- **Rust & Desktop Libraries:** `ash`, `slint` (`GPL-3.0-only`), `ed25519-dalek`, `arboard`, `rusqlite`, `opus-pure` (`BSD-3-Clause`), `miniz_oxide`, `object`, `windows` / `windows-sys`, `serde` / `toml`, and `cargo-xwin`.
 
 ---
 
