@@ -153,6 +153,15 @@ pub(crate) fn is_fullscreen_hotkey(message: u32, wparam: usize, lparam: isize) -
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_overlay_swallowed_key_msg(message: u32) -> bool {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_CHAR: u32 = 0x0102;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSCHAR: u32 = 0x0106;
+    matches!(message, WM_KEYDOWN | WM_CHAR | WM_SYSKEYDOWN | WM_SYSCHAR)
+}
+
 // The registry is code-only, so the "Missing" outcome can be checked on any
 // host; host pass-through itself needs Windows.
 #[cfg(test)]
@@ -260,5 +269,11 @@ mod tests {
         assert!(!is_fullscreen_hotkey(WM_SYSKEYDOWN, VK_RETURN, 0));
         assert!(is_fullscreen_hotkey(WM_KEYDOWN, VK_F11, 0));
         assert!(!is_fullscreen_hotkey(WM_KEYDOWN, VK_F11, 1 << 30));
+
+        assert!(is_overlay_swallowed_key_msg(WM_KEYDOWN));
+        assert!(is_overlay_swallowed_key_msg(0x0102)); // WM_CHAR
+        assert!(is_overlay_swallowed_key_msg(WM_SYSKEYDOWN));
+        assert!(is_overlay_swallowed_key_msg(0x0106)); // WM_SYSCHAR
+        assert!(!is_overlay_swallowed_key_msg(0x0101)); // WM_KEYUP passes through
     }
 }
