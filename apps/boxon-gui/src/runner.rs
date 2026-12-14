@@ -620,15 +620,79 @@ fn resolve_wine_prefix_path() -> PathBuf {
     PathBuf::from("/tmp/boxon-wine-prefix")
 }
 
+/// Standard Linux Vulkan ICD search directories checked by [`auto_radv_icd_env_from_host`].
+#[cfg(target_os = "linux")]
+const LINUX_VULKAN_ICD_DIRS: &[&str] = &[
+    "/usr/share/vulkan/icd.d",
+    "/usr/local/share/vulkan/icd.d",
+    "/etc/vulkan/icd.d",
+];
+
+/// Selects Mesa RADV automatically when both RADV (`radeon_icd.x86_64.json`) and AMDVLK
+/// (`amd_icd64.json`) are installed on Linux and the user did not explicitly set
+/// `VK_DRIVER_FILES` or `VK_ICD_FILENAMES`.
+///
+/// INVARIANT (#372): When both `amdvlk` and Mesa RADV are present, Vulkan loader enumeration can
+/// pick `amdvlk` and crash or misrender. Pinning both `VK_DRIVER_FILES` (Vulkan loader 1.3.204+)
+/// and `VK_ICD_FILENAMES` (older loaders) to RADV fixes this zero-config while strictly preserving
+/// any explicit user override and staying a no-op on RADV-only or non-AMD hosts.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn auto_radv_icd_env(
+    existing_driver_files: Option<&str>,
+    existing_icd_filenames: Option<&str>,
+    search_dirs: &[&Path],
+) -> Option<Vec<(String, String)>> {
+    if existing_driver_files.is_some_and(|v| !v.trim().is_empty())
+        || existing_icd_filenames.is_some_and(|v| !v.trim().is_empty())
+    {
+        return None;
+    }
+    let radv = search_dirs
+        .iter()
+        .map(|d| d.join("radeon_icd.x86_64.json"))
+        .find(|p| p.is_file())?;
+    let has_amdvlk = search_dirs
+        .iter()
+        .any(|d| d.join("amd_icd64.json").is_file());
+    if !has_amdvlk {
+        return None;
+    }
+    let radv_str = radv.display().to_string();
+    Some(vec![
+        ("VK_DRIVER_FILES".to_owned(), radv_str.clone()),
+        ("VK_ICD_FILENAMES".to_owned(), radv_str),
+    ])
+}
+
+/// Host wrapper for [`auto_radv_icd_env`] reading `VK_DRIVER_FILES` / `VK_ICD_FILENAMES` from the
+/// current process environment and checking standard Linux ICD directories.
+#[cfg(target_os = "linux")]
+fn auto_radv_icd_env_from_host() -> Vec<(String, String)> {
+    let dirs: Vec<&Path> = LINUX_VULKAN_ICD_DIRS.iter().map(Path::new).collect();
+    auto_radv_icd_env(
+        std::env::var("VK_DRIVER_FILES").ok().as_deref(),
+        std::env::var("VK_ICD_FILENAMES").ok().as_deref(),
+        &dirs,
+    )
+    .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn auto_radv_icd_env_from_host() -> Vec<(String, String)> {
+    Vec::new()
+}
+
 /// The Wine/Proton half of the run environment: the compat/prefix paths, ProtonFixes and Wayland
-/// guards, `WINEDLLPATH`, the vkback bridge (`BOXON_VKBACK`, `BOXON_UMEM_SO`) and the input
-/// library. Empty without a runner (a native Windows host). One function for the launch plan and
-/// for [`query_gpu_report`], so a probe loads exactly what a launch loads (Rule 10).
+/// guards, `WINEDLLPATH`, the vkback bridge (`BOXON_VKBACK`, `BOXON_UMEM_SO`), automatic RADV ICD
+/// selection when AMDVLK is co-installed (`#372`), and the input library. Empty without a runner
+/// (a native Windows host). One function for the launch plan and for [`query_gpu_report`], so a
+/// probe loads exactly what a launch loads (Rule 10).
 fn wine_runtime_env(runtime: &RuntimePaths) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = Vec::new();
     let Some(ref runner) = runtime.runner_bin else {
         return env;
     };
+    env.extend(auto_radv_icd_env_from_host());
     if is_proton_runner(runner) {
         if let Some(ref compat_data) = runtime.compat_data_path {
             env.push((
@@ -1768,6 +1832,7 @@ impl LaunchPlan {
 
         let (warm_cmd, warm_env) = if use_vk_store {
             let mut w_env = base_env;
+            w_env.extend(auto_radv_icd_env_from_host());
             if !cfg.cache_dir.is_empty() {
                 w_env.push(("BOXON_CACHE_DIR".to_owned(), cfg.cache_dir.clone()));
             }
@@ -4103,5 +4168,38 @@ INVALID_LINE
             &eff_rel,
         );
         assert_eq!(env_val(&plan_rel.env, "VKB_UPSCALER").as_deref(), Some("bilinear"));
+    }
+
+    #[test]
+    fn auto_radv_icd_selects_radv_only_when_amdvlk_coexists_and_preserves_overrides_372() {
+        let dir1 = tempfile::tempdir().expect("dir1");
+        let dir2 = tempfile::tempdir().expect("dir2");
+        let dirs = [dir1.path(), dir2.path()];
+
+        // Neither ICD present -> no-op.
+        assert!(auto_radv_icd_env(None, None, &dirs).is_none());
+
+        // RADV-only -> no-op (no conflict with AMDVLK).
+        let radv = dir1.path().join("radeon_icd.x86_64.json");
+        std::fs::write(&radv, "{}").expect("write radv");
+        assert!(auto_radv_icd_env(None, None, &dirs).is_none());
+
+        // RADV + AMDVLK (even across separate search dirs) -> pin both VK_DRIVER_FILES and VK_ICD_FILENAMES to RADV.
+        let amdvlk = dir2.path().join("amd_icd64.json");
+        std::fs::write(&amdvlk, "{}").expect("write amdvlk");
+        let env = auto_radv_icd_env(None, None, &dirs).expect("should select radv");
+        let radv_str = radv.display().to_string();
+        assert_eq!(
+            env.iter().find(|(k, _)| k == "VK_DRIVER_FILES").map(|(_, v)| v.as_str()),
+            Some(radv_str.as_str())
+        );
+        assert_eq!(
+            env.iter().find(|(k, _)| k == "VK_ICD_FILENAMES").map(|(_, v)| v.as_str()),
+            Some(radv_str.as_str())
+        );
+
+        // Explicit user overrides must be preserved untouched.
+        assert!(auto_radv_icd_env(Some("/custom/icd.json"), None, &dirs).is_none());
+        assert!(auto_radv_icd_env(None, Some("/custom/icd.json"), &dirs).is_none());
     }
 }

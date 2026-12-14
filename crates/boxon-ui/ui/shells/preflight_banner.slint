@@ -1,0 +1,68 @@
+// Library preflight banner: plain-English host environment warnings and faults (#372).
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { NotchedPlate } from "../kit/notched_plate.slint";
+import { Badge, BadgeTone } from "../kit/badge.slint";
+import { BoxonButton, ButtonKind } from "../kit/button.slint";
+import { StatusTone } from "../model/types.slint";
+import { AppState } from "../model/state.slint";
+
+export component PreflightBanner inherits Rectangle {
+    in property <bool> active: true;
+
+    preferred-height: lay.preferred-height;
+    min-height: lay.min-height;
+    background: transparent;
+
+    NotchedPlate {
+        width: 100%;
+        height: 100%;
+        fill: Surface.raised;
+    }
+
+    lay := HorizontalLayout {
+        padding: Scale.u * 3;
+        spacing: Scale.u * 3;
+
+        Badge {
+            y: (parent.height - self.height) / 2;
+            text: AppState.preflight-tag;
+            tone: AppState.preflight-tone == StatusTone.fault ? BadgeTone.silver : BadgeTone.slate;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: Scale.u * 0.5;
+            Text {
+                text: AppState.preflight-title;
+                color: AppState.preflight-tone == StatusTone.fault ? Surface.fault : Surface.ink;
+                font-size: Scale.t-body;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            Text {
+                visible: AppState.preflight-detail != "";
+                text: AppState.preflight-detail;
+                color: Surface.muted;
+                font-size: Scale.t-caption;
+                wrap: word-wrap;
+            }
+        }
+
+        if AppState.preflight-copy-label != "": BoxonButton {
+            label: AppState.preflight-copy-label;
+            node-id: "preflight.copy-fix";
+            active: root.active;
+            clicked => { AppState.activate("preflight.copy-fix"); }
+        }
+        BoxonButton {
+            label: "Dismiss";
+            kind: ButtonKind.quiet;
+            node-id: "preflight.dismiss";
+            active: root.active;
+            clicked => { AppState.activate("preflight.dismiss"); }
+        }
+    }
+}

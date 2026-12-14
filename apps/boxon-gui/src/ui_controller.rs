@@ -218,6 +218,67 @@ struct PendingSync {
     tune: bool,
     system: bool,
     updates_banner: bool,
+    preflight_banner: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PreflightBannerData {
+    id: String,
+    tone: StatusTone,
+    tag: &'static str,
+    title: &'static str,
+    detail: String,
+    copy_label: Option<&'static str>,
+    copy_cmd: Option<&'static str>,
+}
+
+/// Picks the highest-priority host preflight warning or fault to surface on the Library view (#372).
+///
+/// Priority order:
+/// 1. Unsupported GPU / missing Vulkan 1.3 driver (`id == "graphics"` and `!ok`).
+/// 2. Missing Linux X11/XWayland display (`id == "x11_display"` and `!ok`).
+/// 3. Low Linux `vm.max_map_count` (`id == "vm_max_map_count"` and `!ok`) with a one-click
+///    copyable `sysctl` fix command.
+fn select_preflight_banner(
+    hw: &gpu::HardwareReport,
+    dismissed_id: Option<&str>,
+) -> Option<PreflightBannerData> {
+    let candidate = if let Some(c) = hw.checks.iter().find(|c| c.id == "graphics" && !c.ok) {
+        PreflightBannerData {
+            id: c.id.clone(),
+            tone: StatusTone::Fault,
+            tag: "GPU / DRIVER",
+            title: "Graphics adapter not ready",
+            detail: c.why.clone(),
+            copy_label: None,
+            copy_cmd: None,
+        }
+    } else if let Some(c) = hw.checks.iter().find(|c| c.id == "x11_display" && !c.ok) {
+        PreflightBannerData {
+            id: c.id.clone(),
+            tone: StatusTone::Fault,
+            tag: "XWAYLAND",
+            title: "X11 / XWayland display required",
+            detail: c.why.clone(),
+            copy_label: None,
+            copy_cmd: None,
+        }
+    } else {
+        let c = hw.checks.iter().find(|c| c.id == "vm_max_map_count" && !c.ok)?;
+        PreflightBannerData {
+            id: c.id.clone(),
+            tone: StatusTone::Info,
+            tag: "MEMORY MAP",
+            title: "Low Linux vm.max_map_count",
+            detail: c.why.clone(),
+            copy_label: Some("Copy fix command"),
+            copy_cmd: Some(gpu::VM_MAX_MAP_COUNT_FIX_CMD),
+        }
+    };
+    if dismissed_id == Some(candidate.id.as_str()) {
+        return None;
+    }
+    Some(candidate)
 }
 
 struct ControllerState {
@@ -243,6 +304,7 @@ struct ControllerState {
     hw_refresh_gen: u64,
     report_sending: bool,
     picker_busy: bool,
+    preflight_dismissed_id: Option<String>,
     // INVARIANT (#384): Keep a single `arboard::Clipboard` alive for the controller's lifetime so
     // X11/Wayland clipboard selection ownership persists after copying without a clipboard manager.
     clipboard: Option<arboard::Clipboard>,
@@ -342,6 +404,7 @@ impl GuiController {
             hw_refresh_gen: 0,
             report_sending: false,
             picker_busy: false,
+            preflight_dismissed_id: None,
             clipboard: None,
             #[cfg(test)]
             library_sync_count: std::cell::Cell::new(0),
@@ -760,6 +823,9 @@ impl ControllerState {
             if sync.updates_banner {
                 self.sync_updates_banner(&app);
             }
+            if sync.preflight_banner {
+                self.sync_preflight_banner(&app);
+            }
         }
     }
 
@@ -967,6 +1033,7 @@ impl ControllerState {
                 if generation == self.hw_refresh_gen {
                     sync.system = true;
                     sync.tune = true;
+                    sync.preflight_banner = true;
                 }
             }
             UiMsg::LibraryRescanned { result, silent } => {
@@ -1221,6 +1288,7 @@ impl ControllerState {
     fn sync_all(&self, app: &BoxonApp) {
         self.sync_mode(app);
         self.sync_library(app);
+        self.sync_preflight_banner(app);
         self.sync_updates_banner(app);
         self.sync_tune(app);
         self.sync_system(app);
@@ -1381,6 +1449,27 @@ impl ControllerState {
             })
             .collect();
         s.set_library_titles(ModelRc::new(VecModel::from(titles)));
+    }
+
+    fn sync_preflight_banner(&self, app: &BoxonApp) {
+        let hw = self
+            .core
+            .hardware
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let s = app.global::<AppState>();
+        if let Some(banner) = select_preflight_banner(&hw, self.preflight_dismissed_id.as_deref()) {
+            s.set_preflight_visible(true);
+            s.set_preflight_tone(banner.tone);
+            s.set_preflight_tag(SharedString::from(banner.tag));
+            s.set_preflight_title(SharedString::from(banner.title));
+            s.set_preflight_detail(SharedString::from(banner.detail.as_str()));
+            s.set_preflight_copy_label(SharedString::from(banner.copy_label.unwrap_or("")));
+        } else {
+            s.set_preflight_visible(false);
+            s.set_preflight_copy_label(SharedString::default());
+        }
     }
 
     fn sync_updates_banner(&self, app: &BoxonApp) {
@@ -3173,6 +3262,11 @@ impl ControllerState {
             return;
         }
 
+        if let Some(rest) = id.strip_prefix("preflight.") {
+            self.handle_preflight_banner_activate(&app, rest);
+            return;
+        }
+
         if id.starts_with("saves.") || id.starts_with("import.") {
             self.handle_saves_or_import_activate(&app, id);
             return;
@@ -3530,6 +3624,35 @@ impl ControllerState {
                     .unwrap_or_else(|e| e.into_inner()) = None;
                 app.global::<AppState>()
                     .set_autotune_suggestion(SharedString::default());
+                self.binding.invalidate();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_preflight_banner_activate(&mut self, app: &BoxonApp, action: &str) {
+        let hw = self
+            .core
+            .hardware
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let active = select_preflight_banner(&hw, self.preflight_dismissed_id.as_deref());
+        match action {
+            "copy-fix" => {
+                if let Some(cmd) = active.and_then(|b| b.copy_cmd) {
+                    if self.headless_test_mode {
+                        self.show_toast(app, &format!("Copied fix command: {cmd}"), None);
+                    } else {
+                        self.copy_text_to_clipboard(app, cmd, "sysctl fix command");
+                    }
+                }
+            }
+            "dismiss" => {
+                if let Some(banner) = active {
+                    self.preflight_dismissed_id = Some(banner.id);
+                }
+                self.sync_preflight_banner(app);
                 self.binding.invalidate();
             }
             _ => {}
@@ -5588,5 +5711,84 @@ mod tests {
             "failed update-install spawn must show an error toast, got: {}",
             s.get_toast_message()
         );
+    }
+
+    #[test]
+    fn preflight_banner_surfaces_gpu_xwayland_and_vm_max_map_count_with_copy_and_dismiss_372() {
+        boxon_ui::overlay_host::install_headless_platform();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(AppCore::new_with_dirs(tmp.path().to_path_buf(), true));
+        let app = BoxonApp::new().expect("BoxonApp");
+        let ctrl = GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+        let s = app.global::<AppState>();
+
+        // 1. Low vm.max_map_count warning shows copyable sysctl fix command and can be dismissed.
+        *core.hardware.lock().unwrap() = gpu::HardwareReport {
+            gpus: Vec::new(),
+            selected_gpu: None,
+            checks: vec![
+                gpu::vm_max_map_count_check_from_value(Some(65_530)).expect("vm check"),
+            ],
+            hdr10: None,
+        };
+        ctrl.inner.borrow().sync_preflight_banner(&app);
+        assert!(s.get_preflight_visible());
+        assert_eq!(s.get_preflight_tag().as_str(), "MEMORY MAP");
+        assert_eq!(s.get_preflight_copy_label().as_str(), "Copy fix command");
+        assert!(s.get_preflight_detail().as_str().contains("65530"));
+
+        ctrl.inner
+            .borrow_mut()
+            .handle_preflight_banner_activate(&app, "copy-fix");
+        assert!(
+            s.get_toast_message()
+                .as_str()
+                .contains(gpu::VM_MAX_MAP_COUNT_FIX_CMD),
+            "copy-fix must surface the sysctl command, got: {}",
+            s.get_toast_message()
+        );
+
+        ctrl.inner
+            .borrow_mut()
+            .handle_preflight_banner_activate(&app, "dismiss");
+        assert!(!s.get_preflight_visible());
+
+        // 2. Missing XWayland DISPLAY overrides dismissed vm_max_map_count as a fault.
+        *core.hardware.lock().unwrap() = gpu::HardwareReport {
+            gpus: Vec::new(),
+            selected_gpu: None,
+            checks: vec![
+                gpu::x11_display_check_from_env(None, true).expect("x11 check"),
+                gpu::vm_max_map_count_check_from_value(Some(65_530)).expect("vm check"),
+            ],
+            hdr10: None,
+        };
+        ctrl.inner.borrow().sync_preflight_banner(&app);
+        assert!(s.get_preflight_visible());
+        assert_eq!(s.get_preflight_tone(), StatusTone::Fault);
+        assert_eq!(s.get_preflight_tag().as_str(), "XWAYLAND");
+        assert!(s.get_preflight_detail().as_str().contains("XWayland"));
+
+        // 3. Unsupported GPU / driver fault takes top priority over XWayland and vm.max_map_count.
+        *core.hardware.lock().unwrap() = gpu::HardwareReport {
+            gpus: Vec::new(),
+            selected_gpu: None,
+            checks: vec![
+                gpu::SetupHealthCheck {
+                    id: "graphics".to_owned(),
+                    label: "Graphics adapter".to_owned(),
+                    ok: false,
+                    why: "No graphics card can run Boxon: Demo GPU lacks 64-lane subgroups".to_owned(),
+                    steps: Vec::new(),
+                },
+                gpu::x11_display_check_from_env(None, true).expect("x11 check"),
+            ],
+            hdr10: None,
+        };
+        ctrl.inner.borrow().sync_preflight_banner(&app);
+        assert!(s.get_preflight_visible());
+        assert_eq!(s.get_preflight_tone(), StatusTone::Fault);
+        assert_eq!(s.get_preflight_tag().as_str(), "GPU / DRIVER");
+        assert!(s.get_preflight_detail().as_str().contains("64-lane subgroups"));
     }
 }
