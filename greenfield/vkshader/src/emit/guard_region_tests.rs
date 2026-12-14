@@ -1,9 +1,9 @@
 //! Differential unit tests for structured guarded-region coalescing
 //! (`emit/lower/guard_region.rs`, `bitcode::opt::REGIONS` / `REGIONS_T4`, #228).
 //!
-//! Compiles synthetic GFX10 compute shaders across `DEFAULT (319)`,
-//! `DEFAULT | REGIONS (2367)`, `DEFAULT | FORWARD | REGIONS (3391)`, and
-//! `DEFAULT | REGIONS | REGIONS_T4 (6463)`, verifies SSA dominance on every
+//! Compiles synthetic GFX10 compute shaders across `BASELINE_NO_REGIONS (319)`,
+//! `DEFAULT (2367)`, `DEFAULT | FORWARD (3391)`, and
+//! `DEFAULT | REGIONS_T4 (6463)`, verifies SSA dominance on every
 //! emitted DXIL [`Module`], and executes a lockstep multi-lane DXIL interpreter
 //! over 64 lane/mask input patterns to prove bit-exact equivalence.
 
@@ -22,12 +22,16 @@ use crate::{gfx10, io, resource, spill, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
-/// All four `BOXON_SHADER_OPT` arms verified by differential equivalence.
+/// Un-coalesced baseline (`319`, `DEFAULT` without `REGIONS`).
+const BASELINE_NO_REGIONS: u32 = DEFAULT & !REGIONS;
+
+/// All four `BOXON_SHADER_OPT` arms verified by differential equivalence:
+/// `[319, 2367, 3391, 6463]`.
 const ARMS: [u32; 4] = [
+    BASELINE_NO_REGIONS,
     DEFAULT,
-    DEFAULT | REGIONS,
-    DEFAULT | FORWARD | REGIONS,
-    DEFAULT | REGIONS | REGIONS_T4,
+    DEFAULT | FORWARD,
+    DEFAULT | REGIONS_T4,
 ];
 
 // ---- GFX10 instruction encoding helpers (checked against `gfx10::decode`) ----
@@ -856,7 +860,7 @@ fn assert_64_mask_equivalence(
             let got = eval_compute_module(&arm.module, lanes, &ud, init_mem);
             assert_eq!(
                 got, expected,
-                "arm {} (opt={}) diverged from DEFAULT(319) on mask={mask:#08b}",
+                "arm {} (opt={}) diverged from BASELINE_NO_REGIONS(319) on mask={mask:#08b}",
                 idx, ARMS[idx]
             );
         }

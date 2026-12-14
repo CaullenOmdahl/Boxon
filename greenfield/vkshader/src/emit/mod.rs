@@ -301,7 +301,7 @@ pub fn builder_bounds() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `BOXON_SHADER_OPT`:
-/// - unset: every pass but 64 below (319).
+/// - unset: every pass but 64 below (2367).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -309,22 +309,21 @@ pub fn builder_bounds() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `383` is every pass with it).
+///   (not on unless asked: `2431` is every pass with it).
 ///   128 the experimental extra passes (`bitcode::opt::EXTRA`; not on
 ///   unless asked).
 ///   256 a lane condition built from its AND or OR parts, oldest first, so
-///   guards under one condition share its mask (`63`: every pass but this
-///   and 64).
+///   guards under one condition share its mask (`63`: every pass but this,
+///   64, and 2048).
 ///   1024 a guarded write's new value read straight by the instructions whose
 ///   results only count under the same guard, so one select per register
 ///   is left of a stretch under a narrowed EXEC (`bitcode::opt::FORWARD`,
-///   #228; not on unless asked: `1343` is the default set with it).
+///   #228; not on unless asked: `3391` is the default set with it).
 ///   2048 structured `if (guard)` region coalescing for compute shaders
-///   (`bitcode::opt::REGIONS`, #228; not on unless asked: `2367` is the
-///   default set with it).
+///   (`bitcode::opt::REGIONS`, #228; `319`: default set without `2048`).
 ///   4096 lowers the pure-VALU region threshold from 6 to 4 when 2048 is set
 ///   (`bitcode::opt::REGIONS_T4`, #228; not on unless asked: `6463` is the
-///   default set with both).
+///   default set with it).
 ///
 /// Part of the translation: the shader cache keys on it (`boxon-gpu-vk`'s
 /// does).
@@ -456,14 +455,13 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    // INVARIANT (#165, #261, #228): `EXTRA`, `FORWARD`, `REGIONS`, and
-    // `REGIONS_T4` are outside `ALL` and `DEFAULT`, but a value that asks for
-    // their bits gets them.
+    // INVARIANT (#165, #261, #228): `EXTRA`, `FORWARD`, and `REGIONS_T4` are
+    // outside `ALL` and `DEFAULT` (`ALL` now includes `REGIONS`), but a value
+    // that asks for their bits gets them.
     parsed.map_or(bitcode::opt::DEFAULT, |n| {
         n & (bitcode::opt::ALL
             | bitcode::opt::EXTRA
             | bitcode::opt::FORWARD
-            | bitcode::opt::REGIONS
             | bitcode::opt::REGIONS_T4)
     })
 }
@@ -1387,29 +1385,28 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(usual, 319, "every pass but the wide loads");
+        assert_eq!(usual, 2367, "every pass but the wide loads");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("383")), all);
+        assert_eq!(parse_shader_opt(Some("2431")), all);
         // INVARIANT (#165, #261): `EXTRA` is reachable only when its bit is asked.
         let extra = super::bitcode::opt::EXTRA;
         assert_eq!(usual & extra, 0);
-        assert_eq!(parse_shader_opt(Some("447")), usual | extra);
-        // INVARIANT (#228): `FORWARD`, `REGIONS`, and `REGIONS_T4` are
-        // reachable only when their bits are asked.
+        assert_eq!(parse_shader_opt(Some("2495")), usual | extra);
+        // INVARIANT (#228): `REGIONS` is part of `ALL`/`DEFAULT` (`319` opts out);
+        // `FORWARD` and `REGIONS_T4` remain reachable only when their bits are asked.
         let forward = super::bitcode::opt::FORWARD;
         let regions = super::bitcode::opt::REGIONS;
         let regions_t4 = super::bitcode::opt::REGIONS_T4;
-        assert_eq!((usual | all | extra) & (forward | regions | regions_t4), 0);
-        assert_eq!(parse_shader_opt(Some("1343")), usual | forward);
-        assert_eq!(parse_shader_opt(Some("2367")), usual | regions);
-        assert_eq!(parse_shader_opt(Some("3391")), usual | forward | regions);
-        assert_eq!(parse_shader_opt(Some("6463")), usual | regions | regions_t4);
+        assert_eq!(parse_shader_opt(Some("319")), usual & !regions);
+        assert_eq!((usual | all | extra) & (forward | regions_t4), 0);
+        assert_eq!(parse_shader_opt(Some("3391")), usual | forward);
+        assert_eq!(parse_shader_opt(Some("6463")), usual | regions_t4);
         assert_eq!(
             parse_shader_opt(Some("0xffffffff")),
-            all | extra | forward | regions | regions_t4
+            all | extra | forward | regions_t4
         );
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

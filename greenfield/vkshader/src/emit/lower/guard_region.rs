@@ -2,12 +2,12 @@
 //!
 //! Baseline lowering has no `EXEC` register, so every guarded VGPR write emits
 //! `select(guard, new, old)` (`Tag::Guard`) and every guarded memory/image/LDS
-//! access opens its own `begin_guarded`/`end_guarded` diamond. When
-//! `BOXON_SHADER_OPT` sets [`super::bitcode::opt::REGIONS`] (`2048`), this
-//! module scans compute shader IR blocks for maximal contiguous stretches of
-//! guarded vector instructions sharing an outer guard `G` (including nested
-//! sub-guards `g2` with `implies_ro(g2, G)`) and lowers each qualifying stretch
-//! as one `head -> then -> join` diamond:
+//! access opens its own `begin_guarded`/`end_guarded` diamond. Default-on via
+//! [`super::bitcode::opt::REGIONS`] (`2048`, in `DEFAULT = 2367`; `319` opts
+//! out), this module scans compute shader IR blocks for maximal contiguous
+//! stretches of guarded vector instructions sharing an outer guard `G`
+//! (including nested sub-guards `g2` with `implies_ro(g2, G)`) and lowers each
+//! qualifying stretch as one `head -> then -> join` diamond:
 //!
 //! - **I1 (Hard splitters):** `s_barrier`, `Exp`, `Ds` under `split_lds`,
 //!   whole-wave sections (`self.sections`, inclusive `s..=sec.end`), waterfall
@@ -397,7 +397,7 @@ pub(in super::super) fn scalar_inst_reads(
 
 impl<'a> Lower<'a> {
     /// Pre-scans compute IR blocks for qualifying [`GuardRegion`]s when
-    /// `BOXON_SHADER_OPT` sets [`super::bitcode::opt::REGIONS`].
+    /// [`super::bitcode::opt::REGIONS`] is enabled (default-on; `319` opts out).
     ///
     /// Preconditions: `self.find_sections()` has already run (`I1`).
     pub(super) fn find_guard_regions(&mut self, lifted_loops: &HashMap<usize, rayquery::LiftedLoop>) {
