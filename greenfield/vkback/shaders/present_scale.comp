@@ -256,13 +256,6 @@ void main() {
             vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
             r.rgb = clamp(r.rgb + (p.sharpen * 0.65) * sqrt(amp) * (r.rgb - avg), 0.0, 1.0);
         }
-        // Sheet dim and HDR highlight roll-off while the external menu is open (#339).
-        if (p.hdr.y > 0.0) {
-            if (p.hdr.z > 0.0 && absolute_space()) {
-                r.rgb = r.rgb * p.hdr.z / max(r.rgb, vec3(p.hdr.z));
-            }
-            r.rgb *= (1.0 - p.hdr.y);
-        }
     }
     if ((p.flags & F_COMPOSITE) != 0u) {
         vec2 ud = p.ui_dst.zw - p.ui_dst.xy;
@@ -291,6 +284,14 @@ void main() {
             r.rgb = ov.rgb + r.rgb * (1.0 - a);
         }
         r.a = 1.0;
+    }
+    // INVARIANT (#399): Sheet dim and HDR highlight roll-off run after the title UI-plane
+    // composite so the title's HUD and subtitles dim alongside the scene while Quick Menu is open.
+    if (p.hdr.y > 0.0) {
+        if (p.hdr.z > 0.0 && absolute_space()) {
+            r.rgb = r.rgb * p.hdr.z / max(r.rgb, vec3(p.hdr.z));
+        }
+        r.rgb *= (1.0 - p.hdr.y);
     }
     imageStore(dst, o, encode_output(r));
 }

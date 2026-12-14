@@ -382,8 +382,8 @@ pub fn count_left(req: &std::path::Path) -> Option<u32> {
 
 impl Presenter {
     /// Records the picture into swapchain image `dst` (left in TRANSFER_DST_OPTIMAL): the title's
-    /// frame letterboxed (and into the held copy), or the held copy with the compile line over it.
-    unsafe fn compose(&mut self, d: &Dev, cb: vk::CommandBuffer, idx: usize, dst: vk::Image, what: &Source) -> Result<(), String> {
+    /// frame letterboxed (and into the held copy), or the held copy before `draw_overlays`.
+    unsafe fn compose(&mut self, d: &Dev, cb: vk::CommandBuffer, dst: vk::Image, what: &Source) -> Result<(), String> {
         let range = color_range();
         let to_dst = vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::empty())
@@ -402,7 +402,7 @@ impl Presenter {
         let (ew, eh) = (self.extent.width, self.extent.height);
         unsafe {
             match *what {
-                Source::Title { src, src_opt, w, h, fmt, over, over_opt, planes, line } => {
+                Source::Title { src, src_opt, w, h, fmt, over, over_opt, planes, line: _ } => {
                     let (ox, oy, bw, bh) = present_rect(ew, eh, w, h, ultrawide_on());
                     // The compositor model (compose.rs, #216): a shrink (with the `scale` filter),
                     // an upscaler enlargement, a UI plane, plane rectangles, or RCAS goes through the
@@ -561,11 +561,8 @@ impl Presenter {
                     if let Some(sc) = self.scale.as_mut() {
                         sc.stamp_end(cb);
                     }
-                    // The compile line (pipewait `LINGER`), corner Mini-HUD, and F10 config overlay;
-                    // the held copy above stays clean.
-                    self.draw_overlays(d, cb, idx, dst, line)?;
                 }
-                Source::Overlay { text, done, total } => {
+                Source::Overlay { .. } => {
                     d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[held_b], &[], &[to_dst]);
                     match self.held.filter(|_| self.held_full) {
                         Some((held, _)) => {
@@ -577,7 +574,6 @@ impl Presenter {
                         }
                         None => d.dev.cmd_clear_color_image(cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &black, &[range]),
                     }
-                    self.draw_overlays(d, cb, idx, dst, Some((text, done, total)))?;
                 }
             }
         }
@@ -1010,22 +1006,24 @@ impl Presenter {
             let record_res: Result<(Option<shot::Taken>, std::time::Instant, bool), ShowError> = (|| {
                 d.dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(|e| Failed(e.to_string()))?;
                 d.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| Failed(e.to_string()))?;
-                self.panel = self.slots.slots[slot_idx].panel.take();
-                self.ext_menu_panel = self.slots.slots[slot_idx].ext_menu_panel.take();
-                self.ext_menu_uploaded_seq = self.slots.slots[slot_idx].ext_menu_uploaded_seq;
-                self.ext_menu_uploaded_extent = self.slots.slots[slot_idx].ext_menu_uploaded_extent;
                 self.scale = self.slots.slots[slot_idx].scale.take();
-                let compose_res = self.compose(d, cb, idx as usize, dst, &what);
-                self.slots.slots[slot_idx].panel = self.panel.take();
-                self.slots.slots[slot_idx].ext_menu_panel = self.ext_menu_panel.take();
-                self.slots.slots[slot_idx].ext_menu_uploaded_seq = self.ext_menu_uploaded_seq;
-                self.slots.slots[slot_idx].ext_menu_uploaded_extent = self.ext_menu_uploaded_extent;
+                let compose_res = self.compose(d, cb, dst, &what);
                 self.slots.slots[slot_idx].scale = self.scale.take();
                 compose_res?;
                 let scale_used = matches!(what, Source::Title { .. }) && self.slots.slots[slot_idx].scale.is_some();
                 // Screenshots (shot.rs): this frame's copies ride in its own submission; timed for the shot's line.
                 let t_shot = std::time::Instant::now();
                 let taken = self.take_shot(d, (src, w, h, fmt), log);
+                let unlend_taken = |t: Option<shot::Taken>| {
+                    if let Some(t) = t {
+                        if let Some(b) = &t.buf {
+                            b.unlend();
+                        }
+                        if let Some(s) = &t.src {
+                            s.buf.unlend();
+                        }
+                    }
+                };
                 if let Some(sd) = taken.as_ref().and_then(|t| t.src.as_ref()) {
                     let region = vk::BufferImageCopy::default()
                         .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
@@ -1040,8 +1038,60 @@ impl Presenter {
                         d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
                     }
                 }
+                // INVARIANT (#399): Mark / Quick Menu report screenshots (`Out::Png` without `Out::Ppm`)
+                // copy the composed game frame before `draw_overlays` blends the Quick Menu panel so
+                // diagnostic screenshots contain no menu pixels, while `VKB_LIVE_SHOT` (`Out::Ppm`)
+                // still captures the final presented image including overlays.
+                let pre_overlay_shot = taken.as_ref().is_some_and(|t| should_capture_before_overlays(&t.outs));
+                if pre_overlay_shot && let Some(b) = taken.as_ref().and_then(|t| t.buf.as_ref()) {
+                    let to_src = vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .image(dst)
+                        .subresource_range(range);
+                    d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_src]);
+                    let region = vk::BufferImageCopy::default()
+                        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                        .image_extent(vk::Extent3D { width: self.extent.width, height: self.extent.height, depth: 1 });
+                    d.dev.cmd_copy_image_to_buffer(cb, dst, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, b.buf.buf, &[region]);
+                    let to_dst = vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .image(dst)
+                        .subresource_range(range);
+                    d.dev.cmd_pipeline_barrier(
+                        cb,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[to_dst],
+                    );
+                }
+                let overlay_line = match what {
+                    Source::Title { line, .. } => line,
+                    Source::Overlay { text, done, total } => Some((text, done, total)),
+                };
+                self.panel = self.slots.slots[slot_idx].panel.take();
+                self.ext_menu_panel = self.slots.slots[slot_idx].ext_menu_panel.take();
+                self.ext_menu_uploaded_seq = self.slots.slots[slot_idx].ext_menu_uploaded_seq;
+                self.ext_menu_uploaded_extent = self.slots.slots[slot_idx].ext_menu_uploaded_extent;
+                let overlay_res = self.draw_overlays(d, cb, idx as usize, dst, overlay_line);
+                self.slots.slots[slot_idx].panel = self.panel.take();
+                self.slots.slots[slot_idx].ext_menu_panel = self.ext_menu_panel.take();
+                self.slots.slots[slot_idx].ext_menu_uploaded_seq = self.ext_menu_uploaded_seq;
+                self.slots.slots[slot_idx].ext_menu_uploaded_extent = self.ext_menu_uploaded_extent;
+                if let Err(e) = overlay_res {
+                    unlend_taken(taken);
+                    return Err(Failed(e));
+                }
                 let mut last = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-                if let Some(b) = taken.as_ref().and_then(|t| t.buf.as_ref()) {
+                if !pre_overlay_shot && let Some(b) = taken.as_ref().and_then(|t| t.buf.as_ref()) {
                     let to_src = vk::ImageMemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                         .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
@@ -1071,14 +1121,7 @@ impl Presenter {
                     .subresource_range(range);
                 d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &[to_present]);
                 if let Err(e) = d.dev.end_command_buffer(cb) {
-                    if let Some(t) = taken {
-                        if let Some(b) = &t.buf {
-                            b.unlend();
-                        }
-                        if let Some(s) = &t.src {
-                            s.buf.unlend();
-                        }
-                    }
+                    unlend_taken(taken);
                     return Err(Failed(e.to_string()));
                 }
                 Ok((taken, t_shot, scale_used))
@@ -1128,6 +1171,13 @@ impl Presenter {
         }
         Ok(())
     }
+}
+
+/// Returns `true` when this frame's screenshot readback is exclusively a mark / Quick Menu report
+/// capture (`Out::Png`) and must be copied from `dst` before `draw_overlays` blends the menu (#399).
+fn should_capture_before_overlays(outs: &[shot::Out]) -> bool {
+    outs.iter().any(|o| matches!(o, shot::Out::Png { .. }))
+        && !outs.iter().any(|o| matches!(o, shot::Out::Ppm { .. }))
 }
 
 #[cfg(test)]
@@ -1330,5 +1380,15 @@ mod tests {
         assert_eq!(drained, vec![3, 4, 5]);
         assert!(ring.slots.iter().all(|s| !s.in_flight));
         assert_eq!(ring.acquire_slot(), Some(0));
+    }
+
+    #[test]
+    fn report_mark_captures_before_overlays_while_live_shot_captures_after_399() {
+        let mk_png = || shot::Out::Png { n: 1, path: std::path::PathBuf::from("shot-mark1.png") };
+        let mk_ppm = || shot::Out::Ppm { k: 1, path: std::path::PathBuf::from("shot-1.ppm"), last: true };
+        assert!(should_capture_before_overlays(&[mk_png()]));
+        assert!(!should_capture_before_overlays(&[mk_ppm()]));
+        assert!(!should_capture_before_overlays(&[mk_png(), mk_ppm()]));
+        assert!(!should_capture_before_overlays(&[]));
     }
 }

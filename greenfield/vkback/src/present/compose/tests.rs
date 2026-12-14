@@ -246,6 +246,17 @@ fn reference(p: &Push, scene: &Img, ui: Option<&Img>) -> Img {
                 }
                 r[3] = 1.0;
             }
+            // INVARIANT (#399): Sheet dim and HDR highlight roll-off run after the UI composite.
+            if p.hdr[1] > 0.0 {
+                if p.hdr[2] > 0.0 && absolute {
+                    for v in &mut r[..3] {
+                        *v = *v * p.hdr[2] / v.max(p.hdr[2]);
+                    }
+                }
+                for v in &mut r[..3] {
+                    *v *= 1.0 - p.hdr[1];
+                }
+            }
             // encode_output: the one transfer-function site.
             let t = (p.flags >> flags::OUT_TRANSFER_SHIFT) & 3;
             if t == Transfer::Pq as u32 {
@@ -772,10 +783,11 @@ fn shader_pass_order_is_rcas_then_ui_then_one_encode() {
     let main = &SHADER[SHADER.find("void main()").unwrap()..];
     let rcas = main.find("if (p.sharpen > 0.0)").unwrap();
     let ui = main.find("if ((p.flags & F_COMPOSITE) != 0u)").unwrap();
+    let dim = main.find("if (p.hdr.y > 0.0)").unwrap();
     let store = main.find("imageStore(dst, o, encode_output(r));").unwrap();
     assert!(
-        rcas < ui && ui < store,
-        "RCAS, then the UI, then the encode"
+        rcas < ui && ui < dim && dim < store,
+        "RCAS, then the UI, then overlay dim/roll-off (#399), then the encode"
     );
     let sharpen_block = &main[rcas..ui];
     assert!(
@@ -1117,4 +1129,39 @@ fn a_pass_through_scene_composites_the_ui_unencoded() {
     // An encoding (sRGB) output still decodes the UI.
     let h = frame((2, 2), Some((2, 2, AlphaMode::Premultiplied)), (2, 2), 0.0);
     assert_ne!(h.flags() & flags::DECODE_UI, 0);
+}
+
+/// INVARIANT (#399): With Quick Menu dimming active (`overlay_dim > 0.0`), both the title's scene
+/// and its composited UI plane (HUD/subtitles) are dimmed before output encoding.
+#[test]
+fn overlay_dim_applies_to_ui_plane_in_sdr_399() {
+    let f = frame((2, 2), Some((2, 2, AlphaMode::Opaque)), (2, 2), 0.0);
+    let scene = Img::fill(2, 2, [0.2, 0.2, 0.2, 1.0]);
+    let ui = Img::fill(2, 2, [1.0, 1.0, 1.0, 1.0]);
+    let undimmed = reference(&f.push_with_overlay(0.0, 0.0), &scene, Some(&ui)).at(0, 0)[0];
+    let dimmed = reference(&f.push_with_overlay(0.60, 0.0), &scene, Some(&ui)).at(0, 0)[0];
+    assert!(close(undimmed, 1.0, 1e-5), "undimmed white UI: {undimmed}");
+    assert!(
+        close(dimmed, encode(0.40), 1e-5),
+        "dimmed white UI must encode 0.40 linear, got {dimmed}"
+    );
+}
+
+/// INVARIANT (#399): In HDR10 (`absolute_space()`), Quick Menu highlight roll-off (`overlay_max_y`)
+/// and dimming (`overlay_dim`) apply after the title's UI plane is composited.
+#[test]
+fn overlay_dim_and_hdr_rolloff_apply_to_ui_plane_in_hdr_399() {
+    let f = frame_hdr(Encoding::Pq, true, true);
+    let scene = Img::fill(4, 4, [0.0, 0.0, 0.0, 1.0]);
+    // Opaque white SDR UI joins absolute BT.2020 at paper white (~203 nits = 0.0203).
+    let ui = Img::fill(4, 4, [1.0, 1.0, 1.0, 1.0]);
+    let max_y = 100.0 / crate::hdr::PQ_MAX_NITS;
+    let dim = 0.75;
+    let out = reference(&f.push_with_overlay(dim, max_y), &scene, Some(&ui)).at(0, 0)[0];
+    let expected_lin = max_y * (1.0 - dim);
+    assert!(
+        close(out, crate::hdr::pq::oetf(expected_lin), 1e-4),
+        "HDR UI plane must roll off to {max_y} and dim by {dim}: expected {}, got {out}",
+        crate::hdr::pq::oetf(expected_lin)
+    );
 }
