@@ -1426,10 +1426,11 @@ impl LaunchPlan {
         if let Some(profile) = cfg.locked_profile() {
             base_env.push(("BOXON_PROFILE_MODE".to_owned(), profile.to_owned()));
         }
-        // #215: the title's 2x2 quad sample masks (a locked Series S/X profile always has them on).
+        // #215: the title's 2x2 quad sample masks (a locked Series S/X profile and PortWatch
+        // always have them on).
         base_env.push((
             "VKB_QUAD_SAMPLE_FADES".to_owned(),
-            if cfg.quad_sample_fades { "on" } else { "off" }.to_owned(),
+            if is_pw || cfg.quad_sample_fades { "on" } else { "off" }.to_owned(),
         ));
         if is_pw {
             if cfg.upscaler.eq_ignore_ascii_case("fsr") {
@@ -1463,7 +1464,9 @@ impl LaunchPlan {
         }
 
         let mut env = base_env.clone();
-        if !cfg.present_mode.is_empty() {
+        if is_pw {
+            env.push(("VKB_PRESENT_MODE".to_owned(), "immediate".to_owned()));
+        } else if !cfg.present_mode.is_empty() {
             env.push(("VKB_PRESENT_MODE".to_owned(), cfg.present_mode.clone()));
         }
         if !cfg.shader_overlay && !is_diag {
@@ -1657,13 +1660,26 @@ impl LaunchPlan {
             if !cfg.gpu_selector.is_empty() {
                 vk_env.push(("BOXON_GPU".to_owned(), cfg.gpu_selector.clone()));
             }
+            // INVARIANT (#320): `vk-store` runs as a native host binary, so `BOXON_CACHE_DIR` and
+            // `BOXON_DATA_DIR` must keep native host paths (never the Wine `Z:\...` paths in `env`).
+            if !cfg.cache_dir.is_empty() {
+                vk_env.push(("BOXON_CACHE_DIR".to_owned(), cfg.cache_dir.clone()));
+            }
+            if !cfg.data_dir.is_empty() {
+                vk_env.push(("BOXON_DATA_DIR".to_owned(), cfg.data_dir.clone()));
+            }
             for (key, val) in &env {
                 let keep = key.starts_with("BOXON_")
                     || matches!(
                         key.as_str(),
                         "VKB_HW_RT" | "VKB_SHADER_STORE" | "VKB_TRANSLATE_DIR" | "VKB_DXIL_PROBE"
                     );
-                if keep && key != "BOXON_BACKEND" && key != "BOXON_GPU" {
+                if keep
+                    && !matches!(
+                        key.as_str(),
+                        "BOXON_BACKEND" | "BOXON_GPU" | "BOXON_CACHE_DIR" | "BOXON_DATA_DIR"
+                    )
+                {
                     vk_env.push((key.clone(), val.clone()));
                 }
             }
@@ -3785,6 +3801,59 @@ INVALID_LINE
         match st {
             LaunchStatus::Failed(msg) => assert!(msg.contains("renderer did not start"), "{msg}"),
             other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pipeline_steps_keep_native_host_cache_and_data_paths_under_wine() {
+        let env_val = |env: &[(String, String)], key: &str| -> Option<String> {
+            env.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        };
+        let rt = RuntimePaths {
+            boxon_bin: PathBuf::from("/opt/boxon/boxon.exe"),
+            runner_bin: Some(PathBuf::from("/usr/bin/wine")),
+            host_boxon_bin: None,
+            vk_store_bin: Some(PathBuf::from("/opt/boxon/vk-store")),
+            umem_so: Some(PathBuf::from("/opt/boxon/libvkback_unix.so")),
+            compat_data_path: None,
+            compat_client_path: None,
+        };
+        let global = crate::config::GlobalConfig {
+            cache_dir: "/var/tmp/boxon-cache".to_owned(),
+            data_dir: "/var/tmp/boxon-data".to_owned(),
+            ..crate::config::GlobalConfig::default()
+        };
+        let eff = EffectiveConfig::resolve(&global, None);
+        let plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/games/demo/game.exe"),
+            Some(Path::new("/games/demo/shaders")),
+            &eff,
+        );
+        // Wine launch env translates paths to Z:\...
+        assert_eq!(
+            env_val(&plan.env, "BOXON_CACHE_DIR").as_deref(),
+            Some("Z:\\var\\tmp\\boxon-cache")
+        );
+        assert_eq!(
+            env_val(&plan.env, "BOXON_DATA_DIR").as_deref(),
+            Some("Z:\\var\\tmp\\boxon-data")
+        );
+        // Native Linux vk-store steps MUST receive native host paths (never Z:\...).
+        assert!(!plan.pipeline_steps.is_empty());
+        for step in &plan.pipeline_steps {
+            assert_eq!(
+                env_val(&step.env, "BOXON_CACHE_DIR").as_deref(),
+                Some("/var/tmp/boxon-cache"),
+                "step {} leaked Wine path",
+                step.label
+            );
+            assert_eq!(
+                env_val(&step.env, "BOXON_DATA_DIR").as_deref(),
+                Some("/var/tmp/boxon-data"),
+                "step {} leaked Wine path",
+                step.label
+            );
         }
     }
 }
