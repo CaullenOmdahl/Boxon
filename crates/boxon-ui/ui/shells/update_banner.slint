@@ -2,7 +2,7 @@
 
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
-import { NotchedPlate } from "../kit/notched_plate.slint";
+import { Panel } from "../kit/panel.slint";
 import { Badge, BadgeTone } from "../kit/badge.slint";
 import { BoxonButton, ButtonKind } from "../kit/button.slint";
 import { SheetKind } from "../model/types.slint";
@@ -15,10 +15,9 @@ export component UpdateBanner inherits Rectangle {
     min-height: lay.min-height;
     background: transparent;
 
-    NotchedPlate {
+    Panel {
         width: 100%;
         height: 100%;
-        fill: Surface.raised;
     }
 
     lay := HorizontalLayout {

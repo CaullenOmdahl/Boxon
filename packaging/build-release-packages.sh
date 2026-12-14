@@ -45,6 +45,8 @@ mkdir -p "$TAR_STAGE/bin" "$TAR_STAGE/lib/boxon"
 cp -a "$STAGE_DIR/usr/bin/." "$TAR_STAGE/bin/"
 cp -a "$STAGE_DIR/usr/lib/boxon/." "$TAR_STAGE/lib/boxon/"
 cp -a "$STAGE_DIR/usr/share/licenses/boxon/LICENSE" "$TAR_STAGE/LICENSE"
+# #405: the OFL licences of the brand typefaces compiled into boxon-gui.
+cp -a "$STAGE_DIR/usr/share/licenses/boxon/fonts" "$TAR_STAGE/font-licenses"
 # #296: the bundled SDL3's zlib licence (lib/boxon/libSDL3.so.0 came with lib/boxon above).
 SDL3_LICENSE="$STAGE_DIR/usr/share/licenses/boxon/SDL3-LICENSE.txt"
 if [[ -f "$STAGE_DIR/usr/lib/boxon/libSDL3.so.0" && -f "$SDL3_LICENSE" ]]; then
@@ -146,6 +148,9 @@ if [[ -f "$STAGE_DIR/windows/boxon-windows-x86_64.exe" ]]; then
 fi
 if [[ -f "$STAGE_DIR/windows/boxon-gui-windows-x86_64.exe" ]]; then
   cp -a "$STAGE_DIR/windows/boxon-gui-windows-x86_64.exe" "$OUT_DIR/"
+  # #405: the bare Windows GUI download carries the brand typefaces compiled in; their OFL 1.1
+  # licences go out beside it as one text asset.
+  cat "$STAGE_DIR"/usr/share/licenses/boxon/fonts/*-OFL.txt > "$OUT_DIR/boxon-gui-font-licenses.txt"
 fi
 
 # 5. Checksums manifest

@@ -1,7 +1,16 @@
-// In-game Quick Menu: a solid right-edge panel rendered offscreen and composited over the game (#339).
+// In-game Quick Menu (#339, #405): a solid right-edge panel rendered offscreen and composited over the game.
 // The window is exactly the panel (40% of the screen), so `Sheet` fills it; the game itself is dimmed by
 // the vkback present pass using `Surface.game-dim`, which is why no scrim is drawn here.
 
+// INVARIANT (#405): the brand faces are compiled in, so every host (and the headless overlay
+// renderer) draws Pit wall type without relying on installed fonts. Licences: ../fonts/*-OFL.txt.
+import "../fonts/Inter-Medium.ttf";
+import "../fonts/Inter-SemiBold.ttf";
+import "../fonts/Inter-Bold.ttf";
+import "../fonts/BarlowCondensed-Bold.ttf";
+import "../fonts/BarlowCondensed-ExtraBold.ttf";
+import "../fonts/JetBrainsMono-SemiBold.ttf";
+import "../fonts/JetBrainsMono-Bold.ttf";
 import { Mode } from "../tokens/mode.slint";
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
@@ -10,7 +19,7 @@ import { HoldButton } from "../kit/hold_button.slint";
 import { Sheet } from "../kit/sheet.slint";
 import { SaveCard } from "../kit/save_card.slint";
 import { HintBar } from "../kit/hint_bar.slint";
-import { Lid, Focus } from "../kit/lid.slint";
+import { FocusRing, Focus } from "../kit/focus.slint";
 import { OverlayState } from "../model/state.slint";
 import { StatusTone } from "../model/types.slint";
 import { Scroller } from "scroller.slint";
@@ -83,13 +92,14 @@ export component OverlayWindow inherits Window {
                         visible: OverlayState.saves.length > 0;
                         text: "QUICK SAVES";
                         color: Surface.muted;
-                        font-size: Scale.t-label;
-                        font-weight: Scale.w-label;
-                        letter-spacing: Scale.u * 0.4;
+                        font-family: Scale.f-display;
+                        font-size: Scale.t-section;
+                        font-weight: Scale.w-display;
+                        letter-spacing: Scale.track-section;
                     }
 
                     VerticalLayout {
-                        spacing: Scale.seam;
+                        spacing: Scale.gap;
                         for s in OverlayState.saves: SaveCard {
                             node-prefix: "overlay";
                             card-id: s.id;
@@ -116,7 +126,8 @@ export component OverlayWindow inherits Window {
 
             if OverlayState.status != "": Rectangle {
                 background: Surface.well;
-                border-width: Scale.seam;
+                border-width: Scale.hair;
+                border-radius: 4px;
                 border-color: OverlayState.status-tone == StatusTone.fault
                     ? Surface.fault
                     : (OverlayState.status-tone == StatusTone.ok ? Surface.ok : Surface.edge);
@@ -150,7 +161,7 @@ export component OverlayWindow inherits Window {
             }
 
             HorizontalLayout {
-                spacing: Scale.seam;
+                spacing: Scale.gap;
                 BoxonButton {
                     label: "Resume";
                     kind: ButtonKind.primary;
@@ -196,6 +207,6 @@ export component OverlayWindow inherits Window {
             }
         }
 
-        Lid {}
+        FocusRing {}
     }
 }

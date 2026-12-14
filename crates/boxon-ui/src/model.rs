@@ -1,6 +1,6 @@
 //! Default row models for the Tune, System and Overlay surfaces (#339).
 //!
-//! Ownership: these builders define the *shape* of every settings row the Machined Case UI renders
+//! Ownership: these builders define the *shape* of every settings row the Pit wall UI renders
 //! (ids, labels, consequence lines, disabled reasons). `boxon-gui` calls them, overwrites values from
 //! its live config, and republishes through `AppState` / `OverlayState`. Row ids are the contract for
 //! `AppState.activate(id)` / `step(id, delta)` / `hold-confirmed(id)`.

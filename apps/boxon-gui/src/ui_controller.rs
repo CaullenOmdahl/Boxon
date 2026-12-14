@@ -2220,7 +2220,7 @@ impl ControllerState {
                     .map(|d| format!("Boxon {} ({})\n\n{}", d.latest_version, d.channel.as_str(), d.release_notes))
                     .unwrap_or_else(|| {
                         format!(
-                            "Boxon v{CURRENT_VERSION}\n\nMachined Case native Slint shell, measured Vulkan auto-tune, portable .boxon-preset.toml presets, dated save backups, and HDR-aware in-game Quick Menu."
+                            "Boxon v{CURRENT_VERSION}\n\nNative Slint shell in the Pit wall design, measured Vulkan auto-tune, portable .boxon-preset.toml presets, dated save backups, and HDR-aware in-game Quick Menu."
                         )
                     });
                 s.set_sheet_body(SharedString::from(notes));
@@ -5024,7 +5024,7 @@ mod tests {
         assert!(mode.get_gamepad_nav(), "Leanback starts with gamepad_nav on");
         assert!(
             mode.get_keyboard_nav(),
-            "Leanback starts with visible amber Lid"
+            "Leanback starts with the focus ring visible"
         );
 
         let s = app.global::<AppState>();

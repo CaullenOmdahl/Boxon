@@ -1,4 +1,4 @@
-// Surface, elevation, and HDR/SDR overlay compositing tokens (#339).
+// Semantic Pit wall colour tokens and HDR/SDR overlay compositing values (#339, #405).
 
 import { Mode } from "mode.slint";
 import { Palette } from "palette.slint";
@@ -14,16 +14,26 @@ export global Surface {
     // Secondary controls, the selected shell tab and toasts (brand token `control-fill`, #405).
     out property <color> raised: Mode.dark ? Palette.control-fill-dark : Palette.control-fill-light;
     out property <color> edge: Mode.dark ? Palette.line-dark : Palette.line-light;
+    // Borders of controls (3:1+ against panel and well).
+    out property <color> line-control: Mode.dark ? Palette.line-control-dark : Palette.line-control-light;
     out property <color> ink: Mode.dark ? Palette.ink-dark : Palette.ink-light;
     out property <color> muted: Mode.dark ? Palette.ink-muted-dark : Palette.ink-muted-light;
 
+    // Amber marks the one primary action of a view (and the mark's top face). Never a status.
     out property <color> signal: Palette.signal-dark;
+    // Amber as text (darkens in light theme to stay 4.5:1).
+    out property <color> signal-text: Mode.dark ? Palette.signal-text-dark : Palette.signal-text-light;
+    // Scarlet is only ever the X in the BOXON wordmark.
+    out property <color> brand-x: Mode.dark ? Palette.brand-x-dark : Palette.brand-x-light;
+    out property <color> scrim: Mode.dark ? Palette.scrim-dark : Palette.scrim-light;
     out property <color> on-signal: Palette.on-signal-dark;
     // Dark ink for text on solid silver / status fills (never amber).
     out property <color> on-solid: Palette.ground-dark;
-    out property <color> lid-focus: Mode.dark ? Palette.focus-dark : Palette.focus-light;
-    out property <color> lid-selected: Mode.dark ? Palette.mark-face-left-dark : Palette.mark-face-left-light;
-    out property <color> structure: Mode.dark ? Palette.mark-face-right-dark : Palette.mark-face-right-light;
+    // The focus ring, the same for pointer-free keyboard and controller navigation.
+    out property <color> focus: Mode.dark ? Palette.focus-dark : Palette.focus-light;
+    // The mark's two side faces (splash, Guide glyph).
+    out property <color> mark-left: Mode.dark ? Palette.mark-face-left-dark : Palette.mark-face-left-light;
+    out property <color> mark-right: Mode.dark ? Palette.mark-face-right-dark : Palette.mark-face-right-light;
     out property <color> ok: Mode.dark ? Palette.status-ok-dark : Palette.status-ok-light;
     out property <color> fault: Mode.dark ? Palette.status-fault-dark : Palette.status-fault-light;
 

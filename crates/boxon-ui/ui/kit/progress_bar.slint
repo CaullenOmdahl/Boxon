@@ -1,4 +1,5 @@
-// Flat determinate progress bar in a well, filled with the neutral selected silver (never amber) (#339).
+// ProgressBar (#339, #405): determinate work in a `well` track with a `line` border, filled with
+// `ink` (progress is not a verdict, so never amber or a status colour).
 
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
@@ -7,15 +8,17 @@ import { Motion } from "../tokens/motion.slint";
 export component ProgressBar inherits Rectangle {
     in property <float> value: 0.0;
 
-    height: Scale.u * 2;
+    height: Scale.progress + 2 * Scale.hair;
     background: Surface.well;
+    border-width: Scale.hair;
+    border-color: Surface.edge;
 
     Rectangle {
-        x: 0px;
-        y: 0px;
-        height: 100%;
-        width: parent.width * Math.clamp(root.value, 0.0, 1.0);
-        background: Surface.lid-selected;
+        x: Scale.hair;
+        y: Scale.hair;
+        height: Scale.progress;
+        width: (parent.width - 2 * Scale.hair) * Math.clamp(root.value, 0.0, 1.0);
+        background: Surface.ink;
         animate width { duration: Motion.move; }
     }
 }

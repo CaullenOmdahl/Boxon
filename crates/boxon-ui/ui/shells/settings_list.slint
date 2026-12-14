@@ -1,4 +1,5 @@
-// Renders `SettingItem` / `SettingSection` models as stacked SettingRows (shared by Tune, System, sheets, Overlay) (#339).
+// Renders `SettingItem` / `SettingSection` models as SettingRows in one bordered list panel, with
+// display-face section headers (shared by Tune, System, sheets and the Overlay) (#339, #405).
 
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
@@ -6,16 +7,24 @@ import { SettingRow, SettingKind } from "../kit/setting_row.slint";
 import { BoxonButton, ButtonKind } from "../kit/button.slint";
 import { SettingItem, SettingSection } from "../model/types.slint";
 
-export component SettingItemList inherits VerticalLayout {
+export component SettingItemList inherits Rectangle {
     in property <[SettingItem]> items;
     in property <bool> active: true;
     callback step(string, int);
     callback activate(string);
     callback hold-confirmed(string);
 
-    spacing: Scale.seam;
+    visible: root.items.length > 0;
+    preferred-height: rows.preferred-height + 2 * Scale.hair;
+    min-height: rows.min-height + 2 * Scale.hair;
+    background: Surface.plate;
+    border-width: Scale.hair;
+    border-color: Surface.edge;
 
-    for item in root.items: SettingRow {
+    rows := VerticalLayout {
+      padding: Scale.hair;
+      for item[i] in root.items: SettingRow {
+        divider: i + 1 < root.items.length;
         node-id: item.id;
         active: root.active;
         label: item.label;
@@ -33,6 +42,7 @@ export component SettingItemList inherits VerticalLayout {
         toggled => { root.activate(item.id); }
         pressed => { root.activate(item.id); }
         held => { root.hold-confirmed(item.id); }
+      }
     }
 }
 
@@ -44,10 +54,10 @@ export component SettingsList inherits VerticalLayout {
     callback hold-confirmed(string);
     callback toggle-section(string);
 
-    spacing: Scale.u * 4;
+    spacing: Scale.u * 6;
 
     for section in root.sections: VerticalLayout {
-        spacing: Scale.seam;
+        spacing: Scale.gap;
 
         // Section header; collapsible sections act as a focusable disclosure control.
         Rectangle {
@@ -55,13 +65,14 @@ export component SettingsList inherits VerticalLayout {
             background: transparent;
 
             HorizontalLayout {
-                spacing: Scale.u * 3;
+                spacing: Scale.gap;
                 Text {
-                    text: section.title;
+                    text: section.title.to-uppercase();
                     color: Surface.muted;
-                    font-size: Scale.t-label;
-                    font-weight: Scale.w-label;
-                    letter-spacing: Scale.u * 0.4;
+                    font-family: Scale.f-display;
+                    font-size: Scale.t-section;
+                    font-weight: Scale.w-display;
+                    letter-spacing: Scale.track-section;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                 }

@@ -90,6 +90,19 @@ contents:
     dst: "/usr/share/licenses/boxon/LICENSE"
     file_info:
       mode: 0644
+  # #405: OFL 1.1 licences of the brand typefaces compiled into boxon-gui.
+  - src: "${STAGE_DIR}/usr/share/licenses/boxon/fonts/BarlowCondensed-OFL.txt"
+    dst: "/usr/share/licenses/boxon/fonts/BarlowCondensed-OFL.txt"
+    file_info:
+      mode: 0644
+  - src: "${STAGE_DIR}/usr/share/licenses/boxon/fonts/Inter-OFL.txt"
+    dst: "/usr/share/licenses/boxon/fonts/Inter-OFL.txt"
+    file_info:
+      mode: 0644
+  - src: "${STAGE_DIR}/usr/share/licenses/boxon/fonts/JetBrainsMono-OFL.txt"
+    dst: "/usr/share/licenses/boxon/fonts/JetBrainsMono-OFL.txt"
+    file_info:
+      mode: 0644
 
 overrides:
   deb:

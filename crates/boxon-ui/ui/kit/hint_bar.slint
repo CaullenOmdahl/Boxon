@@ -1,4 +1,5 @@
-// Bottom action strip rendering (glyph, verb) pairs supplied by the Rust nav engine (#339).
+// HintBar (#339, #405): what the buttons do right now, as (glyph, verb) pairs from the Rust nav
+// engine. `hint-height`, `well` fill with a `line` top rule, right-aligned, verbs in `ink-muted`.
 
 import { Mode } from "../tokens/mode.slint";
 import { Surface } from "../tokens/surface.slint";
@@ -16,9 +17,15 @@ export component HintBar inherits Rectangle {
     // (such as 1280x800 where panel_w = 512px) so every hint fits without clipping off the right edge.
     property <bool> compact: Mode.overlay;
 
-    height: Scale.u * 9;
+    height: Scale.hint-h;
     background: Surface.well;
     clip: true;
+
+    Rectangle {
+        y: 0px;
+        height: Scale.hair;
+        background: Surface.edge;
+    }
 
     HorizontalLayout {
         padding-left: root.compact ? Scale.u * 2 : Scale.safe-x;
@@ -27,7 +34,7 @@ export component HintBar inherits Rectangle {
         alignment: end;
 
         for hint in root.hints: HorizontalLayout {
-            spacing: root.compact ? Scale.u * 1 : Scale.u * 2;
+            spacing: root.compact ? Scale.u * 1.5 : Scale.gap;
             Glyph {
                 y: (parent.height - self.height) / 2;
                 kind: hint.glyph;
@@ -35,8 +42,9 @@ export component HintBar inherits Rectangle {
             Text {
                 text: hint.verb;
                 color: Surface.muted;
+                font-family: Scale.f-ui;
                 font-size: Scale.t-caption;
-                font-weight: Scale.w-row;
+                font-weight: Scale.w-body;
                 vertical-alignment: center;
                 overflow: elide;
             }

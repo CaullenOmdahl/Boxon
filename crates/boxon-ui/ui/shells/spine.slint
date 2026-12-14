@@ -1,12 +1,15 @@
-// Top spine: BOXON wordmark (amber X), route tabs with LB / RB hints (#339). Replaces the legacy sidebar.
+// Top spine (#339, #405): the BOXON wordmark (scarlet X), route tabs with LB / RB hints. The current
+// route is an `ink` label over a bar along the bottom edge; the spine sits on `panel` with a `line` rule.
 
 import { Mode } from "../tokens/mode.slint";
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
 import { Motion } from "../tokens/motion.slint";
 import { Glyph, GlyphKind } from "../kit/glyph.slint";
-import { Focus, NodeKind } from "../kit/lid.slint";
+import { Focus, NodeKind } from "../kit/focus.slint";
 import { FocusAnchor } from "../kit/focus_anchor.slint";
+import { Mark } from "../kit/mark.slint";
+import { Wordmark } from "../kit/wordmark.slint";
 import { UiRoute } from "../model/types.slint";
 import { AppState } from "../model/state.slint";
 
@@ -17,23 +20,23 @@ component Tab inherits Rectangle {
     in property <bool> active: true;
     callback picked();
 
-    min-width: Scale.u * 26;
+    min-width: Scale.u * 24;
+    preferred-width: txt.preferred-width + Scale.u * 10;
     height: Scale.hit-min;
-    background: root.selected ? Surface.raised : (ta.has-hover ? Surface.well : transparent);
-    animate background { duration: Motion.instant; }
+    background: transparent;
 
-    // Persistent silver cap on the selected tab
     Rectangle {
-        visible: root.selected;
-        y: 0px;
+        visible: root.selected || ta.has-hover;
+        y: parent.height - self.height;
         width: parent.width;
-        height: Scale.lid;
-        background: Surface.lid-selected;
+        height: Scale.bar;
+        background: root.selected ? Surface.ink : Surface.line-control;
     }
 
-    Text {
+    txt := Text {
         text: root.label;
         color: root.selected ? Surface.ink : Surface.muted;
+        font-family: Scale.f-ui;
         font-size: Scale.t-body;
         font-weight: root.selected ? 700 : Scale.w-row;
         horizontal-alignment: center;
@@ -41,6 +44,7 @@ component Tab inherits Rectangle {
     }
 
     ta := TouchArea {
+        mouse-cursor: pointer;
         clicked => {
             Focus.current = root.node-id;
             Focus.pointer-focus(root.node-id);
@@ -59,47 +63,39 @@ export component Spine inherits Rectangle {
     in property <bool> active: true;
 
     height: Scale.hit-min + Scale.u * 6;
-    background: Mode.lean ? transparent : Surface.plate;
+    background: Mode.lean ? Surface.ground : Surface.plate;
+
+    Rectangle {
+        y: parent.height - self.height;
+        height: Scale.hair;
+        background: Surface.edge;
+    }
 
     HorizontalLayout {
         padding-left: Scale.safe-x;
         padding-right: Scale.safe-x;
         spacing: Scale.u * 8;
 
-        // Wordmark: the X is the only amber glyph outside the primary action and the Lid
-        HorizontalLayout {
+        // Lockup: the mark and the outlined BOXON wordmark (its X is the only scarlet in the UI).
+        brand := HorizontalLayout {
             alignment: start;
-            Text {
-                text: "BO";
-                color: Surface.ink;
-                font-size: Scale.t-title;
-                font-weight: 800;
-                letter-spacing: Scale.u * 0.5;
-                vertical-alignment: center;
+            spacing: Scale.u * 3;
+            width: Scale.t-wordmark * 8;
+            Mark {
+                height: Scale.t-wordmark * 1.4;
+                y: (parent.height - self.height) / 2;
             }
-            Text {
-                text: "X";
-                color: Surface.signal;
-                font-size: Scale.t-title;
-                font-weight: 800;
-                letter-spacing: Scale.u * 0.5;
-                vertical-alignment: center;
-            }
-            Text {
-                text: "ON";
-                color: Surface.ink;
-                font-size: Scale.t-title;
-                font-weight: 800;
-                letter-spacing: Scale.u * 0.5;
-                vertical-alignment: center;
+            Wordmark {
+                height: Scale.t-wordmark * 0.8;
+                y: (parent.height - self.height) / 2;
             }
         }
 
         VerticalLayout {
-            alignment: center;
+            alignment: end;
             HorizontalLayout {
                 alignment: center;
-                spacing: Scale.seam;
+                spacing: Scale.u * 2;
 
                 Glyph {
                     y: (parent.height - self.height) / 2;
@@ -133,10 +129,9 @@ export component Spine inherits Rectangle {
             }
         }
 
-        // Balances the wordmark so the tabs stay centred.
+        // Balances the lockup so the tabs stay centred.
         Rectangle {
-            horizontal-stretch: 0;
-            width: Scale.u * 20;
+            width: brand.width;
         }
     }
 }

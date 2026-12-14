@@ -44,4 +44,8 @@ package() {
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/boxon.svg"
   install -Dm644 "$BOXON_STAGE_DIR/usr/share/licenses/boxon/LICENSE" \
     "$pkgdir/usr/share/licenses/boxon/LICENSE"
+  # #405: OFL 1.1 licences of the brand typefaces compiled into boxon-gui.
+  install -dm755 "$pkgdir/usr/share/licenses/boxon/fonts"
+  install -m644 "$BOXON_STAGE_DIR"/usr/share/licenses/boxon/fonts/*-OFL.txt \
+    "$pkgdir/usr/share/licenses/boxon/fonts/"
 }

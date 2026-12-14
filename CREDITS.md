@@ -83,7 +83,11 @@ Thank you to the maintainers and contributors of the broader Linux gaming, Vulka
 
 ## 5. Brand Assets
 
-- The Boxon wordmark in `brand/logos/` is outlined from **[Barlow Condensed](https://github.com/jpt/barlow)** Bold, © 2017 The Barlow Project Authors, licensed under the SIL Open Font License 1.1. No font files are redistributed.
+- The Boxon wordmark in `brand/logos/` is outlined from **[Barlow Condensed](https://github.com/jpt/barlow)** Bold, © 2017 The Barlow Project Authors, licensed under the SIL Open Font License 1.1.
+- The app UI (`crates/boxon-ui/ui/fonts/`, #405) **redistributes three unmodified typefaces**, compiled into `boxon-gui`, each under the **SIL Open Font License 1.1**. Their licence texts ship beside them and in the release packages under `usr/share/licenses/boxon/fonts/` (`font-licenses/` in the tarball):
+  - **[Barlow Condensed](https://github.com/jpt/barlow)** Bold and ExtraBold, © 2017 The Barlow Project Authors.
+  - **[Inter](https://github.com/rsms/inter)** 4.1 Medium, SemiBold and Bold, © 2016 The Inter Project Authors.
+  - **[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)** 2.304 SemiBold and Bold, © 2020 The JetBrains Mono Project Authors.
 
 ---
 

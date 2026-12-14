@@ -1,8 +1,9 @@
-// Preset tile: notched plate with origin badge, subtitle and Apply / Export / hold-to-Delete actions (#339).
+// PresetTile (#339, #405): a Panel with the preset name, origin badge, subtitle and Apply / Export /
+// hold-to-Delete. The applied preset is `selected` (raised border and top bar).
 
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
-import { NotchedPlate } from "notched_plate.slint";
+import { Panel } from "panel.slint";
 import { Badge, BadgeTone } from "badge.slint";
 import { BoxonButton, ButtonKind } from "button.slint";
 import { HoldButton } from "hold_button.slint";
@@ -27,7 +28,7 @@ export component PresetTile inherits Rectangle {
     min-height: Scale.u * 38;
     background: transparent;
 
-    NotchedPlate {
+    Panel {
         width: 100%;
         height: 100%;
         selected: root.selected;
@@ -38,12 +39,14 @@ export component PresetTile inherits Rectangle {
         spacing: Scale.u * 2;
 
         HorizontalLayout {
-            spacing: Scale.u * 2;
+            spacing: Scale.gap;
             Text {
                 text: root.name;
                 color: Surface.ink;
+                font-family: Scale.f-ui;
                 font-size: Scale.t-row;
                 font-weight: 700;
+                vertical-alignment: center;
                 horizontal-stretch: 1;
                 overflow: elide;
             }
@@ -57,13 +60,16 @@ export component PresetTile inherits Rectangle {
         Text {
             text: root.subtitle;
             color: Surface.muted;
+            font-family: Scale.f-ui;
             font-size: Scale.t-caption;
+            font-weight: Scale.w-body;
             wrap: word-wrap;
             vertical-stretch: 1;
         }
 
         HorizontalLayout {
-            spacing: Scale.seam;
+            spacing: Scale.gap;
+            alignment: start;
             BoxonButton {
                 label: root.selected ? "Applied" : "Apply";
                 min-width: Scale.u * 16;
@@ -82,7 +88,7 @@ export component PresetTile inherits Rectangle {
             }
             if root.origin == PresetOrigin.yours: HoldButton {
                 label: "Delete";
-                min-width: Scale.u * 16;
+                // Keeps its natural width: "Hold to Delete" must never clip.
                 node-id: "preset." + root.preset-id + ".delete";
                 active: root.active;
                 held => { root.delete-preset(); }

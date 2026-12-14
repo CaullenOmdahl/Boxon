@@ -1,7 +1,30 @@
-// Inline value Selector with diamond facet pips (#339).
+// Selector (#339, #405): steps through one value of a short ordered list. `well` track with a
+// `line-control` border, arrows that disable at the ends, the value in JetBrains Mono, and bar pips
+// under it (`line-control`, current one `ink`; dropped past 12 options).
 
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
+
+// INVARIANT (#385): arrow hit targets are at least `Scale.hit-min` wide.
+component Arrow inherits TouchArea {
+    in property <string> glyph;
+    in property <bool> enabled-end: true;
+    width: Scale.hit-min;
+    mouse-cursor: self.enabled ? pointer : default;
+    Rectangle {
+        background: parent.has-hover && parent.enabled ? Surface.raised : transparent;
+        border-radius: 2px;
+    }
+    Text {
+        text: root.glyph;
+        color: root.enabled-end ? Surface.ink : Surface.muted.with-alpha(0.45);
+        font-family: Scale.f-mono;
+        font-size: Scale.t-title;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
 
 export component Selector inherits Rectangle {
     in property <string> value-label;
@@ -10,72 +33,58 @@ export component Selector inherits Rectangle {
     in property <bool> disabled: false;
     callback step(int);
 
-    min-width: Scale.u * 46;
-    height: Scale.row;
-    background: transparent;
+    // One width for every selector, so a column of rows lines up whatever the values say.
+    min-width: Scale.u * 56;
+    preferred-width: Scale.u * 72;
+    max-width: Scale.u * 72;
+    height: Scale.hit-min;
+    border-radius: 4px;
+    border-width: Scale.hair;
+    border-color: Surface.line-control;
+    background: Surface.well;
+    opacity: root.disabled ? 0.45 : 1.0;
 
     HorizontalLayout {
-        alignment: space-between;
-        spacing: Scale.u * 2;
+        padding: Scale.hair;
 
-        // INVARIANT (#385): Arrow hit targets must meet or exceed `Scale.hit-min` (28 px Desktop).
-        TouchArea {
-            width: Scale.hit-min;
+        Arrow {
+            glyph: "‹";
             enabled: !root.disabled;
+            enabled-end: root.current-index > 0;
             clicked => { root.step(-1); }
-            Text {
-                text: "‹";
-                color: root.current-index > 0 ? Surface.ink : Surface.structure;
-                font-size: Scale.t-title;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
         }
 
         VerticalLayout {
             alignment: center;
             spacing: Scale.u;
+            horizontal-stretch: 1;
 
             Text {
                 text: root.value-label;
                 color: Surface.ink;
-                font-size: Scale.t-body;
-                font-weight: 600;
+                font-family: Scale.f-mono;
+                font-size: Scale.t-num;
+                font-weight: 700;
                 horizontal-alignment: center;
+                overflow: elide;
             }
 
-            // Diamond facet pips (matching the cube mark's top face)
-            HorizontalLayout {
+            if root.count > 1 && root.count <= 12: HorizontalLayout {
                 alignment: center;
-                spacing: Scale.u * 1.25;
-                for idx in root.count: Path {
-                    width: Scale.u * 2;
-                    height: Scale.u * 1.2;
-                    fill: idx == root.current-index ? Surface.lid-selected : Surface.structure;
-                    viewbox-x: 0;
-                    viewbox-y: 0;
-                    viewbox-width: 20;
-                    viewbox-height: 12;
-                    MoveTo { x: 10; y: 0; }
-                    LineTo { x: 20; y: 6; }
-                    LineTo { x: 10; y: 12; }
-                    LineTo { x: 0; y: 6; }
-                    Close {}
+                spacing: Scale.u;
+                for idx in root.count: Rectangle {
+                    width: Scale.u * 1.5;
+                    height: Scale.hair * 2;
+                    background: idx == root.current-index ? Surface.ink : Surface.line-control;
                 }
             }
         }
 
-        TouchArea {
-            width: Scale.hit-min;
+        Arrow {
+            glyph: "›";
             enabled: !root.disabled;
+            enabled-end: root.current-index + 1 < root.count;
             clicked => { root.step(1); }
-            Text {
-                text: "›";
-                color: root.current-index + 1 < root.count ? Surface.ink : Surface.structure;
-                font-size: Scale.t-title;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
         }
     }
 }

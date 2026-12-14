@@ -33,48 +33,47 @@ export component ReportForm inherits Scroller {
             font-weight: Scale.w-row;
         }
 
-        HorizontalLayout {
-            spacing: Scale.seam;
+        // Five tags do not fit one row of a 420px sheet, so they wrap after the third (#405).
+        VerticalLayout {
+          spacing: Scale.gap;
+          HorizontalLayout {
+            spacing: Scale.gap;
+            alignment: start;
             BoxonButton {
                 label: "Crash";
-                kind: ButtonKind.quiet;
-                min-width: Scale.u * 12;
                 node-id: root.prefix + ".tag.crash";
                 active: root.active;
                 clicked => { root.quick-tag("crash"); }
             }
             BoxonButton {
                 label: "Visual";
-                kind: ButtonKind.quiet;
-                min-width: Scale.u * 12;
                 node-id: root.prefix + ".tag.visual";
                 active: root.active;
                 clicked => { root.quick-tag("visual"); }
             }
             BoxonButton {
                 label: "Stutter";
-                kind: ButtonKind.quiet;
-                min-width: Scale.u * 12;
                 node-id: root.prefix + ".tag.perf";
                 active: root.active;
                 clicked => { root.quick-tag("perf"); }
             }
+          }
+          HorizontalLayout {
+            spacing: Scale.gap;
+            alignment: start;
             BoxonButton {
                 label: "Input";
-                kind: ButtonKind.quiet;
-                min-width: Scale.u * 12;
                 node-id: root.prefix + ".tag.input";
                 active: root.active;
                 clicked => { root.quick-tag("input"); }
             }
             BoxonButton {
                 label: "Hardware";
-                kind: ButtonKind.quiet;
-                min-width: Scale.u * 12;
                 node-id: root.prefix + ".tag.hardware";
                 active: root.active;
                 clicked => { root.quick-tag("hardware"); }
             }
+          }
         }
 
         if root.text-editable: TextField {
@@ -92,6 +91,7 @@ export component ReportForm inherits Scroller {
         }
 
         SettingRow {
+            framed: true;
             node-id: root.prefix + ".attach";
             active: root.active;
             label: "Attach screenshot";
@@ -106,13 +106,16 @@ export component ReportForm inherits Scroller {
         Text {
             text: "EXACTLY WHAT WILL BE SENT";
             color: Surface.muted;
-            font-size: Scale.t-label;
-            font-weight: Scale.w-label;
-            letter-spacing: Scale.u * 0.4;
+            font-family: Scale.f-display;
+            font-size: Scale.t-section;
+            font-weight: Scale.w-display;
+            letter-spacing: Scale.track-section;
         }
 
         Rectangle {
             background: Surface.well;
+            border-width: Scale.hair;
+            border-color: Surface.edge;
             preferred-height: raw.preferred-height + Scale.u * 6;
             raw := Text {
                 x: Scale.u * 3;
@@ -127,7 +130,7 @@ export component ReportForm inherits Scroller {
         }
 
         HorizontalLayout {
-            spacing: Scale.seam;
+            spacing: Scale.gap;
             BoxonButton {
                 label: "Send";
                 kind: ButtonKind.primary;

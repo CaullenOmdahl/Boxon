@@ -1,11 +1,11 @@
-// Bottom-left notched notification with an optional Undo action (#339).
+// Toast (#339, #405): a one-line outcome, bottom-left, with an optional Undo. `control-fill` with a
+// `line-control` border and a leading square chip.
 // INVARIANT (#383): Toast lifetime is owned solely by Rust (`ControllerState::toast_hide_at`);
 // do not add a Slint `Timer` here or back-to-back toasts will dismiss early without resetting.
 
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
 import { Motion } from "../tokens/motion.slint";
-import { NotchedPlate } from "notched_plate.slint";
 import { BoxonButton, ButtonKind } from "button.slint";
 
 export component Toast inherits Rectangle {
@@ -15,31 +15,36 @@ export component Toast inherits Rectangle {
     callback undo();
 
     width: Scale.u * 100;
-    height: Scale.u * 14;
+    height: Math.max(Scale.u * 14, lay.preferred-height);
     opacity: root.shown ? 1.0 : 0.0;
     visible: root.opacity > 0.0;
-    background: transparent;
+    background: Surface.raised;
+    border-radius: 4px;
+    border-width: Scale.hair;
+    border-color: Surface.line-control;
     animate opacity { duration: Motion.fade; }
 
-    NotchedPlate {
-        width: 100%;
-        height: 100%;
-        notch-left: true;
-        fill: Surface.raised;
-    }
 
-    HorizontalLayout {
-        padding-left: Scale.u * 5;
-        padding-right: Scale.u * 3;
+    lay := HorizontalLayout {
+        padding-left: Scale.u * 4;
+        padding-right: Scale.u * 2;
         padding-top: Scale.u * 2;
-        padding-bottom: Scale.u * 4;
+        padding-bottom: Scale.u * 2;
         spacing: Scale.u * 3;
+
+        Rectangle {
+            width: Scale.u * 2;
+            height: Scale.u * 2;
+            y: (parent.height - self.height) / 2;
+            background: Surface.muted;
+        }
 
         Text {
             text: root.message;
             color: Surface.ink;
+            font-family: Scale.f-ui;
             font-size: Scale.t-body;
-            font-weight: Scale.w-row;
+            font-weight: Scale.w-body;
             vertical-alignment: center;
             horizontal-stretch: 1;
             wrap: word-wrap;
@@ -48,6 +53,7 @@ export component Toast inherits Rectangle {
         if root.has-undo: BoxonButton {
             label: "Undo";
             kind: ButtonKind.quiet;
+            y: (parent.height - self.height) / 2;
             min-width: Scale.u * 16;
             node-id: "toast.undo";
             active: root.shown;

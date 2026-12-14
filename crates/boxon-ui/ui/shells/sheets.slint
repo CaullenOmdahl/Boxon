@@ -21,9 +21,9 @@ export component AppSheetHost inherits Sheet {
         vertical-stretch: 1;
         VerticalLayout {
             alignment: start;
-            spacing: Scale.seam;
+            spacing: Scale.gap;
             HorizontalLayout {
-                spacing: Scale.seam;
+                spacing: Scale.gap;
                 BoxonButton {
                     label: "Back up all saves";
                     kind: ButtonKind.primary;
@@ -74,7 +74,7 @@ export component AppSheetHost inherits Sheet {
         }
         HorizontalLayout {
             alignment: start;
-            spacing: Scale.seam;
+            spacing: Scale.gap;
             BoxonButton {
                 label: "Browse…";
                 node-id: "import.browse";

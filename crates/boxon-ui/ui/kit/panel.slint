@@ -1,0 +1,26 @@
+// Panel: the Pit wall surface for one view or card (#405). Square corners, `panel` fill, a 1px
+// `line` border, no shadow. `selected` raises the border to `ink-muted` and adds a top bar (the
+// title tile in the Continue hero, the applied preset). Replaces the old NotchedPlate.
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+
+export component Panel inherits Rectangle {
+    in property <color> fill: Surface.plate;
+    in property <bool> selected: false;
+    in property <bool> hovered: false;
+    background: root.fill;
+    border-width: Scale.hair;
+    border-color: root.selected ? Surface.muted : (root.hovered ? Surface.line-control : Surface.edge);
+
+    Rectangle {
+        visible: root.selected;
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: Scale.bar;
+        background: Surface.muted;
+    }
+
+    @children
+}

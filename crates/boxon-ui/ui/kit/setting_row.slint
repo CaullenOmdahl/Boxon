@@ -1,5 +1,7 @@
-// Plain-English SettingRow: label, live consequence line (expands on focus / hover), and a control (#339).
-// A disabled row is never silent: it renders at 40% ink and always shows its `disabled-reason`.
+// SettingRow (#339, #405): label, live consequence line (expands on focus / hover) and one control.
+// The row is the focus stop (the root FocusRing wraps it); rows stack inside a bordered list panel with
+// a `line` divider between them. A disabled row is never silent: it renders at 45% and always shows
+// its `disabled-reason`.
 
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
@@ -8,7 +10,7 @@ import { Selector } from "selector.slint";
 import { Toggle } from "toggle.slint";
 import { BoxonButton, ButtonKind } from "button.slint";
 import { HoldButton } from "hold_button.slint";
-import { Focus, NodeKind } from "lid.slint";
+import { Focus, NodeKind } from "focus.slint";
 import { FocusAnchor } from "focus_anchor.slint";
 
 export enum SettingKind {
@@ -41,6 +43,10 @@ export component SettingRow inherits Rectangle {
     in property <string> action-label;
     in property <StatusTone> tone: StatusTone.none;
     in property <bool> active: true;
+    // Draws the `line` divider under the row (every row of a list but the last).
+    in property <bool> divider: true;
+    // A row standing on its own (not inside a list panel) carries its own `line` border.
+    in property <bool> framed: false;
     callback step(int);
     callback toggled();
     callback pressed();
@@ -59,8 +65,18 @@ export component SettingRow inherits Rectangle {
 
     preferred-height: lay.preferred-height;
     min-height: lay.min-height;
-    background: root.focused ? Surface.raised : Surface.plate;
-    animate background { duration: Motion.instant; }
+    background: Surface.plate;
+    border-width: root.framed ? Scale.hair : 0px;
+    border-color: Surface.edge;
+
+    Rectangle {
+        visible: root.divider && !root.framed;
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        height: Scale.hair;
+        background: Surface.edge;
+    }
 
     area := TouchArea {
         // Row-wide pointer area sits under the controls: hover expands the consequence, a press focuses.
@@ -76,18 +92,19 @@ export component SettingRow inherits Rectangle {
     lay := VerticalLayout {
         padding-left: Scale.u * 4;
         padding-right: Scale.u * 4;
-        padding-top: Scale.u * 1.5;
-        padding-bottom: Scale.u * 1.5;
+        padding-top: Scale.u * 2;
+        padding-bottom: Scale.u * 2;
         spacing: Scale.u;
 
         HorizontalLayout {
             spacing: Scale.u * 4;
-            min-height: Scale.row - Scale.u * 3;
-            opacity: root.disabled ? 0.4 : 1.0;
+            min-height: Scale.row - Scale.u * 4;
+            opacity: root.disabled ? 0.45 : 1.0;
 
             Text {
                 text: root.label;
                 color: Surface.ink;
+                font-family: Scale.f-ui;
                 font-size: Scale.t-row;
                 font-weight: Scale.w-row;
                 vertical-alignment: center;
@@ -96,6 +113,7 @@ export component SettingRow inherits Rectangle {
             }
 
             if root.kind == SettingKind.selector: Selector {
+                y: (parent.height - self.height) / 2;
                 value-label: root.value-label;
                 current-index: root.current-index;
                 count: root.count;
@@ -111,7 +129,7 @@ export component SettingRow inherits Rectangle {
             }
 
             if root.kind == SettingKind.button || root.kind == SettingKind.hold: HorizontalLayout {
-                spacing: Scale.u * 3;
+                spacing: Scale.gap;
                 alignment: end;
 
                 Text {
@@ -158,7 +176,7 @@ export component SettingRow inherits Rectangle {
                     viewbox-height: 12;
                     stroke-width: 1.6px;
                     stroke: root.tone == StatusTone.ok ? Surface.ok : (root.tone == StatusTone.fault ? Surface.fault : transparent);
-                    fill: root.tone == StatusTone.info ? Surface.lid-selected : transparent;
+                    fill: root.tone == StatusTone.info ? Surface.muted : transparent;
                     commands: root.tone == StatusTone.ok ? "M 1 6.5 L 4.5 10 L 11 2"
                         : (root.tone == StatusTone.fault ? "M 1 1 L 11 11 M 11 1 L 1 11" : "M 6 0.5 L 11.5 6 L 6 11.5 L 0.5 6 Z");
                 }
@@ -168,6 +186,7 @@ export component SettingRow inherits Rectangle {
                     color: Surface.ink;
                     font-size: Scale.t-num;
                     font-family: Scale.f-mono;
+                    font-weight: 600;
                     vertical-alignment: center;
                     horizontal-alignment: right;
                 }
@@ -185,7 +204,9 @@ export component SettingRow inherits Rectangle {
                 width: parent.width;
                 text: root.consequence;
                 color: Surface.muted;
+                font-family: Scale.f-ui;
                 font-size: Scale.t-caption;
+                font-weight: Scale.w-body;
                 wrap: word-wrap;
             }
         }
