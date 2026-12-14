@@ -1453,11 +1453,16 @@ impl LaunchPlan {
                 format!("{:.2}", cfg.render_scale),
             ));
         }
-        // Present-path upscaler (vkback `UpscalerMode`); independent of the engine FSR path above.
-        if cfg.upscaler.eq_ignore_ascii_case("spatial") {
-            base_env.push(("VKB_UPSCALER".to_owned(), "builtin".to_owned()));
-        } else if cfg.upscaler.eq_ignore_ascii_case("bilinear") {
-            base_env.push(("VKB_UPSCALER".to_owned(), "blit".to_owned()));
+        // INVARIANT (#328): PortWatch locks present-scaling to `"auto"` (unless `"fsr"` is active)
+        // in `config::effective_overlay_config`; never leak `VKB_UPSCALER=builtin|blit` in
+        // PortWatch mode, since `vkback` prioritizes `VKB_UPSCALER` over `overlay.conf` (Rule 10).
+        if !is_pw {
+            // Present-path upscaler (vkback `UpscalerMode`); independent of the engine FSR path above.
+            if cfg.upscaler.eq_ignore_ascii_case("spatial") {
+                base_env.push(("VKB_UPSCALER".to_owned(), "builtin".to_owned()));
+            } else if cfg.upscaler.eq_ignore_ascii_case("bilinear") {
+                base_env.push(("VKB_UPSCALER".to_owned(), "blit".to_owned()));
+            }
         }
         if !cfg.gpu_selector.is_empty() {
             base_env.push(("BOXON_GPU".to_owned(), cfg.gpu_selector.clone()));
@@ -3855,5 +3860,57 @@ INVALID_LINE
                 step.label
             );
         }
+    }
+
+    #[test]
+    fn portwatch_does_not_leak_vkb_upscaler_env() {
+        // INVARIANT (#328): PortWatch locks present-scaling to `"auto"` unless `"fsr"` is active.
+        let env_val = |env: &[(String, String)], key: &str| -> Option<String> {
+            env.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        };
+        let rt = RuntimePaths {
+            boxon_bin: PathBuf::from("/opt/boxon/boxon.exe"),
+            runner_bin: Some(PathBuf::from("/usr/bin/wine")),
+            host_boxon_bin: None,
+            vk_store_bin: Some(PathBuf::from("/opt/boxon/vk-store")),
+            umem_so: Some(PathBuf::from("/opt/boxon/libvkback_unix.so")),
+            compat_data_path: None,
+            compat_client_path: None,
+        };
+        for mode in ["portwatch_rt_on", "portwatch_rt_off"] {
+            for upscaler in ["spatial", "bilinear"] {
+                let global = crate::config::GlobalConfig {
+                    launch_mode: mode.to_owned(),
+                    upscaler: upscaler.to_owned(),
+                    ..crate::config::GlobalConfig::default()
+                };
+                let eff = EffectiveConfig::resolve(&global, None);
+                let plan = LaunchPlan::build_warm_and_run_commands(
+                    &rt,
+                    Path::new("/games/demo/game.exe"),
+                    None,
+                    &eff,
+                );
+                assert_eq!(
+                    env_val(&plan.env, "VKB_UPSCALER"),
+                    None,
+                    "{mode} leaked VKB_UPSCALER for upscaler={upscaler}"
+                );
+            }
+        }
+        // Standard release mode still exports VKB_UPSCALER as configured.
+        let global_rel = crate::config::GlobalConfig {
+            launch_mode: "release".to_owned(),
+            upscaler: "bilinear".to_owned(),
+            ..crate::config::GlobalConfig::default()
+        };
+        let eff_rel = EffectiveConfig::resolve(&global_rel, None);
+        let plan_rel = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/games/demo/game.exe"),
+            None,
+            &eff_rel,
+        );
+        assert_eq!(env_val(&plan_rel.env, "VKB_UPSCALER").as_deref(), Some("blit"));
     }
 }

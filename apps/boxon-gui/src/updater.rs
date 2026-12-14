@@ -275,14 +275,45 @@ pub fn resolve_relaunch_path(
     Some(exe.to_path_buf())
 }
 
+/// Returns `true` when relaunching an AppImage whose inherited `BOXON_BIN_DIR` points inside
+/// the exiting AppImage's `$APPDIR` FUSE mount (which will unmount on exit).
+///
+/// Clearing `BOXON_BIN_DIR` lets the new `AppRun` populate its fresh `$HERE/usr/lib/boxon`
+/// while preserving any explicit user override pointing outside `$APPDIR`.
+fn should_clear_appimage_bin_dir(
+    appimage_env: Option<&str>,
+    appdir_env: Option<&str>,
+    bin_dir_env: Option<&str>,
+) -> bool {
+    let is_appimage = appimage_env.map(str::trim).is_some_and(|s| !s.is_empty());
+    if !is_appimage {
+        return false;
+    }
+    let Some(appdir) = appdir_env.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(bin_dir) = bin_dir_env.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    Path::new(bin_dir).starts_with(Path::new(appdir))
+}
+
 #[tauri::command]
 pub fn relaunch_after_update(app: AppHandle) -> Result<(), String> {
     let appimage = std::env::var("APPIMAGE").ok();
+    let appdir = std::env::var("APPDIR").ok();
+    let bin_dir = std::env::var("BOXON_BIN_DIR").ok();
     let cur = std::env::current_exe().ok();
     let target = resolve_relaunch_path(appimage.as_deref(), cur.as_deref())
         .ok_or_else(|| "Could not determine launcher executable path.".to_owned())?;
-    Command::new(&target)
-        .spawn()
+    let mut cmd = Command::new(&target);
+    // INVARIANT (#328): `AppRun` exports `BOXON_BIN_DIR="${BOXON_BIN_DIR:-$HERE/usr/lib/boxon}"`;
+    // scrub inherited `BOXON_BIN_DIR` when it points inside the exiting AppImage's `$APPDIR` mount
+    // so the relaunched AppImage does not inherit a dead FUSE mount path.
+    if should_clear_appimage_bin_dir(appimage.as_deref(), appdir.as_deref(), bin_dir.as_deref()) {
+        cmd.env_remove("BOXON_BIN_DIR");
+    }
+    cmd.spawn()
         .map_err(|e| format!("Failed to relaunch {}: {e}", target.display()))?;
     app.exit(0);
     Ok(())
@@ -1206,5 +1237,42 @@ bad-line
         assert!(err.contains("Failed writing updated"), "{err}");
         assert_eq!(std::fs::read(&dst).unwrap(), b"original-runtime");
         assert!(!tmp.path().join("boxon-release.exe.old").exists());
+    }
+
+    #[test]
+    fn appimage_relaunch_clears_stale_appdir_bin_dir_but_keeps_user_override() {
+        // INVARIANT (#328): AppImage relaunch scrubs old `$APPDIR` mount path, never user overrides.
+        assert!(should_clear_appimage_bin_dir(
+            Some("/opt/Boxon-0.13.0-x86_64.AppImage"),
+            Some("/tmp/.mount_Boxon123"),
+            Some("/tmp/.mount_Boxon123/usr/lib/boxon"),
+        ));
+        assert!(!should_clear_appimage_bin_dir(
+            Some("/opt/Boxon-0.13.0-x86_64.AppImage"),
+            Some("/tmp/.mount_Boxon123"),
+            Some("/home/user/custom-bin"),
+        ));
+        assert!(!should_clear_appimage_bin_dir(
+            None,
+            Some("/tmp/.mount_Boxon123"),
+            Some("/tmp/.mount_Boxon123/usr/lib/boxon"),
+        ));
+        assert!(!should_clear_appimage_bin_dir(
+            Some("/opt/Boxon-0.13.0-x86_64.AppImage"),
+            None,
+            Some("/tmp/.mount_Boxon123/usr/lib/boxon"),
+        ));
+    }
+
+    #[test]
+    fn tauri_conf_version_matches_cargo_pkg_version() {
+        // INVARIANT (#328): keep Tauri bundle metadata version locked to workspace `Cargo.toml`.
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+        assert_eq!(
+            conf.get("version").and_then(serde_json::Value::as_str),
+            Some(CURRENT_VERSION),
+            "apps/boxon-gui/tauri.conf.json version must match Cargo.toml workspace version"
+        );
     }
 }
