@@ -142,7 +142,7 @@ NFPM_RUN package --config "$NFPM_CONFIG" --packager deb --target "$NFPM_TARGET"
 NFPM_RUN package --config "$NFPM_CONFIG" --packager rpm --target "$NFPM_TARGET"
 rm -rf "$NFPM_WORK"
 
-# 4. Copy staged Windows executables when present
+# 4. Copy staged Windows executables and assemble self-contained boxon-windows-x86_64.zip (#370)
 if [[ -f "$STAGE_DIR/windows/boxon-windows-x86_64.exe" ]]; then
   cp -a "$STAGE_DIR/windows/boxon-windows-x86_64.exe" "$OUT_DIR/"
 fi
@@ -151,6 +151,34 @@ if [[ -f "$STAGE_DIR/windows/boxon-gui-windows-x86_64.exe" ]]; then
   # #405: the bare Windows GUI download carries the brand typefaces compiled in; their OFL 1.1
   # licences go out beside it as one text asset.
   cat "$STAGE_DIR"/usr/share/licenses/boxon/fonts/*-OFL.txt > "$OUT_DIR/boxon-gui-font-licenses.txt"
+fi
+if [[ -f "$STAGE_DIR/windows/boxon-gui-windows-x86_64.exe" && -f "$STAGE_DIR/windows/boxon-windows-x86_64.exe" ]]; then
+  WIN_ZIP_ROOT="$(mktemp -d)"
+  WIN_BUNDLE="$WIN_ZIP_ROOT/boxon-windows-x86_64"
+  mkdir -p "$WIN_BUNDLE"
+  cp -a "$STAGE_DIR/windows/boxon-gui-windows-x86_64.exe" "$WIN_BUNDLE/boxon-gui.exe"
+  cp -a "$STAGE_DIR/windows/boxon-windows-x86_64.exe" "$WIN_BUNDLE/boxon.exe"
+  for tool in vk-store.exe translate-dir.exe rect-gs.exe dxil-probe.exe dxil-spirv-c-shared.dll; do
+    if [[ -f "$STAGE_DIR/windows/$tool" ]]; then
+      cp -a "$STAGE_DIR/windows/$tool" "$WIN_BUNDLE/$tool"
+    fi
+  done
+  cp -a "$STAGE_DIR/usr/share/licenses/boxon/LICENSE" "$WIN_BUNDLE/LICENSE"
+  cp -a "$OUT_DIR/boxon-gui-font-licenses.txt" "$WIN_BUNDLE/boxon-gui-font-licenses.txt"
+  cp -a "$SCRIPT_DIR/README-Windows.txt" "$WIN_BUNDLE/README-Windows.txt"
+  python3 - "$WIN_ZIP_ROOT" "$OUT_DIR/boxon-windows-x86_64.zip" <<'PY'
+import os, sys, zipfile
+
+root, out_zip = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root)
+            zf.write(full, rel)
+PY
+  rm -rf "$WIN_ZIP_ROOT"
 fi
 
 # 5. Checksums manifest

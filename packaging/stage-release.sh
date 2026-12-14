@@ -12,6 +12,7 @@
 #   usr/lib/boxon/{dxil-probe,libdxil-spirv-c-shared.so.2}           the shader translator (RUNPATH $ORIGIN, no build-host path)
 #   usr/lib/boxon/libSDL3.so.0 + usr/share/licenses/boxon/SDL3-LICENSE.txt   the build host's SDL3 (#296), when it has one
 #   windows/boxon-windows-x86_64.exe, windows/boxon-gui-windows-x86_64.exe  Windows (xwin)
+#   windows/{vk-store.exe,translate-dir.exe,rect-gs.exe,dxil-probe.exe,dxil-spirv-c-shared.dll} Windows shader toolchain (#370)
 # Every staged Linux ELF is checked against a glibc symbol floor (packaging/check-glibc-floor.sh,
 # BOXON_GLIBC_FLOOR, default 2.35): a warning on a developer machine, a failure under
 # BOXON_GLIBC_FLOOR_STRICT=1 (packaging/build-linux-portable.sh sets it in the 22.04 container).
@@ -46,12 +47,24 @@ for b in boxon boxon-gui boxon-bench boxon-save-tool; do
   install -Dm755 "$TARGET_ROOT/linux/release/$b" "$STAGE/usr/bin/$b"
 done
 
-echo "==> Windows apps (xwin)"
+echo "==> Windows apps + vk-store (xwin)"
 CARGO_TARGET_DIR="$TARGET_ROOT/windows" cargo $TOOLCHAIN_XWIN xwin build --release --locked \
-  --target x86_64-pc-windows-msvc -p boxon -p boxon-gui
+  --target x86_64-pc-windows-msvc -p boxon -p boxon-gui -p vkback --bin boxon --bin boxon-gui --bin vk-store
 WIN="$TARGET_ROOT/windows/x86_64-pc-windows-msvc/release"
 install -Dm755 "$WIN/boxon.exe" "$STAGE/windows/boxon-windows-x86_64.exe"
 install -Dm755 "$WIN/boxon-gui.exe" "$STAGE/windows/boxon-gui-windows-x86_64.exe"
+install -Dm755 "$WIN/vk-store.exe" "$STAGE/windows/vk-store.exe"
+
+# Rule 3 / INVARIANT (#370): build `-p translate-dir` in its own separate cargo invocation so
+# `boxon-vkshader/diagnostics` does not unify into `boxon` / `vkback`.
+echo "==> Windows translate-dir & rect-gs (xwin, isolated invocation)"
+CARGO_TARGET_DIR="$TARGET_ROOT/windows" cargo $TOOLCHAIN_XWIN xwin build --release --locked \
+  --target x86_64-pc-windows-msvc -p translate-dir --bins
+install -Dm755 "$WIN/translate-dir.exe" "$STAGE/windows/translate-dir.exe"
+install -Dm755 "$WIN/rect-gs.exe" "$STAGE/windows/rect-gs.exe"
+
+echo "==> Windows dxil-probe + dxil-spirv-c-shared.dll (#370)"
+BOXON_BIN_DIR="$STAGE/windows" ./tools/build-dxil-probe.sh --windows
 
 echo "==> guest runtime + vkback (build-boxon-vulkan.sh, release profile)"
 BOXON_BIN_DIR="$RUNTIME_BIN" CARGO_TARGET_ROOT="$TARGET_ROOT/runtime" ./tools/build-boxon-vulkan.sh

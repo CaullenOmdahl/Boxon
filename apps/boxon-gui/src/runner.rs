@@ -482,6 +482,10 @@ fn find_vk_store(boxon_bin: &Path) -> Option<PathBuf> {
     } else {
         "vk-store"
     };
+    find_vk_store_named(boxon_bin, bin_name)
+}
+
+fn find_vk_store_named(boxon_bin: &Path, bin_name: &str) -> Option<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(parent) = boxon_bin.parent() {
         dirs.push(parent.to_path_buf());
@@ -583,8 +587,12 @@ pub(crate) fn plan_needs_host_x11(plan: &LaunchPlan, runtime: &RuntimePaths) -> 
 /// `rect-gs`, looked for next to the runtime and `vk-store` (`VKB_TRANSLATE_DIR` /
 /// `VKB_DXIL_PROBE` may point elsewhere).
 pub(crate) fn missing_runtime_tools(rt: &RuntimePaths) -> Vec<&'static str> {
+    missing_runtime_tools_for(rt, cfg!(windows))
+}
+
+fn missing_runtime_tools_for(rt: &RuntimePaths, is_windows: bool) -> Vec<&'static str> {
     let mut missing = Vec::new();
-    if !cfg!(windows) && rt.runner_bin.is_some() && rt.umem_so.is_none() {
+    if !is_windows && rt.runner_bin.is_some() && rt.umem_so.is_none() {
         missing.push("libvkback_unix.so");
     }
     let mut dirs: Vec<&Path> = Vec::new();
@@ -598,7 +606,7 @@ pub(crate) fn missing_runtime_tools(rt: &RuntimePaths) -> Vec<&'static str> {
         ("dxil-probe", Some("VKB_DXIL_PROBE")),
         ("rect-gs", None),
     ] {
-        let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
+        let file = if is_windows { format!("{name}.exe") } else { name.to_owned() };
         let via_env = env
             .and_then(std::env::var_os)
             .filter(|v| !v.is_empty())
@@ -4201,5 +4209,46 @@ INVALID_LINE
         // Explicit user overrides must be preserved untouched.
         assert!(auto_radv_icd_env(Some("/custom/icd.json"), None, &dirs).is_none());
         assert!(auto_radv_icd_env(None, Some("/custom/icd.json"), &dirs).is_none());
+    }
+
+    #[test]
+    fn windows_bundle_resolves_sibling_runtime_and_shader_tools_370() {
+        let dir = tempfile::tempdir().expect("windows bundle dir");
+        for file in [
+            "boxon-gui.exe",
+            "boxon.exe",
+            "vk-store.exe",
+            "translate-dir.exe",
+            "rect-gs.exe",
+            "dxil-probe.exe",
+            "dxil-spirv-c-shared.dll",
+        ] {
+            std::fs::write(dir.path().join(file), b"pe").expect("write bundle file");
+        }
+
+        let gui_exe = dir.path().join("boxon-gui.exe");
+        let search_dirs = sibling_search_dirs(&gui_exe);
+        let mut searched = Vec::new();
+        let boxon_bin = find_boxon_in_dirs(&search_dirs, preferred_win_names(false), &mut searched)
+            .expect("should resolve sibling boxon.exe");
+        assert_eq!(boxon_bin, dir.path().join("boxon.exe"));
+
+        let vk_store_bin =
+            find_vk_store_named(&boxon_bin, "vk-store.exe").expect("should resolve sibling vk-store.exe");
+        assert_eq!(vk_store_bin, dir.path().join("vk-store.exe"));
+
+        let rt = RuntimePaths {
+            boxon_bin,
+            host_boxon_bin: None,
+            runner_bin: None,
+            compat_data_path: None,
+            compat_client_path: None,
+            umem_so: None,
+            vk_store_bin: Some(vk_store_bin),
+        };
+        assert!(
+            missing_runtime_tools_for(&rt, true).is_empty(),
+            "complete Windows zip bundle must report zero missing tools"
+        );
     }
 }
