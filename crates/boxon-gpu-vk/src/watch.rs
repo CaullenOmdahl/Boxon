@@ -2352,4 +2352,51 @@ mod many_askers_tests {
         super::live::live_guard(&[(base as u64, (3 * PAGE) as u64 | (1u64 << 63))]);
         super::title_memory_unmapping_batch(&[(base, 3 * PAGE)]);
     }
+
+    #[test]
+    fn live_guard_and_take_written_chunk_and_yield_to_remapping_231() {
+        // Allocate >64 blocks (70 pages) so `live_protect_chunked` exercises multiple chunks.
+        let pages = 70usize;
+        let bytes = pages * PAGE;
+        // SAFETY: allocates a 70-page test section and maps a writable view.
+        let (sec, base) = unsafe {
+            let sec = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, bytes as u32, std::ptr::null());
+            assert!(!sec.is_null());
+            let base = MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
+            assert!(base != 0);
+            (sec as usize, base)
+        };
+        crate::sections::title_memory_views_batch(&[(base, bytes, sec, 0)]);
+
+        // 1. While a remapping is active, `live_guard` defers all blocks to `rearm` without
+        // blocking or protecting them prematurely.
+        let remapping = super::title_memory_remapping();
+        super::live::live_guard(&[(base as u64, bytes as u64)]);
+        assert!(
+            !super::guards().protected.contains(base / PAGE),
+            "must not protect while remapping is active"
+        );
+        assert!(
+            !super::guards().protected.contains((base + (pages - 1) * PAGE) / PAGE),
+            "last block must not be protected while remapping is active"
+        );
+        drop(remapping);
+
+        // 2. Once the remapping drops, `live_take_written` drains `rearm` across multiple
+        // 64-block chunks and protects every block.
+        let _ = super::live::live_take_written();
+        {
+            let g = super::guards();
+            for i in 0..pages {
+                assert!(
+                    g.protected.contains((base + i * PAGE) / PAGE),
+                    "block {i} should be protected after chunked rearm"
+                );
+            }
+        }
+
+        // Cleanup.
+        super::live::live_guard(&[(base as u64, (bytes as u64) | (1u64 << 63))]);
+        super::title_memory_unmapping_batch(&[(base, bytes)]);
+    }
 }

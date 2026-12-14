@@ -217,6 +217,51 @@ fn live_cover(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: &[usi
     uncovered
 }
 
+/// Maximum blocks protected per `GUARDS` + `MAPPING.read()` critical section (`#231`).
+///
+/// INVARIANT (#231): `live_guard` and `live_take_written` MUST NOT hold `MAPPING.read()` or
+/// `GUARDS` across `covers.retain()` or unbounded `live_protect()` runs, and MUST yield any
+/// remaining blocks to `LiveGuards::rearm` between chunks whenever a remapping is active or
+/// waiting (`remapping_waiting()` / `title_memory_reading_now().is_none()`). Otherwise
+/// `vkback-remaps` (`xmem::map_aliases`) stalls on `MAPPING.write()` for >100 ms while holding
+/// `PHYSICAL`, cascading into title mapping stalls and DirectStorage `GuardWait` spikes.
+const PROTECT_CHUNK: usize = 64;
+
+/// Guards `blocks` in bounded [`PROTECT_CHUNK`] slices, releasing `GUARDS` and `MAPPING.read()`
+/// between slices so waiting remappers (`title_memory_remapping`) and DirectStorage `GUARDS`
+/// callers proceed promptly. Any blocks remaining when a remapping is active or waiting are
+/// deferred to `LiveGuards::rearm` for the next batch.
+fn live_protect_chunked(blocks: &[usize]) -> usize {
+    if blocks.is_empty() {
+        return 0;
+    }
+    let mut done = 0;
+    while done < blocks.len() {
+        if super::guards::remapping_waiting() {
+            live().rearm.extend(blocks[done..].iter().copied());
+            break;
+        }
+        let mut g = guards();
+        let mut l = live();
+        let Some(_reading) = title_memory_reading_now() else {
+            l.rearm.extend(blocks[done..].iter().copied());
+            break;
+        };
+        let end = (done + PROTECT_CHUNK).min(blocks.len());
+        let LiveGuards { blocks: live_blocks, covers, .. } = &mut *l;
+        let uncovered = live_protect(
+            &mut g,
+            covers,
+            blocks[done..end].iter().copied().filter(|b| live_blocks.contains_key(b)),
+        );
+        if !uncovered.is_empty() {
+            live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK)));
+        }
+        done = end;
+    }
+    done
+}
+
 /// vkback's guard requests: (start, length) ranges to guard, or to stop guarding with
 /// `length | 1 << 63`.
 ///
@@ -231,57 +276,51 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
     }
     LIVE_ON.store(true, std::sync::atomic::Ordering::Relaxed);
     install();
-    // While a remapping is under way, protecting could outlive its note: then at the next batch.
-    let reading = title_memory_reading_now();
-    let mut g = guards();
-    let mut l = live();
     let mut fresh = vec![];
-    for &(a, n) in ranges {
-        let unguard = n & UNGUARD != 0;
-        let (a, n) = (a as usize, (n & !UNGUARD) as usize);
-        for b in a / BLOCK..a.saturating_add(n).div_ceil(BLOCK) {
-            if unguard {
-                if let Some(c) = l.blocks.get_mut(&b) {
-                    *c -= 1;
-                    if *c == 0 {
-                        l.blocks.remove(&b);
+    {
+        let mut l = live();
+        for &(a, n) in ranges {
+            let unguard = n & UNGUARD != 0;
+            let (a, n) = (a as usize, (n & !UNGUARD) as usize);
+            for b in a / BLOCK..a.saturating_add(n).div_ceil(BLOCK) {
+                if unguard {
+                    if let Some(c) = l.blocks.get_mut(&b) {
+                        *c -= 1;
+                        if *c == 0 {
+                            l.blocks.remove(&b);
+                        }
                     }
+                } else {
+                    *l.blocks.entry(b).or_default() += 1;
+                    fresh.push(b);
                 }
-            } else {
-                *l.blocks.entry(b).or_default() += 1;
-                fresh.push(b);
             }
+        }
+        // Entries of blocks vkback let go: dropped now and then, not per unguard (no reverse index).
+        // Stale ones are skipped where they are read, so how often this runs changes no outcome; once
+        // the map has grown to twice what the last pruning kept, the cost stays a constant per entry.
+        // (The old rule pruned whenever the map held more than 65,536 entries: with more live entries than
+        // that, a `retain` over the whole map at every batch, 10-14 % of the title's submitting thread in the
+        // streaming, twait t2. The A/B switch `BOXON_LIVE_PRUNE_GROW` was removed in the merge, rule 28:
+        // prunings 7.5-7.9 s -> 0 per 45 s of stream-in, title-waits.md.)
+        let floor = (2 * l.covers_kept).max(1 << 16);
+        if l.covers.len() > floor {
+            let began = std::time::Instant::now();
+            let LiveGuards { covers, blocks, covers_kept, .. } = &mut *l;
+            covers.retain(|_, b| blocks.contains_key(b));
+            *covers_kept = covers.len();
+            #[cfg(feature = "vklive")]
+            {
+                let w = &crate::vklive::LIVE_WAITS;
+                w[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                w[5].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            let _ = began;
         }
     }
     fresh.sort_unstable();
     fresh.dedup();
-    // Entries of blocks vkback let go: dropped now and then, not per unguard (no reverse index).
-    // Stale ones are skipped where they are read, so how often this runs changes no outcome; once
-    // the map has grown to twice what the last pruning kept, the cost stays a constant per entry.
-    // (The old rule pruned whenever the map held more than 65,536 entries: with more live entries than
-    // that, a `retain` over the whole map at every batch, 10-14 % of the title's submitting thread in the
-    // streaming, twait t2. The A/B switch `BOXON_LIVE_PRUNE_GROW` was removed in the merge, rule 28:
-    // prunings 7.5-7.9 s -> 0 per 45 s of stream-in, title-waits.md.)
-    let floor = (2 * l.covers_kept).max(1 << 16);
-    if l.covers.len() > floor {
-        let began = std::time::Instant::now();
-        let LiveGuards { covers, blocks, covers_kept, .. } = &mut *l;
-        covers.retain(|_, b| blocks.contains_key(b));
-        *covers_kept = covers.len();
-        #[cfg(feature = "vklive")]
-        {
-            let w = &crate::vklive::LIVE_WAITS;
-            w[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            w[5].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-        let _ = began;
-    }
-    if reading.is_some() {
-        let uncovered = live_protect(&mut g, &mut l.covers, fresh.into_iter());
-        live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK)));
-    } else {
-        l.rearm.extend(fresh);
-    }
+    live_protect_chunked(&fresh);
 }
 
 /// What was written since the last batch (merged ranges), with vkback's blocks among it guarded
@@ -290,48 +329,47 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
     if !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
         return vec![];
     }
-    let reading = title_memory_reading_now();
-    let mut g = guards();
-    let mut l = live();
-    let mut w = std::mem::take(&mut *live_written());
-    if w.is_empty() && (l.rearm.is_empty() || reading.is_none()) {
-        return vec![];
-    }
-    w.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = vec![];
-    for (s, e) in w {
-        match merged.last_mut() {
-            Some(m) if s <= m.1 => m.1 = m.1.max(e),
-            _ => merged.push((s, e)),
+    let (merged, want_vec) = {
+        let mut l = live();
+        let mut w = std::mem::take(&mut *live_written());
+        if w.is_empty()
+            && (l.rearm.is_empty()
+                || super::guards::remapping_waiting()
+                || title_memory_reading_now().is_none())
+        {
+            return vec![];
         }
-    }
-    let mut want: BTreeSet<usize> = std::mem::take(&mut l.rearm);
-    let mut through_other_views = vec![];
-    for &(s, e) in &merged {
-        want.extend(l.blocks.range(s / BLOCK..e.div_ceil(BLOCK)).map(|(&b, _)| b));
-        // Written through another view of a vkback block's pages (the Bink planes: the title writes
-        // them at title-0x600000000, b8): that block's bytes changed, and the view that was
-        // written is open now; guarding the block again covers it again, as the D3D12 path's next
-        // refresh of the texture does (`protect` -> `cover`).
-        for (_, &b) in l.covers.range(s / BLOCK..e.div_ceil(BLOCK)) {
-            if l.blocks.contains_key(&b) && want.insert(b) {
-                through_other_views.push((b * BLOCK, (b + 1) * BLOCK));
+        w.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = vec![];
+        for (s, e) in w {
+            match merged.last_mut() {
+                Some(m) if s <= m.1 => m.1 = m.1.max(e),
+                _ => merged.push((s, e)),
             }
         }
+        let mut want: BTreeSet<usize> = std::mem::take(&mut l.rearm);
+        let mut through_other_views = vec![];
+        for &(s, e) in &merged {
+            want.extend(l.blocks.range(s / BLOCK..e.div_ceil(BLOCK)).map(|(&b, _)| b));
+            // Written through another view of a vkback block's pages (the Bink planes: the title writes
+            // them at title-0x600000000, b8): that block's bytes changed, and the view that was
+            // written is open now; guarding the block again covers it again, as the D3D12 path's next
+            // refresh of the texture does (`protect` -> `cover`).
+            for (_, &b) in l.covers.range(s / BLOCK..e.div_ceil(BLOCK)) {
+                if l.blocks.contains_key(&b) && want.insert(b) {
+                    through_other_views.push((b * BLOCK, (b + 1) * BLOCK));
+                }
+            }
+        }
+        merged.extend(through_other_views);
+        (merged, want.into_iter().collect::<Vec<usize>>())
+    };
+    let protected = live_protect_chunked(&want_vec);
+    #[cfg(feature = "vklive")]
+    if protected > 0 {
+        crate::vklive::LIVE_WAITS[7].fetch_add(protected as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    merged.extend(through_other_views);
-    if reading.is_some() {
-        // Blocks that fail are not mapped now: a mapping is noted written when it comes, and
-        // guarded again then.
-        // Blocks with a view left writable: told as written with the next batch too.
-        #[cfg(feature = "vklive")]
-        crate::vklive::LIVE_WAITS[7].fetch_add(want.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        let uncovered = live_protect(&mut g, &mut l.covers, want.into_iter());
-        live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK)));
-    } else {
-        // A remapping is under way: protecting now could outlive its note; next batch.
-        l.rearm = want;
-    }
+    let _ = protected;
     merged
 }
 
