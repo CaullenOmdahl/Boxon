@@ -669,15 +669,27 @@ impl Drop for UpdateInProgressGuard {
     }
 }
 
-/// Removes leftover `*.exe.old` backups from an earlier Windows self-update.
+/// Companion files staged beside `boxon-gui.exe` in `boxon-windows-x86_64.zip` (#370).
+const WINDOWS_BUNDLE_SIBLINGS: &[&str] = &[
+    "boxon-release.exe",
+    "boxon.exe",
+    "vk-store.exe",
+    "translate-dir.exe",
+    "rect-gs.exe",
+    "dxil-probe.exe",
+    "dxil-spirv-c-shared.dll",
+];
+
+/// Removes leftover `*.exe.old` / `*.dll.old` backups from an earlier Windows self-update.
 pub fn cleanup_stale_old_exe() {
     #[cfg(windows)]
     if let Ok(cur) = std::env::current_exe() {
         let old = PathBuf::from(format!("{}.old", cur.display()));
         let _ = std::fs::remove_file(&old);
         if let Some(parent) = cur.parent() {
-            let _ = std::fs::remove_file(parent.join("boxon-release.exe.old"));
-            let _ = std::fs::remove_file(parent.join("boxon.exe.old"));
+            for name in WINDOWS_BUNDLE_SIBLINGS {
+                let _ = std::fs::remove_file(parent.join(format!("{name}.old")));
+            }
         }
     }
 }
@@ -1050,6 +1062,15 @@ pub fn select_release_assets(kind: &InstallKind, assets: &[ReleaseAssetDto]) -> 
             })
         }
         InstallKind::Windows { exe } => {
+            // INVARIANT (#370): prefer the self-contained `boxon-windows-x86_64.zip` bundle so
+            // `boxon-gui.exe`, `boxon.exe`, and the Windows shader toolchain update in lockstep;
+            // fall back to the legacy loose `.exe` assets for older releases.
+            if let Some(primary) = find_exact("boxon-windows-x86_64.zip") {
+                return Some(SelectedAssets {
+                    primary,
+                    companions: Vec::new(),
+                });
+            }
             let primary = find_exact("boxon-gui-windows-x86_64.exe")?;
             let mut companions = Vec::new();
             if let Some(dir) = exe.parent()
@@ -1261,7 +1282,7 @@ fn collect_backup_targets(kind: &InstallKind) -> Vec<PathBuf> {
                 out.push(exe.clone());
             }
             if let Some(dir) = exe.parent() {
-                for name in ["boxon-release.exe", "boxon.exe"] {
+                for name in WINDOWS_BUNDLE_SIBLINGS {
                     let p = dir.join(name);
                     if p.is_file() && !out.contains(&p) {
                         out.push(p);
@@ -1520,16 +1541,20 @@ fn apply_verified_install(
             })
         }
         InstallKind::Windows { exe } => {
-            replace_file_with_old_backup(primary_file, exe)?;
-            if let Some((_, rt_src)) = companions.iter().find(|(n, _)| n == "boxon-windows-x86_64.exe")
-                && let Some(dir) = exe.parent()
-            {
-                let target_rt = if dir.join("boxon-release.exe").exists() {
-                    dir.join("boxon-release.exe")
-                } else {
-                    dir.join("boxon.exe")
-                };
-                replace_file_with_old_backup(rt_src, &target_rt)?;
+            if is_zip_archive(primary_file) {
+                apply_windows_zip_to_dir(primary_file, exe)?;
+            } else {
+                replace_file_with_old_backup(primary_file, exe)?;
+                if let Some((_, rt_src)) = companions.iter().find(|(n, _)| n == "boxon-windows-x86_64.exe")
+                    && let Some(dir) = exe.parent()
+                {
+                    let target_rt = if dir.join("boxon-release.exe").exists() {
+                        dir.join("boxon-release.exe")
+                    } else {
+                        dir.join("boxon.exe")
+                    };
+                    replace_file_with_old_backup(rt_src, &target_rt)?;
+                }
             }
             Ok(InstallUpdateResult {
                 applied: true,
@@ -1543,6 +1568,206 @@ fn apply_verified_install(
             Err(kind.disabled_reason().unwrap_or("System package").to_owned())
         }
     }
+}
+
+fn is_zip_archive(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        return true;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && magic == *b"PK\x03\x04"
+}
+
+/// Unpacks a verified `boxon-windows-x86_64.zip` bundle and replaces `exe` and all sibling
+/// runtime/toolchain files using `.old` rename-aside backups (#370).
+fn apply_windows_zip_to_dir(zip_path: &Path, exe: &Path) -> Result<(), String> {
+    let dst_dir = exe
+        .parent()
+        .ok_or_else(|| format!("Cannot resolve install folder for {}", exe.display()))?;
+    let staging = tempfile::tempdir_in(zip_path.parent().unwrap_or(dst_dir))
+        .map_err(|e| e.to_string())?;
+    unpack_zip_checked(zip_path, staging.path())?;
+
+    let staged_gui = staging.path().join("boxon-gui.exe");
+    if !staged_gui.is_file() {
+        return Err("Windows update archive is missing boxon-gui.exe.".to_owned());
+    }
+    replace_file_with_old_backup(&staged_gui, exe)?;
+
+    let rd = std::fs::read_dir(staging.path()).map_err(|e| e.to_string())?;
+    for entry in rd {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let src = entry.path();
+        if !src.is_file() {
+            continue;
+        }
+        let Some(name) = src.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("boxon-gui.exe") {
+            continue;
+        }
+        let dst = if name.eq_ignore_ascii_case("boxon.exe") && dst_dir.join("boxon-release.exe").exists() {
+            dst_dir.join("boxon-release.exe")
+        } else {
+            dst_dir.join(name)
+        };
+        replace_file_with_old_backup(&src, &dst)?;
+    }
+    Ok(())
+}
+
+/// Safe, bounds-checked ZIP extractor supporting STORED (0) and DEFLATE (8) entries with CRC32
+/// verification, single top-level directory stripping, and Zip-slip path rejection (#370).
+fn unpack_zip_checked(zip_path: &Path, out_dir: &Path) -> Result<(), String> {
+    let data = std::fs::read(zip_path)
+        .map_err(|e| format!("Failed reading ZIP archive {}: {e}", zip_path.display()))?;
+    if data.len() < 22 {
+        return Err("ZIP archive is truncated.".to_owned());
+    }
+
+    // Locate End of Central Directory (EOCD) signature `PK\x05\x06` within the trailing 64 KiB + 22 bytes.
+    let min_eocd = data.len().saturating_sub(22 + 65535);
+    let eocd_pos = (min_eocd..=data.len() - 22)
+        .rev()
+        .find(|&i| data[i..i + 4] == *b"PK\x05\x06")
+        .ok_or_else(|| "Invalid ZIP archive (missing EOCD record).".to_owned())?;
+
+    let read_u16 = |off: usize| -> Result<u16, String> {
+        let b: [u8; 2] = data
+            .get(off..off + 2)
+            .ok_or_else(|| "Truncated ZIP header.".to_owned())?
+            .try_into()
+            .map_err(|_| "Truncated ZIP header.".to_owned())?;
+        Ok(u16::from_le_bytes(b))
+    };
+    let read_u32 = |off: usize| -> Result<u32, String> {
+        let b: [u8; 4] = data
+            .get(off..off + 4)
+            .ok_or_else(|| "Truncated ZIP header.".to_owned())?
+            .try_into()
+            .map_err(|_| "Truncated ZIP header.".to_owned())?;
+        Ok(u32::from_le_bytes(b))
+    };
+
+    let cd_entries = read_u16(eocd_pos + 10)? as usize;
+    let cd_size = read_u32(eocd_pos + 12)? as usize;
+    let cd_offset = read_u32(eocd_pos + 16)? as usize;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .ok_or_else(|| "ZIP central directory offset overflow.".to_owned())?;
+    if cd_end > data.len() {
+        return Err("ZIP central directory extends past EOF.".to_owned());
+    }
+
+    let mut pos = cd_offset;
+    for _ in 0..cd_entries {
+        if pos + 46 > cd_end || data[pos..pos + 4] != *b"PK\x01\x02" {
+            return Err("Corrupt ZIP central directory entry.".to_owned());
+        }
+        let method = read_u16(pos + 10)?;
+        let expected_crc = read_u32(pos + 16)?;
+        let comp_size = read_u32(pos + 20)? as usize;
+        let uncomp_size = read_u32(pos + 24)? as usize;
+        let name_len = read_u16(pos + 28)? as usize;
+        let extra_len = read_u16(pos + 30)? as usize;
+        let comment_len = read_u16(pos + 32)? as usize;
+        let local_off = read_u32(pos + 42)? as usize;
+
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        if name_end + extra_len + comment_len > cd_end {
+            return Err("ZIP central directory entry exceeds directory bounds.".to_owned());
+        }
+        let raw_name = std::str::from_utf8(&data[name_start..name_end])
+            .map_err(|_| "ZIP entry filename is not valid UTF-8.".to_owned())?;
+        pos = name_end + extra_len + comment_len;
+
+        // Normalize backslashes and reject any unsafe path component before/after stripping top-level dir.
+        let normalized = raw_name.replace('\\', "/");
+        if normalized.starts_with('/') || normalized.contains(':') {
+            return Err(format!("Refusing unsafe path in ZIP archive: {raw_name}"));
+        }
+        let raw_path = Path::new(&normalized);
+        for c in raw_path.components() {
+            if !matches!(c, Component::Normal(_)) {
+                return Err(format!("Refusing unsafe path in ZIP archive: {raw_name}"));
+            }
+        }
+        let mut comps = raw_path.components();
+        let first = comps.next();
+        let rest: PathBuf = comps.collect();
+        let stripped = if rest.as_os_str().is_empty() {
+            if normalized.ends_with('/') {
+                continue;
+            }
+            PathBuf::from(first.expect("non-empty path").as_os_str())
+        } else {
+            rest
+        };
+        if normalized.ends_with('/') {
+            std::fs::create_dir_all(out_dir.join(&stripped)).map_err(|e| e.to_string())?;
+            continue;
+        }
+
+        if local_off + 30 > data.len() || data[local_off..local_off + 4] != *b"PK\x03\x04" {
+            return Err(format!("Corrupt ZIP local header for {raw_name}."));
+        }
+        let local_name_len = read_u16(local_off + 26)? as usize;
+        let local_extra_len = read_u16(local_off + 28)? as usize;
+        let data_start = local_off
+            .checked_add(30)
+            .and_then(|v| v.checked_add(local_name_len))
+            .and_then(|v| v.checked_add(local_extra_len))
+            .ok_or_else(|| "ZIP local header offset overflow.".to_owned())?;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| "ZIP entry size overflow.".to_owned())?;
+        if data_end > data.len() {
+            return Err(format!("ZIP entry {raw_name} extends past EOF."));
+        }
+        let comp_bytes = &data[data_start..data_end];
+        let payload = match method {
+            0 => comp_bytes.to_vec(),
+            8 => {
+                let mut dec = flate2::read::DeflateDecoder::new(comp_bytes);
+                let mut out = Vec::with_capacity(uncomp_size.min(64 * 1024 * 1024));
+                dec.read_to_end(&mut out)
+                    .map_err(|e| format!("Failed inflating ZIP entry {raw_name}: {e}"))?;
+                out
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported ZIP compression method {other} for {raw_name}."
+                ));
+            }
+        };
+        if payload.len() != uncomp_size {
+            return Err(format!(
+                "ZIP entry {raw_name} size mismatch (expected {uncomp_size}, got {}).",
+                payload.len()
+            ));
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(&payload);
+        if crc.sum() != expected_crc {
+            return Err(format!("ZIP entry {raw_name} CRC32 mismatch."));
+        }
+
+        let target = out_dir.join(&stripped);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&target, &payload).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
@@ -2171,5 +2396,168 @@ bad-line
         assert!(is_version_skipped(&skipped, "0.14.0"));
         assert!(is_version_skipped(&skipped, "v0.14.0"));
         assert!(!is_version_skipped(&skipped, "0.14.1"));
+    }
+
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8], bool)]) {
+        use flate2::{Compression, write::DeflateEncoder};
+        use std::io::Write as _;
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cd: Vec<u8> = Vec::new();
+        for &(name, content, deflate) in entries {
+            let local_off = buf.len() as u32;
+            let mut crc = flate2::Crc::new();
+            crc.update(content);
+            let crc_val = crc.sum();
+            let (method, comp): (u16, Vec<u8>) = if deflate {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(content).unwrap();
+                (8, enc.finish().unwrap())
+            } else {
+                (0, content.to_vec())
+            };
+            let name_bytes = name.as_bytes();
+            // Local file header
+            buf.extend_from_slice(b"PK\x03\x04");
+            buf.extend_from_slice(&20u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&method.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&crc_val.to_le_bytes());
+            buf.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&(content.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(name_bytes);
+            buf.extend_from_slice(&comp);
+
+            // Central directory header
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc_val.to_le_bytes());
+            cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(content.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_off = buf.len() as u32;
+        buf.extend_from_slice(&cd);
+        // EOCD
+        buf.extend_from_slice(b"PK\x05\x06");
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&cd_off.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn windows_updater_prefers_self_contained_zip_and_falls_back_to_loose_exe_370() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gui_exe = tmp.path().join("boxon-gui.exe");
+        std::fs::write(&gui_exe, b"gui").unwrap();
+        std::fs::write(tmp.path().join("boxon.exe"), b"rt").unwrap();
+        let kind = InstallKind::Windows { exe: gui_exe };
+
+        let asset = |name: &str| ReleaseAssetDto {
+            name: name.to_owned(),
+            browser_download_url: format!("https://example.invalid/{name}"),
+            size: 123,
+        };
+
+        let with_zip = vec![
+            asset("boxon-windows-x86_64.zip"),
+            asset("boxon-gui-windows-x86_64.exe"),
+            asset("boxon-windows-x86_64.exe"),
+        ];
+        let sel = select_release_assets(&kind, &with_zip).unwrap();
+        assert_eq!(sel.primary.name, "boxon-windows-x86_64.zip");
+        assert!(sel.companions.is_empty());
+
+        let legacy_only = vec![
+            asset("boxon-gui-windows-x86_64.exe"),
+            asset("boxon-windows-x86_64.exe"),
+        ];
+        let sel_legacy = select_release_assets(&kind, &legacy_only).unwrap();
+        assert_eq!(sel_legacy.primary.name, "boxon-gui-windows-x86_64.exe");
+        assert_eq!(sel_legacy.companions.len(), 1);
+        assert_eq!(sel_legacy.companions[0].name, "boxon-windows-x86_64.exe");
+    }
+
+    #[test]
+    fn windows_zip_update_unpacks_all_bundle_files_and_rejects_zip_slip_370() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install_dir = tmp.path().join("install");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let gui_exe = install_dir.join("boxon-gui.exe");
+        std::fs::write(&gui_exe, b"old-gui").unwrap();
+        std::fs::write(install_dir.join("boxon.exe"), b"old-rt").unwrap();
+        std::fs::write(install_dir.join("vk-store.exe"), b"old-vkstore").unwrap();
+
+        let zip_path = tmp.path().join("boxon-windows-x86_64.zip");
+        write_test_zip(
+            &zip_path,
+            &[
+                ("boxon-windows-x86_64/boxon-gui.exe", b"new-gui-v0.15.1", true),
+                ("boxon-windows-x86_64/boxon.exe", b"new-rt-v0.15.1", true),
+                ("boxon-windows-x86_64/vk-store.exe", b"new-vkstore", false),
+                ("boxon-windows-x86_64/translate-dir.exe", b"new-translate", true),
+                ("boxon-windows-x86_64/rect-gs.exe", b"new-rectgs", true),
+                ("boxon-windows-x86_64/dxil-probe.exe", b"new-probe", true),
+                ("boxon-windows-x86_64/dxil-spirv-c-shared.dll", b"new-dll", true),
+                ("boxon-windows-x86_64/README-Windows.txt", b"readme", false),
+            ],
+        );
+
+        let kind = InstallKind::Windows {
+            exe: gui_exe.clone(),
+        };
+        let res = apply_verified_install_with_rollback(
+            &kind,
+            "0.15.0",
+            "v0.15.1",
+            &data_dir,
+            &zip_path,
+            &[],
+        )
+        .unwrap();
+        assert!(res.applied);
+        assert_eq!(std::fs::read(&gui_exe).unwrap(), b"new-gui-v0.15.1");
+        assert_eq!(std::fs::read(install_dir.join("boxon.exe")).unwrap(), b"new-rt-v0.15.1");
+        assert_eq!(std::fs::read(install_dir.join("vk-store.exe")).unwrap(), b"new-vkstore");
+        assert_eq!(std::fs::read(install_dir.join("translate-dir.exe")).unwrap(), b"new-translate");
+        assert_eq!(std::fs::read(install_dir.join("rect-gs.exe")).unwrap(), b"new-rectgs");
+        assert_eq!(std::fs::read(install_dir.join("dxil-probe.exe")).unwrap(), b"new-probe");
+        assert_eq!(std::fs::read(install_dir.join("dxil-spirv-c-shared.dll")).unwrap(), b"new-dll");
+        assert_eq!(std::fs::read(install_dir.join("README-Windows.txt")).unwrap(), b"readme");
+
+        // Rollback restores all previously archived binaries cleanly.
+        let replaced = rollback_update(&data_dir, &kind).unwrap();
+        assert_eq!(replaced, "v0.15.1");
+        assert_eq!(std::fs::read(&gui_exe).unwrap(), b"old-gui");
+        assert_eq!(std::fs::read(install_dir.join("boxon.exe")).unwrap(), b"old-rt");
+        assert_eq!(std::fs::read(install_dir.join("vk-store.exe")).unwrap(), b"old-vkstore");
+
+        // Zip-slip path traversal must be rejected.
+        let bad_zip = tmp.path().join("bad.zip");
+        write_test_zip(&bad_zip, &[("boxon-windows-x86_64/../escape.exe", b"evil", false)]);
+        let err = apply_windows_zip_to_dir(&bad_zip, &gui_exe).unwrap_err();
+        assert!(err.contains("unsafe path"), "unexpected error: {err}");
     }
 }
