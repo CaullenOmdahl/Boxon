@@ -937,4 +937,189 @@ mod tests {
         }
         assert!(binding.engine().borrow().node("tune.fps-limit").is_some());
     }
+
+    #[test]
+    fn initial_keyboard_focus_field_editing_and_sheet_close_refocus_375() {
+        use slint::platform::WindowEvent;
+
+        assert!(install_headless_platform());
+        let (app, window) = headless_window(BoxonApp::new).expect("instantiate BoxonApp headless");
+        let state = app.global::<AppState>();
+        state.set_hero_title("Sample Title".into());
+        state.set_library_titles(model(vec![LibraryTitle {
+            id: "t1".into(),
+            title: "Sample Title".into(),
+            status: "Ready".into(),
+            selected: true,
+        }]));
+        state.set_tune_sections(model(model::tune_sections(model::TuneOptions::default())));
+        state.set_system_sections(model(model::system_sections(
+            model::SystemOptions::default(),
+        )));
+
+        let nav: SharedNav = Rc::new(RefCell::new(NavEngine::new()));
+        let binding = NavBinding::wire(&app, nav.clone());
+
+        window.set_size(slint::PhysicalSize::new(960, 600));
+        app.show().expect("show");
+        for _ in 0..3 {
+            binding.pump(&app, Duration::from_millis(16));
+            render_app(&window, 960, 600);
+        }
+
+        // (1) First key press right after launch must move focus without Tab or click.
+        let initial = app.global::<Focus>().get_current().to_string();
+        assert!(!initial.is_empty(), "initial focus node must be populated");
+        window.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::DownArrow.into(),
+        });
+        window.dispatch_event(WindowEvent::KeyReleased {
+            text: Key::DownArrow.into(),
+        });
+        let after_down = app.global::<Focus>().get_current().to_string();
+        assert_ne!(
+            after_down, initial,
+            "first DownArrow after launch must move Focus.current without Tab or click"
+        );
+
+        // (2) Open preset-save sheet, focus TextField, Confirm lets us type, Escape leaves field.
+        state.set_sheet(SheetKind::PresetSave);
+        for _ in 0..3 {
+            binding.pump(&app, Duration::from_millis(16));
+            render_app(&window, 960, 600);
+        }
+        binding
+            .engine()
+            .borrow_mut()
+            .request_focus("preset.save.name");
+        binding.pump(&app, Duration::from_millis(16));
+        render_app(&window, 960, 600);
+        assert_eq!(app.global::<Focus>().get_current().as_str(), "preset.save.name");
+
+        window.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Return.into(),
+        });
+        window.dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Return.into(),
+        });
+        render_app(&window, 960, 600);
+
+        for ch in ["a", "b", "c"] {
+            window.dispatch_event(WindowEvent::KeyPressed { text: ch.into() });
+            window.dispatch_event(WindowEvent::KeyReleased { text: ch.into() });
+        }
+        render_app(&window, 960, 600);
+        assert_eq!(
+            state.get_input_text().as_str(),
+            "abc",
+            "Confirm on a field node must focus its TextInput so typing updates input-text"
+        );
+
+        // First Escape leaves the field without closing the sheet.
+        window.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Escape.into(),
+        });
+        window.dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Escape.into(),
+        });
+        render_app(&window, 960, 600);
+        assert_eq!(
+            state.get_sheet(),
+            SheetKind::PresetSave,
+            "first Escape from a focused TextField must leave the field, not close the sheet"
+        );
+
+        // After leaving the field, arrow keys navigate the sheet again.
+        window.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::DownArrow.into(),
+        });
+        window.dispatch_event(WindowEvent::KeyReleased {
+            text: Key::DownArrow.into(),
+        });
+        assert_eq!(
+            app.global::<Focus>().get_current().as_str(),
+            "preset.save.submit"
+        );
+
+        // (3) Re-enter each text-field sheet (preset-save, preset-import, report-problem),
+        // focus its TextInput, then close the sheet; keyboard nav must keep working immediately.
+        for (sheet_kind, field_id) in [
+            (SheetKind::PresetSave, "preset.save.name"),
+            (SheetKind::PresetImport, "import.path"),
+            (SheetKind::ReportProblem, "report.text"),
+        ] {
+            state.set_sheet(sheet_kind);
+            for _ in 0..3 {
+                binding.pump(&app, Duration::from_millis(16));
+                render_app(&window, 960, 600);
+            }
+            binding.engine().borrow_mut().request_focus(field_id);
+            binding.pump(&app, Duration::from_millis(16));
+            render_app(&window, 960, 600);
+            window.dispatch_event(WindowEvent::KeyPressed {
+                text: Key::Return.into(),
+            });
+            window.dispatch_event(WindowEvent::KeyReleased {
+                text: Key::Return.into(),
+            });
+            render_app(&window, 960, 600);
+            assert_eq!(
+                app.global::<Focus>().get_editing_field().as_str(),
+                field_id,
+                "{sheet_kind:?} field {field_id} must own text focus after Confirm"
+            );
+
+            state.set_sheet(SheetKind::None);
+            for _ in 0..3 {
+                binding.pump(&app, Duration::from_millis(16));
+                render_app(&window, 960, 600);
+            }
+            let after_close = app.global::<Focus>().get_current().to_string();
+            window.dispatch_event(WindowEvent::KeyPressed {
+                text: Key::RightArrow.into(),
+            });
+            window.dispatch_event(WindowEvent::KeyReleased {
+                text: Key::RightArrow.into(),
+            });
+            if app.global::<Focus>().get_current().as_str() == after_close.as_str() {
+                window.dispatch_event(WindowEvent::KeyPressed {
+                    text: Key::DownArrow.into(),
+                });
+                window.dispatch_event(WindowEvent::KeyReleased {
+                    text: Key::DownArrow.into(),
+                });
+            }
+            assert_ne!(
+                app.global::<Focus>().get_current().as_str(),
+                after_close.as_str(),
+                "keyboard nav must work immediately after closing {sheet_kind:?}"
+            );
+        }
+
+        // (4) OverlayWindow also has initial keyboard focus on its root FocusScope.
+        let (overlay, ov_window) =
+            headless_window(OverlayWindow::new).expect("instantiate OverlayWindow headless");
+        overlay.global::<Mode>().set_overlay(true);
+        overlay.global::<OverlayState>().set_items(model(model::overlay_items()));
+        let ov_nav: SharedNav = Rc::new(RefCell::new(NavEngine::new()));
+        let ov_binding = NavBinding::wire(&overlay, ov_nav);
+        ov_window.set_size(slint::PhysicalSize::new(520, 1080));
+        overlay.show().expect("show overlay");
+        for _ in 0..3 {
+            ov_binding.pump(&overlay, Duration::from_millis(16));
+            render_app(&ov_window, 520, 1080);
+        }
+        let ov_initial = overlay.global::<Focus>().get_current().to_string();
+        ov_window.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::DownArrow.into(),
+        });
+        ov_window.dispatch_event(WindowEvent::KeyReleased {
+            text: Key::DownArrow.into(),
+        });
+        assert_ne!(
+            overlay.global::<Focus>().get_current().as_str(),
+            ov_initial.as_str(),
+            "OverlayWindow first DownArrow must move focus without Tab or click"
+        );
+    }
 }

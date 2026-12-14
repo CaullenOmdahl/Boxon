@@ -21,11 +21,25 @@ export component OverlayWindow inherits Window {
     preferred-width: 520px;
     preferred-height: 1080px;
     background: transparent;
+    // INVARIANT (#375): Forward initial window focus to the root FocusScope so keyboard input
+    // reaches `OverlayState.key-pressed` immediately and after the report sub-sheet closes.
+    forward-focus: keys;
+
+    public function refocus() {
+        keys.focus();
+    }
+
+    property <bool> report-open: OverlayState.report-open;
+    changed report-open => {
+        Focus.editing-field = "";
+        Focus.edit-target = "";
+        keys.focus();
+    }
 
     // INVARIANT (339): the overlay is always dark with solid plates (Mode.overlay forces it).
     init => { Mode.overlay = true; }
 
-    FocusScope {
+    keys := FocusScope {
         width: 100%;
         height: 100%;
 

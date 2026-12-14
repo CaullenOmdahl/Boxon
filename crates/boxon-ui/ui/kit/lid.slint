@@ -30,6 +30,12 @@ export global Focus {
 
     // Bumped by the nav engine on every route / sheet change so live anchors re-report their rect.
     in-out property <int> epoch: 0;
+    // Text-field editing handshake (#375): nav Confirm on a `NodeKind.field` sets `edit-target`
+    // and bumps `edit-seq` so the matching `TextField` focuses its `TextInput`; while focused,
+    // `editing-field` holds that node id so Back / Escape returns focus to the root `FocusScope`.
+    in-out property <string> edit-target: "";
+    in-out property <int> edit-seq: 0;
+    in-out property <string> editing-field: "";
 
     // Every `FocusAnchor` reports its window rect here; `active == false` removes the node.
     callback report(string, length, length, length, length, NodeKind, bool);

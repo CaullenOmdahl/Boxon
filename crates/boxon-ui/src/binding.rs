@@ -78,6 +78,8 @@ pub trait NavHost: ComponentHandle + 'static {
     fn publish_hints(&self, hints: Vec<ActionHint>);
     /// Delivers an outcome through the window's Slint callbacks.
     fn apply(&self, outcome: &NavOutcome);
+    /// Returns Slint keyboard focus to the window's root `FocusScope` (#375).
+    fn refocus(&self);
     /// Installs raw key forwarding callbacks.
     fn install_keys(
         &self,
@@ -144,6 +146,9 @@ impl NavHost for BoxonApp {
             _ => {}
         }
     }
+    fn refocus(&self) {
+        self.invoke_refocus();
+    }
     fn install_keys(
         &self,
         pressed: impl Fn(&str, bool) -> bool + 'static,
@@ -200,6 +205,9 @@ impl NavHost for OverlayWindow {
             }
             _ => {}
         }
+    }
+    fn refocus(&self) {
+        self.invoke_refocus();
     }
     fn install_keys(
         &self,
@@ -279,7 +287,7 @@ fn maintain<H: NavHost>(shared: &Shared, ui: &H) {
     let (route, sheet) = ui.context();
     let signature = ui.structure_signature();
     let mut rebuilt = false;
-    {
+    let context_changed = {
         let mut engine = shared.nav.borrow_mut();
         if shared.resettle.replace(false) {
             engine.begin_rebuild();
@@ -297,8 +305,15 @@ fn maintain<H: NavHost>(shared: &Shared, ui: &H) {
             shared.resettle.set(true);
             rebuilt = true;
         }
-    }
+        context_changed
+    };
     shared.signature.set(signature);
+    if context_changed {
+        let focus = ui.focus();
+        focus.set_editing_field(SharedString::default());
+        focus.set_edit_target(SharedString::default());
+        ui.refocus();
+    }
     if rebuilt {
         bump_epoch(ui);
     }
@@ -400,7 +415,40 @@ impl NavBinding {
         mode.set_keyboard_nav(true);
         mode.set_gamepad_nav(gamepad);
         maintain(shared, ui);
+        // INVARIANT (#375): Back / Escape while a `TextField` owns focus exits text editing
+        // and restores root `FocusScope` focus rather than immediately closing the enclosing sheet.
+        if input == NavInput::Back && !ui.focus().get_editing_field().is_empty() {
+            let focus = ui.focus();
+            focus.set_editing_field(SharedString::default());
+            focus.set_edit_target(SharedString::default());
+            ui.refocus();
+            mirror(shared, ui);
+            return NavOutcome::Idle;
+        }
         let outcome = shared.nav.borrow_mut().handle(input);
+        match &outcome {
+            NavOutcome::Activate(id)
+                if shared
+                    .nav
+                    .borrow()
+                    .node(id)
+                    .is_some_and(|node| node.is_field) =>
+            {
+                let focus = ui.focus();
+                focus.set_edit_target(SharedString::from(id.as_str()));
+                focus.set_edit_seq(focus.get_edit_seq().wrapping_add(1));
+            }
+            NavOutcome::Moved(next_id) => {
+                let focus = ui.focus();
+                let editing = focus.get_editing_field();
+                if !editing.is_empty() && editing.as_str() != next_id.as_str() {
+                    focus.set_editing_field(SharedString::default());
+                    focus.set_edit_target(SharedString::default());
+                    ui.refocus();
+                }
+            }
+            _ => {}
+        }
         finish(shared, ui, &outcome);
         outcome
     }
