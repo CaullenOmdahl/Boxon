@@ -119,6 +119,8 @@ pub struct AppCore {
     pub selected_title_id: Mutex<Option<String>>,
     /// Per-title shader readiness cache keyed by Rule 10 `WarmStamp` inputs + stamp metadata (#377).
     shader_ready_cache: Mutex<HashMap<String, (ShaderReadyCacheKey, bool)>>,
+    /// Backup directory name queued from the in-game Quick Menu to restore once the title exits (#381).
+    pending_overlay_restore: Mutex<Option<String>>,
 }
 
 impl AppCore {
@@ -179,7 +181,40 @@ impl AppCore {
             updating: Arc::new(AtomicBool::new(false)),
             selected_title_id: Mutex::new(first_id),
             shader_ready_cache: Mutex::new(HashMap::new()),
+            pending_overlay_restore: Mutex::new(None),
         }
+    }
+
+    /// Toggles a deferred backup restore queued from the in-game Quick Menu (#381).
+    /// Returns `true` if `dir_name` is now queued, or `false` if it was cancelled.
+    pub fn toggle_pending_overlay_restore(&self, dir_name: &str) -> bool {
+        let mut slot = self
+            .pending_overlay_restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.as_deref() == Some(dir_name) {
+            *slot = None;
+            false
+        } else {
+            *slot = Some(dir_name.to_owned());
+            true
+        }
+    }
+
+    /// Returns the backup directory currently queued for restore on game exit (#381).
+    pub fn pending_overlay_restore(&self) -> Option<String> {
+        self.pending_overlay_restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Drains any backup directory queued for restore on game exit (#381).
+    pub fn take_pending_overlay_restore(&self) -> Option<String> {
+        self.pending_overlay_restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -1046,6 +1081,26 @@ fn run_launch_session(
     };
 
     drop(_cleanup);
+    // INVARIANT (#381): apply any backup restore queued from the in-game Quick Menu only after
+    // the title process has exited so live save handles cannot overwrite the restored files.
+    if let Some(bak_dir) = core.take_pending_overlay_restore() {
+        let data_dir = core.data_dir();
+        let backups_root = data_dir.join("backups");
+        match crate::saves::restore_backup_safe(
+            &data_dir,
+            &backups_root.join(&bak_dir),
+            &backups_root,
+        ) {
+            Ok((n, _)) => on_event(SessionEvent::Notice {
+                tone: StatusTone::Ok,
+                message: format!("Restored {n} save slots from backup."),
+            }),
+            Err(e) => on_event(SessionEvent::Notice {
+                tone: StatusTone::Fault,
+                message: format!("Save restore failed: {e}"),
+            }),
+        }
+    }
     *core.launch_state.lock().unwrap_or_else(|e| e.into_inner()) = res.clone();
     on_event(SessionEvent::LaunchStatusChanged);
     update_post_session_metrics(&core);

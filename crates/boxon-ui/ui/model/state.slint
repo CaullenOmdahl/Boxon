@@ -1,7 +1,7 @@
 // `AppState` (Desktop + Leanback) and `OverlayState` (in-game Quick Menu): the full Rust <-> Slint contract (#339).
 // `boxon-gui` writes every property and implements every callback; Slint never owns settings state.
 
-import { UiRoute, SheetKind, ShaderState, SettingItem, SettingSection, PresetItem, SaveItem, LibraryTitle } from "types.slint";
+import { UiRoute, SheetKind, ShaderState, StatusTone, SettingItem, SettingSection, PresetItem, SaveItem, LibraryTitle } from "types.slint";
 import { ActionHint } from "../kit/hint_bar.slint";
 
 export global AppState {
@@ -89,6 +89,10 @@ export global OverlayState {
     in property <string> title: "Paused";
     in property <[SettingItem]> items;
     in property <[SaveItem]> saves;
+    // INVARIANT (#381): in-game Quick Menu results and errors render inside the overlay so they
+    // are never lost in a hidden launcher toast while the title is running.
+    in property <string> status;
+    in property <StatusTone> status-tone: StatusTone.none;
     in-out property <bool> report-open: false;
     in-out property <string> report-text;
     in property <bool> report-attach: false;
