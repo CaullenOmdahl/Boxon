@@ -187,6 +187,7 @@ impl AppCore {
     }
 
     /// Initializes an [`AppCore`] rooted at `config_dir` (allowing tests to skip slow live probes).
+    #[cfg(test)]
     pub fn new_with_dirs(config_dir: PathBuf, skip_hw_probe: bool) -> Self {
         let mut global_cfg =
             load_global_config(&config_dir.join("boxon-gui.toml")).unwrap_or_default();
