@@ -46,6 +46,8 @@ export global AppState {
     // Report a problem
     in-out property <string> report-text;
     in property <bool> report-attach: false;
+    in property <bool> report-attach-disabled: false;
+    in property <string> report-attach-disabled-reason;
     in property <string> report-preview;
 
     // Toast + splash + hint bar

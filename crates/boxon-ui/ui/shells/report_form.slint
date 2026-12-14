@@ -11,6 +11,8 @@ import { Scroller } from "scroller.slint";
 export component ReportForm inherits Scroller {
     in-out property <string> text;
     in property <bool> attach: false;
+    in property <bool> attach-disabled: false;
+    in property <string> attach-disabled-reason;
     in property <string> preview;
     in property <string> prefix: "report";
     callback attach-toggled();
@@ -81,6 +83,8 @@ export component ReportForm inherits Scroller {
             consequence: "Off by default. When on, a capture of the current frame is included.";
             kind: SettingKind.toggle;
             checked: root.attach;
+            disabled: root.attach-disabled;
+            disabled-reason: root.attach-disabled-reason;
             toggled => { root.attach-toggled(); }
         }
 

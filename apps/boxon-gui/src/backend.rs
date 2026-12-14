@@ -594,6 +594,17 @@ impl AppCore {
         ))
     }
 
+    /// Removes any armed `shot.req` and `shot.trace` files from `dir` (ignoring missing files).
+    pub fn clear_diagnostic_capture_in_dir(dir: &Path) {
+        let _ = std::fs::remove_file(dir.join("shot.req"));
+        let _ = std::fs::remove_file(dir.join("shot.trace"));
+    }
+
+    /// Removes any armed `shot.req` and `shot.trace` files from [`live_log_dir`].
+    pub fn clear_diagnostic_capture() {
+        Self::clear_diagnostic_capture_in_dir(&live_log_dir());
+    }
+
     pub fn stop_active(&self) {
         self.skip_warm.store(false, Ordering::Release);
         self.user_stopped.store(true, Ordering::Release);
@@ -774,11 +785,10 @@ impl AppCore {
         eff.monitor_size = monitor_size;
         let overlay_cfg = effective_overlay_config(&cfg, &eff);
         let _ = write_overlay_conf(&self.config_dir, &overlay_cfg);
-        if (eff.diagnostic_log || !eff.launch_mode.eq_ignore_ascii_case("normal"))
-            && let Ok(dir) = ensure_live_log_dir()
-        {
-            let _ = std::fs::remove_file(dir.join("shot.req"));
-            let _ = std::fs::remove_file(dir.join("shot.trace"));
+        // INVARIANT (#379): clear any leftover shot.req / shot.trace before every launch so
+        // stale report requests never trigger an unwanted capture or draw trace in a normal session.
+        if let Ok(dir) = ensure_live_log_dir() {
+            Self::clear_diagnostic_capture_in_dir(&dir);
         }
         let scan_dir = resolve_shader_scan_dir(&entry.root_dir);
         let shaders_opt = warm_first.then_some(scan_dir.as_path());
