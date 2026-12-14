@@ -1102,26 +1102,64 @@ fn run_launch_session(
         }
     }
 
-    // Create the per-session shared-memory panel transport and spawn the offscreen overlay renderer.
+    // Create the per-session shared-memory panel transport (with a per-session nonce so a
+    // previous session's game can never be clobbered) and attach `VKB_OVERLAY_SHM` only after the
+    // worker proves it can render and pulses its heartbeat (#396).
     let log_dir = ensure_live_log_dir().unwrap_or_else(|_| live_log_dir());
-    let shm_path = log_dir.join(format!("overlay-{}.shm", std::process::id()));
+    static OVERLAY_SHM_NONCE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    let shm_nonce = OVERLAY_SHM_NONCE.fetch_add(1, Ordering::Relaxed);
+    let shm_path = log_dir.join(format!("overlay-{}-{shm_nonce}.shm", std::process::id()));
     let overlay_stop = Arc::new(AtomicBool::new(false));
-    let _cleanup = if let Ok(shm) = OverlayShm::create(&shm_path) {
-        plan.attach_overlay_shm(&shm_path);
-        let worker = crate::overlay_worker::spawn_overlay_worker(
-            Arc::clone(&core),
-            entry.display_name.clone(),
-            shm,
-            Arc::clone(&overlay_stop),
-            Arc::clone(&on_event),
-        );
-        Some(OverlayShmCleanup {
-            path: shm_path,
-            stop: overlay_stop,
-            worker: Some(worker),
-        })
-    } else {
-        None
+    let _cleanup = match OverlayShm::create(&shm_path) {
+        Ok(shm) => {
+            let (worker, ready_rx) = crate::overlay_worker::spawn_overlay_worker_checked(
+                Arc::clone(&core),
+                entry.display_name.clone(),
+                shm,
+                Arc::clone(&overlay_stop),
+                Arc::clone(&on_event),
+            );
+            match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(Ok(())) => {
+                    plan.attach_overlay_shm(&shm_path);
+                    Some(OverlayShmCleanup {
+                        path: shm_path,
+                        stop: overlay_stop,
+                        worker: Some(worker),
+                    })
+                }
+                Ok(Err(reason)) => {
+                    overlay_stop.store(true, Ordering::Release);
+                    let _ = worker.join();
+                    let _ = std::fs::remove_file(&shm_path);
+                    on_event(SessionEvent::Notice {
+                        tone: StatusTone::Fault,
+                        message: format!("{reason}; falling back to built-in F10 menu."),
+                    });
+                    None
+                }
+                Err(_) => {
+                    overlay_stop.store(true, Ordering::Release);
+                    let _ = worker.join();
+                    let _ = std::fs::remove_file(&shm_path);
+                    on_event(SessionEvent::Notice {
+                        tone: StatusTone::Fault,
+                        message: "Quick Menu worker did not become ready in time; falling back to built-in F10 menu.".to_owned(),
+                    });
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            on_event(SessionEvent::Notice {
+                tone: StatusTone::Fault,
+                message: format!(
+                    "Could not create Quick Menu shared memory ({e}); falling back to built-in F10 menu."
+                ),
+            });
+            None
+        }
     };
 
     *core.launch_state.lock().unwrap_or_else(|e| e.into_inner()) = LaunchStatus::Running;

@@ -16,12 +16,16 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Shared-memory header magic (`BXOVSHM1`).
 pub const OVERLAY_SHM_MAGIC: [u8; 8] = *b"BXOVSHM1";
 /// Wire contract version.
-pub const OVERLAY_SHM_VERSION: u32 = 2;
+pub const OVERLAY_SHM_VERSION: u32 = 3;
+/// Maximum age (in milliseconds) of the overlay worker heartbeat before `vkback` treats the
+/// external overlay as dead and falls back to its built-in F10 menu (#396).
+pub const OVERLAY_HEARTBEAT_STALE_MS: u64 = 2_000;
 /// Navigation ring capacity (must remain a power of two).
 pub const NAV_RING_CAP: usize = 32;
 /// Maximum pixel count held in the overlay buffer (fits a 40%-width sheet at 4K: 1536x2160, up to 1920x2160).
@@ -69,6 +73,12 @@ pub struct OverlayShmHeader {
     pub nav_write_idx: AtomicU32,
     pub nav_read_idx: AtomicU32,
     pub nav_ring: [AtomicU32; NAV_RING_CAP],
+    /// Unix-epoch timestamp (ms, `>= 1`) pulsed by the overlay worker on each loop tick (#396).
+    /// `0` means no worker has initialized yet.
+    pub worker_heartbeat_ms: AtomicU64,
+    /// Unix-epoch timestamp (ms) recorded when `write_frame_for_epoch` sets `frame_seq` odd,
+    /// cleared back to `0` once `frame_seq` becomes even (#396).
+    pub write_started_ms: AtomicU64,
 }
 
 /// Byte offset of the pixel region from the start of the mapping (128-byte aligned).
@@ -159,6 +169,8 @@ impl OverlayShm {
             for slot in &mut hdr.nav_ring {
                 *slot = AtomicU32::new(0);
             }
+            hdr.worker_heartbeat_ms = AtomicU64::new(0);
+            hdr.write_started_ms = AtomicU64::new(0);
         }
         fence(Ordering::Release);
         Ok(shm)
@@ -341,7 +353,54 @@ impl OverlayShm {
         self.header().shot_requested.swap(0, Ordering::AcqRel) != 0
     }
 
+    /// Returns current Unix epoch time in milliseconds (clamped to `>= 1` so `0` is reserved for
+    /// "never pulsed").
+    pub fn now_unix_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |d| (d.as_millis() as u64).max(1))
+    }
+
+    /// Pulses the worker liveness heartbeat with the current wall-clock time (#396).
+    pub fn touch_heartbeat(&self) {
+        self.touch_heartbeat_at(Self::now_unix_ms());
+    }
+
+    /// Pulses the worker liveness heartbeat with an explicit millisecond timestamp (#396).
+    pub fn touch_heartbeat_at(&self, now_ms: u64) {
+        self.header()
+            .worker_heartbeat_ms
+            .store(now_ms.max(1), Ordering::Release);
+    }
+
+    /// Returns `true` when the overlay worker has pulsed its heartbeat within `max_stale_ms` and
+    /// is not stuck mid-write with an odd `frame_seq` (#396).
+    pub fn is_worker_alive(&self, max_stale_ms: u64) -> bool {
+        self.is_worker_alive_at(Self::now_unix_ms(), max_stale_ms)
+    }
+
+    /// Deterministic version of [`Self::is_worker_alive`] taking an explicit `now_ms` clock (#396).
+    pub fn is_worker_alive_at(&self, now_ms: u64, max_stale_ms: u64) -> bool {
+        let hdr = self.header();
+        let hb = hdr.worker_heartbeat_ms.load(Ordering::Acquire);
+        if hb == 0 || now_ms.saturating_sub(hb) > max_stale_ms {
+            return false;
+        }
+        let seq = hdr.frame_seq.load(Ordering::Acquire);
+        if (seq & 1) != 0 {
+            let ws = hdr.write_started_ms.load(Ordering::Acquire);
+            if ws == 0 || now_ms.saturating_sub(ws) > max_stale_ms {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Pushes one navigation code into the SPSC ring buffer (`false` if ring is full).
+    ///
+    /// # Concurrency
+    /// Single-producer only: callers that may push from multiple threads (e.g. `gameinput` and
+    /// `vklive::hotkey`) must serialize calls externally (#396).
     pub fn push_nav(&self, code: u32) -> bool {
         let h = self.header();
         let w = h.nav_write_idx.load(Ordering::Relaxed);
@@ -414,6 +473,8 @@ impl OverlayShm {
         let hdr = self.header();
         let prev = hdr.frame_seq.load(Ordering::Relaxed);
         let odd = (prev.wrapping_add(1)) | 1;
+        hdr.write_started_ms
+            .store(Self::now_unix_ms(), Ordering::Release);
         hdr.frame_seq.store(odd, Ordering::Release);
         fence(Ordering::Release);
 
@@ -432,6 +493,7 @@ impl OverlayShm {
 
         fence(Ordering::Release);
         hdr.frame_seq.store(odd.wrapping_add(1), Ordering::Release);
+        hdr.write_started_ms.store(0, Ordering::Release);
         true
     }
 
@@ -697,5 +759,33 @@ mod tests {
         };
         assert!(meta2.seq > meta1.seq);
         assert_eq!(scratch, px2);
+    }
+
+    #[test]
+    fn worker_heartbeat_and_stuck_odd_seq_timeout_396() {
+        let dir = TempDir::new("heartbeat");
+        let path = dir.path().join("overlay.shm");
+
+        let host = OverlayShm::create(&path).unwrap();
+        let guest = OverlayShm::open(&path).unwrap();
+
+        // No heartbeat yet -> inactive.
+        assert!(!guest.is_worker_alive_at(10_000, OVERLAY_HEARTBEAT_STALE_MS));
+
+        // Fresh heartbeat -> active within stale window, inactive once expired.
+        host.touch_heartbeat_at(10_000);
+        assert!(guest.is_worker_alive_at(10_500, OVERLAY_HEARTBEAT_STALE_MS));
+        assert!(guest.is_worker_alive_at(12_000, OVERLAY_HEARTBEAT_STALE_MS));
+        assert!(!guest.is_worker_alive_at(12_001, OVERLAY_HEARTBEAT_STALE_MS));
+
+        // Writer stuck at odd frame_seq past stale window times out even if heartbeat was recent.
+        host.touch_heartbeat_at(20_000);
+        host.header().write_started_ms.store(17_000, Ordering::Release);
+        host.header().frame_seq.store(3, Ordering::Release);
+        assert!(!guest.is_worker_alive_at(20_000, OVERLAY_HEARTBEAT_STALE_MS));
+
+        // In-flight write within stale window stays alive.
+        host.header().write_started_ms.store(19_500, Ordering::Release);
+        assert!(guest.is_worker_alive_at(20_000, OVERLAY_HEARTBEAT_STALE_MS));
     }
 }

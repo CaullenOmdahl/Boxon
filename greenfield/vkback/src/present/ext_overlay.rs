@@ -12,9 +12,12 @@
 //! RGBA8 pixels and `(game_dim, ui_nits)` metadata exclusively through `boxon_formats::overlay_shm`.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
-use boxon_formats::overlay_shm::{DEFAULT_UI_NITS, OverlayFrameMeta, OverlayRead, OverlayShm, nav as shm_nav};
+use boxon_formats::overlay_shm::{
+    DEFAULT_UI_NITS, OVERLAY_HEARTBEAT_STALE_MS, OverlayFrameMeta, OverlayRead, OverlayShm,
+    nav as shm_nav,
+};
 
 /// Premultiplied RGBA8 external overlay panel geometry and HDR/dimming metadata.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -67,16 +70,25 @@ fn map_nav_code(act: u64) -> Option<u32> {
     }
 }
 
-/// Returns `true` when an external Slint overlay SHM mapping is active for this session.
+/// Returns `true` when an external Slint overlay SHM mapping is attached **and** its worker
+/// heartbeat is live (not missing, stale, or stuck mid-write at an odd `frame_seq`) (#396).
 #[inline]
 pub fn is_active() -> bool {
-    shm().is_some()
+    shm().is_some_and(is_shm_active)
+}
+
+#[inline]
+fn is_shm_active(s: &OverlayShm) -> bool {
+    // INVARIANT (#396): Require a live worker heartbeat before treating the external overlay as
+    // active so a dead or unstarted worker never masks inputs into an invisible panel; vkback
+    // falls back to its built-in F10 menu automatically.
+    s.is_worker_alive(OVERLAY_HEARTBEAT_STALE_MS)
 }
 
 /// Reads whether the external overlay sheet is currently open in shared memory.
 #[inline]
 pub fn is_open() -> bool {
-    shm().is_some_and(OverlayShm::is_open)
+    shm().is_some_and(|s| is_shm_active(s) && s.is_open())
 }
 
 /// Synchronizes `config_overlay` open state into the external overlay shared memory.
@@ -86,11 +98,16 @@ pub fn sync_open(open: bool) {
     }
 }
 
-/// Forwards a `config_overlay::NAV_*` (`1..=9`) action into the shared-memory SPSC nav ring.
+/// Forwards a `config_overlay::NAV_*` (`1..=10`) action into the shared-memory nav ring.
+///
+/// Serialized with a process-local mutex so concurrent callers (`gameinput` and `vklive::hotkey`)
+/// uphold the SPSC ring invariant (#396).
 pub fn push_nav(act: u64) {
+    static NAV_PUSH_LOCK: Mutex<()> = Mutex::new(());
     if let Some(s) = shm()
         && let Some(code) = map_nav_code(act)
     {
+        let _guard = NAV_PUSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = s.push_nav(code);
     }
 }
@@ -298,7 +315,7 @@ fn crop_meta_into(
 }
 
 fn compositor_params_from(s: &OverlayShm, menu_open: bool) -> (f32, f32) {
-    if !menu_open {
+    if !menu_open || !is_shm_active(s) {
         return (0.0, 0.0);
     }
     let (game_dim, ui_nits) = s.read_compositor_params();
@@ -361,6 +378,12 @@ mod tests {
 
         // Closed menu yields (0.0, 0.0) regardless of SHM params (INVARIANT #217).
         assert_eq!(compositor_params_from(&guest, false), (0.0, 0.0));
+        // Without a worker heartbeat, external overlay is inactive and does not dim the game (#396).
+        assert!(!is_shm_active(&guest));
+        assert_eq!(compositor_params_from(&guest, true), (0.0, 0.0));
+
+        host.touch_heartbeat();
+        assert!(is_shm_active(&guest));
 
         let px = vec![0xFFAA_BBCCu32; 16 * 8];
         assert!(host.write_frame(20, 10, 16, 8, 0.25, 250.0, &px));
@@ -435,6 +458,38 @@ mod tests {
         assert!(seq2 > seq1);
         assert_eq!((p2.x, p2.y, p2.w, p2.h), (30, 15, 8, 4));
         assert_eq!(out2, px2.as_slice());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inactive_without_heartbeat_and_falls_back_on_stale_or_stuck_writer_396() {
+        static SEQ: AtomicU32 = AtomicU32::new(200);
+        let dir = std::env::temp_dir().join(format!(
+            "vkback-ext-overlay-hb-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("overlay.shm");
+
+        let host = OverlayShm::create(&path).unwrap();
+        let guest = OverlayShm::open(&path).unwrap();
+
+        // No heartbeat -> inactive; compositor params return (0.0, 0.0).
+        assert!(!is_shm_active(&guest));
+        assert_eq!(compositor_params_from(&guest, true), (0.0, 0.0));
+
+        // Fresh heartbeat -> active.
+        host.touch_heartbeat();
+        assert!(is_shm_active(&guest));
+
+        // Expired heartbeat -> falls back to inactive.
+        let expired = OverlayShm::now_unix_ms().saturating_sub(OVERLAY_HEARTBEAT_STALE_MS + 500);
+        host.touch_heartbeat_at(expired.max(1));
+        assert!(!is_shm_active(&guest));
+        assert_eq!(compositor_params_from(&guest, true), (0.0, 0.0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

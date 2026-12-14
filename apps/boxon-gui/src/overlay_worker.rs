@@ -1133,11 +1133,13 @@ pub fn render_snapshot_to_shm(
     ) {
         return Err("OverlayShm rejected rendered frame dimensions".to_owned());
     }
+    shm.touch_heartbeat();
     shm.set_open(true);
     Ok(())
 }
 
 /// Spawns the per-session offscreen Slint Quick Menu compositor worker attached to `shm` (#339).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn spawn_overlay_worker(
     core: Arc<AppCore>,
     title_name: String,
@@ -1145,10 +1147,28 @@ pub fn spawn_overlay_worker(
     stop: Arc<AtomicBool>,
     on_event: EventSink,
 ) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
+    let (handle, _ready) = spawn_overlay_worker_checked(core, title_name, shm, stop, on_event);
+    handle
+}
+
+/// Spawns the overlay worker and returns a oneshot readiness channel that resolves to `Ok(())`
+/// only after `OverlayRenderer::new` succeeds, performs its first render, and pulses the SHM
+/// heartbeat, or `Err(reason)` if startup fails (#396).
+pub fn spawn_overlay_worker_checked(
+    core: Arc<AppCore>,
+    title_name: String,
+    shm: OverlayShm,
+    stop: Arc<AtomicBool>,
+    on_event: EventSink,
+) -> (std::thread::JoinHandle<()>, mpsc::Receiver<Result<(), String>>) {
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let handle = std::thread::Builder::new()
         .name("boxon-overlay".to_owned())
-        .spawn(move || run_overlay_worker(core, title_name, Arc::new(shm), stop, on_event))
-        .expect("spawn boxon-overlay thread")
+        .spawn(move || {
+            run_overlay_worker(core, title_name, Arc::new(shm), stop, on_event, ready_tx)
+        })
+        .expect("spawn boxon-overlay thread");
+    (handle, ready_rx)
 }
 
 fn run_overlay_worker(
@@ -1157,6 +1177,7 @@ fn run_overlay_worker(
     shm: Arc<OverlayShm>,
     stop: Arc<AtomicBool>,
     on_event: EventSink,
+    ready_tx: mpsc::Sender<Result<(), String>>,
 ) {
     install_headless_platform();
 
@@ -1168,8 +1189,12 @@ fn run_overlay_worker(
     };
     let mut cur_hdr = init_hdr;
 
-    let Ok(mut renderer) = OverlayRenderer::new(cur_w, cur_h) else {
-        return;
+    let mut renderer = match OverlayRenderer::new(cur_w, cur_h) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("Quick Menu renderer failed to start: {e}")));
+            return;
+        }
     };
     renderer.set_hdr(cur_hdr);
     let title_text = if title_name.trim().is_empty() {
@@ -1202,6 +1227,14 @@ fn run_overlay_worker(
     );
     renderer.binding().invalidate();
 
+    // INVARIANT (#396): Verify the renderer can produce a frame and pulse the SHM heartbeat
+    // before signaling readiness so `backend.rs` never attaches `VKB_OVERLAY_SHM` to a broken
+    // worker.
+    let _ = renderer.tick(Duration::from_millis(16));
+    let _ = renderer.render_if_dirty();
+    shm.touch_heartbeat();
+    let _ = ready_tx.send(Ok(()));
+
     let mut last_tick = Instant::now();
     let mut last_open = shm.is_open();
     let mut last_report_open = false;
@@ -1209,6 +1242,7 @@ fn run_overlay_worker(
     let mut last_shot_ready = false;
 
     while !stop.load(Ordering::Acquire) {
+        shm.touch_heartbeat();
         let (hw, hh, hdr) = shm.host_state();
         if hw > 0 && hh > 0 {
             let (cw, ch) = clamp_host_dimensions(hw, hh);

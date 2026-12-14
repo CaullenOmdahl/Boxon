@@ -1964,4 +1964,19 @@ precision = 2
         MIP_DROP.store(0, Ordering::Relaxed);
         clear_governor_decision();
     }
+
+    #[test]
+    fn toggle_opens_builtin_menu_when_ext_overlay_inactive_396() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::present::ext_overlay::is_active());
+        OPEN.store(false, Ordering::Relaxed);
+        {
+            let mut st = state().lock().unwrap();
+            *st = OverlayState { initialized: true, ..Default::default() };
+        }
+        nav(NAV_TOGGLE);
+        assert!(is_open(), "NAV_TOGGLE must open built-in F10 menu when ext_overlay is inactive");
+        nav(NAV_BACK);
+        assert!(!is_open(), "NAV_BACK must close built-in F10 menu when ext_overlay is inactive");
+    }
 }
