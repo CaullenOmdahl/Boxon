@@ -99,6 +99,7 @@ impl Presenter {
                 hud_cached_rect: None,
                 menu_scratch: Vec::new(),
                 ext_panel_cache: super::ext_overlay::PanelCache::new(),
+                ext_config_epoch: 0,
                 pacer: super::pacer::FramePacer::default(),
                 present_wait_fn: (d.present_wait && crate::envc!("VKB_PRESENT_WAIT").map_or(true, |v| v != "0"))
                     .then(|| ash::khr::present_wait::Device::new(&d.instance, &d.dev)),

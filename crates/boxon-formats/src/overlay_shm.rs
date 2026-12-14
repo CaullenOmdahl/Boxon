@@ -22,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Shared-memory header magic (`BXOVSHM1`).
 pub const OVERLAY_SHM_MAGIC: [u8; 8] = *b"BXOVSHM1";
 /// Wire contract version.
-pub const OVERLAY_SHM_VERSION: u32 = 3;
+pub const OVERLAY_SHM_VERSION: u32 = 4;
 /// Maximum age (in milliseconds) of the overlay worker heartbeat before `vkback` treats the
 /// external overlay as dead and falls back to its built-in F10 menu (#396).
 pub const OVERLAY_HEARTBEAT_STALE_MS: u64 = 2_000;
@@ -79,6 +79,9 @@ pub struct OverlayShmHeader {
     /// Unix-epoch timestamp (ms) recorded when `write_frame_for_epoch` sets `frame_seq` odd,
     /// cleared back to `0` once `frame_seq` becomes even (#396).
     pub write_started_ms: AtomicU64,
+    /// Monotonic counter bumped by the overlay worker after saving `overlay.conf` so `vkback`
+    /// reloads live settings without waiting for a relaunch (#393).
+    pub config_epoch: AtomicU32,
 }
 
 /// Byte offset of the pixel region from the start of the mapping (128-byte aligned).
@@ -171,6 +174,7 @@ impl OverlayShm {
             }
             hdr.worker_heartbeat_ms = AtomicU64::new(0);
             hdr.write_started_ms = AtomicU64::new(0);
+            hdr.config_epoch = AtomicU32::new(0);
         }
         fence(Ordering::Release);
         Ok(shm)
@@ -314,6 +318,19 @@ impl OverlayShm {
     /// Returns the current open-session epoch (incremented on each `true -> false` close).
     pub fn open_epoch(&self) -> u32 {
         self.header().open_epoch.load(Ordering::Acquire)
+    }
+
+    /// Advances the config-reload epoch after saving `overlay.conf`, returning the new epoch (#393).
+    pub fn bump_config_epoch(&self) -> u32 {
+        self.header()
+            .config_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// Returns the current config-reload epoch published by the overlay worker (#393).
+    pub fn config_epoch(&self) -> u32 {
+        self.header().config_epoch.load(Ordering::Acquire)
     }
 
     /// Publishes current host swapchain dimensions and HDR10 status from `vkback`.
@@ -787,5 +804,20 @@ mod tests {
         // In-flight write within stale window stays alive.
         host.header().write_started_ms.store(19_500, Ordering::Release);
         assert!(guest.is_worker_alive_at(20_000, OVERLAY_HEARTBEAT_STALE_MS));
+    }
+
+    #[test]
+    fn config_epoch_bumps_monotonically_across_host_and_guest_393() {
+        let dir = TempDir::new("cfg-epoch");
+        let path = dir.path().join("overlay.shm");
+
+        let host = OverlayShm::create(&path).unwrap();
+        let guest = OverlayShm::open(&path).unwrap();
+
+        assert_eq!(guest.config_epoch(), 0);
+        assert_eq!(host.bump_config_epoch(), 1);
+        assert_eq!(guest.config_epoch(), 1);
+        assert_eq!(host.bump_config_epoch(), 2);
+        assert_eq!(guest.config_epoch(), 2);
     }
 }

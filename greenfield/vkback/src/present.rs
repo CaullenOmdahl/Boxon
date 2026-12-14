@@ -367,6 +367,7 @@ struct Presenter {
     hud_cached_rect: Option<(u32, u32, u32, u32)>,
     menu_scratch: Vec<u32>,
     ext_panel_cache: ext_overlay::PanelCache,
+    ext_config_epoch: u32,
     pacer: FramePacer,
     present_wait_fn: Option<ash::khr::present_wait::Device>,
     next_present_id: u64,
@@ -890,6 +891,11 @@ impl Presenter {
                 self.extent.height,
                 self.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT,
             );
+            // INVARIANT (#393): Reload `overlay.conf` before reading `fps_limit()` below so
+            // mid-session Quick Menu changes take effect on the very next frame.
+            if ext_overlay::poll_config_epoch(&mut self.ext_config_epoch) {
+                crate::config_overlay::reload_from_disk();
+            }
             let (quit_req, shot_req) = ext_overlay::take_quit_and_shot();
             if shot_req {
                 crate::hotkey::key(0x78);
