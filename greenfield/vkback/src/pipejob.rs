@@ -230,8 +230,8 @@ pub fn make_gpl(dev: &ash::Device, cache: vk::PipelineCache, gpl: Option<&crate:
     r
 }
 
-/// [`make`] with extra creation flags for a compute pipeline (the offline cost tool's capture
-/// flags, vk-xlcost): the same SPIR-V patches and subgroup sizes as a run.
+/// [`make`] with extra creation flags for a compute or graphics pipeline (the offline cost tool's
+/// capture flags, vk-xlcost): the same SPIR-V patches and subgroup sizes as a run.
 pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: vk::PipelineCreateFlags) -> Result<vk::Pipeline, String> {
     make_with_gpl(dev, cache, None, job, extra)
 }
@@ -313,7 +313,7 @@ pub fn make_with_gpl(
                 {
                     res
                 } else {
-                    make_gfx(dev, cache, g, &sci, job.layout, &uses)
+                    make_gfx(dev, cache, g, &sci, job.layout, &uses, extra)
                 }
             }
             None => {
@@ -425,7 +425,7 @@ pub(crate) fn depth_clip(clip: bool, ext: bool) -> (bool, Option<vk::PipelineRas
     }
 }
 
-fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::PipelineShaderStageCreateInfo], layout: vk::PipelineLayout, uses: &crate::pipestate::SpirvUses) -> Result<vk::Pipeline, String> {
+fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::PipelineShaderStageCreateInfo], layout: vk::PipelineLayout, uses: &crate::pipestate::SpirvUses, extra: vk::PipelineCreateFlags) -> Result<vk::Pipeline, String> {
     use crate::fmt;
     let g = &gx.g;
     let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&gx.vbinds).vertex_attribute_descriptions(&gx.vattrs);
@@ -552,7 +552,7 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
     let dyn_states = dynamic_states(is_mesh, strides_dynamic(gx.vbinds.len()), VRS_DYNAMIC.load(std::sync::atomic::Ordering::Relaxed));
     let dy =vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
     let mut ri = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&cfmt).depth_attachment_format(if fmt::is_depth(dfmt) { dfmt } else { vk::Format::UNDEFINED }).stencil_attachment_format(if fmt::has_stencil(dfmt) { dfmt } else { vk::Format::UNDEFINED });
-    let mut ci = vk::GraphicsPipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stages(sci);
+    let mut ci = vk::GraphicsPipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT | extra).stages(sci);
     if !is_mesh {
         ci = ci.vertex_input_state(&vi).input_assembly_state(&ia);
     }
