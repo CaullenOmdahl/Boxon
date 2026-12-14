@@ -48,9 +48,9 @@ use crate::gamepad::{ConnectedPad, HostGamepad, PadButton};
 use crate::gpu::{self, AutoTuneReport, MeasuredGpuProbe, TuneGoal};
 use crate::keys::{self, EditOp as KeyEditOp};
 use crate::overlay_worker::{
-    DYNAMIC_GOVERNOR_LABELS, FPS_LIMIT_LABELS, UI_NITS_LABELS, apply_fps_index, apply_report_tag,
-    apply_ui_nits_index, default_report_summary, dynamic_governor_index, fps_index_from_cfg,
-    infer_report_kind,
+    DYNAMIC_GOVERNOR_LABELS, DYNAMIC_GOVERNOR_VALUES, FPS_LIMIT_LABELS, UI_NITS_LABELS,
+    apply_fps_index, apply_report_tag, apply_ui_nits_index, default_report_summary,
+    dynamic_governor_index, fps_index_from_cfg, infer_report_kind, is_portwatch_launch_mode,
     ui_nits_index, wrap_step,
 };
 use crate::presets::{self, PortablePreset, PresetImportPreview, PresetOrigin};
@@ -1761,16 +1761,46 @@ impl ControllerState {
                         );
                     }
                     "tune.dynamic-governor" => {
-                        set_sel(
-                            item,
-                            &DYNAMIC_GOVERNOR_LABELS,
-                            dynamic_governor_index(&cfg.dynamic_profile),
-                        );
-                        // INVARIANT (#398, Rule 15): Disable until #211 wires a live runtime governor.
-                        item.disabled = true;
-                        item.disabled_reason = SharedString::from(
-                            "Unavailable — dynamic governor is not wired to runtime yet (#211).",
-                        );
+                        // INVARIANT (#211, Rule 8 & Rule 10): Dynamic governor is opt-in ("off" by
+                        // default), locked off in PortWatch, and stepping from a locked Series S/X
+                        // profile transitions to Custom mode so console profiles stay deterministic.
+                        if is_portwatch_launch_mode(&cfg.launch_mode) {
+                            set_sel(item, &DYNAMIC_GOVERNOR_LABELS, 0);
+                            item.disabled = true;
+                            item.disabled_reason =
+                                SharedString::from("Locked off in PortWatch mode.");
+                            item.consequence = SharedString::default();
+                        } else {
+                            let eff_raw = if matches!(
+                                cfg.console_profile.as_str(),
+                                "series-s" | "series-x"
+                            ) {
+                                "off"
+                            } else {
+                                cfg.dynamic_profile.as_str()
+                            };
+                            set_sel(
+                                item,
+                                &DYNAMIC_GOVERNOR_LABELS,
+                                dynamic_governor_index(eff_raw),
+                            );
+                            item.disabled = false;
+                            item.disabled_reason = SharedString::default();
+                            item.consequence = if matches!(
+                                cfg.console_profile.as_str(),
+                                "series-s" | "series-x"
+                            ) {
+                                SharedString::from(
+                                    "Locked off on console profiles — stepping switches to Custom mode.",
+                                )
+                            } else if eff_raw != "off" {
+                                SharedString::from(
+                                    "Adapts render scale (0.67x-1.00x), RCAS sharpening, and detile budget to hold target FPS.",
+                                )
+                            } else {
+                                SharedString::default()
+                            };
+                        }
                     }
                     "tune.ray-tracing" => {
                         item.checked = cfg.rt_enabled;
@@ -2867,8 +2897,15 @@ impl ControllerState {
                 customizes_locked = true;
             }
             "tune.dynamic-governor" => {
-                // Disabled until #211 wires a live runtime governor (#398, Rule 15).
-                return false;
+                // INVARIANT (#211, Rule 8 & Rule 10): Never enable in PortWatch; stepping from a
+                // locked Series S/X profile transitions to Custom mode via `customizes_locked`.
+                if is_portwatch_launch_mode(&cfg.launch_mode) {
+                    return false;
+                }
+                let cur = dynamic_governor_index(&cfg.dynamic_profile);
+                let next = wrap_step(cur, DYNAMIC_GOVERNOR_VALUES.len(), delta);
+                cfg.dynamic_profile = DYNAMIC_GOVERNOR_VALUES[next].to_owned();
+                customizes_locked = true;
             }
             "tune.ray-tracing" => {
                 cfg.rt_enabled = !cfg.rt_enabled;
@@ -4891,15 +4928,8 @@ mod tests {
                         let before = core.config();
                         app_state.invoke_step(SharedString::from(id), 1);
                         let after = core.config();
-                        // graphics-card with empty detected GPU list is legitimately a no-op;
-                        // tune.dynamic-governor is explicitly disabled until #211 wires runtime (#398).
-                        if id == "tune.dynamic-governor" {
-                            assert!(
-                                item.disabled && !item.disabled_reason.is_empty(),
-                                "unwired tune.dynamic-governor must be disabled with a reason (#398)"
-                            );
-                            assert_eq!(before, after);
-                        } else if id != "system.graphics-card" {
+                        // graphics-card with empty detected GPU list is legitimately a no-op.
+                        if id != "system.graphics-card" {
                             assert_ne!(
                                 before, after,
                                 "interactive selector/toggle {id} did not persist any GlobalConfig change"
@@ -5973,5 +6003,70 @@ mod tests {
             initial_decodes,
             "warm-cache sync_library must not re-decode unchanged artwork files"
         );
+    }
+
+    #[test]
+    fn tune_dynamic_governor_steps_to_custom_and_locks_off_in_portwatch_211() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().expect("BoxonApp");
+        let _ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+        let s = app.global::<AppState>();
+
+        let find_gov = || {
+            let mut found = None;
+            for sec in s.get_tune_sections().iter() {
+                for item in sec.items.iter() {
+                    if item.id.as_str() == "tune.dynamic-governor" {
+                        found = Some(item);
+                    }
+                }
+            }
+            found.expect("tune.dynamic-governor row")
+        };
+
+        // Default locked Series S profile starts Off and enabled (stepping switches to Custom).
+        let row0 = find_gov();
+        assert!(!row0.disabled);
+        assert_eq!(row0.index, 0);
+        assert_eq!(core.config().console_profile, "series-s");
+        assert_eq!(core.config().dynamic_profile, "off");
+
+        // Stepping enables 30 FPS target, transitions console_profile to Custom, and syncs overlay.conf.
+        s.invoke_step(SharedString::from("tune.dynamic-governor"), 1);
+        assert_eq!(core.config().console_profile, "custom");
+        assert_eq!(core.config().dynamic_profile, "30");
+        assert_eq!(find_gov().index, 1);
+        let ov_text = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(ov_text.contains("dynamic_profile = on\n"));
+        assert!(ov_text.contains("dynamic_target_fps = 30\n"));
+
+        // Stepping cycles 30 -> 45 -> 60 -> off.
+        s.invoke_step(SharedString::from("tune.dynamic-governor"), 1);
+        assert_eq!(core.config().dynamic_profile, "45");
+        s.invoke_step(SharedString::from("tune.dynamic-governor"), 1);
+        assert_eq!(core.config().dynamic_profile, "60");
+        s.invoke_step(SharedString::from("tune.dynamic-governor"), 1);
+        assert_eq!(core.config().dynamic_profile, "off");
+
+        // PortWatch locks dynamic governor off and rejects steps (#211, Rule 8).
+        let mut pw_cfg = core.config();
+        pw_cfg.launch_mode = "portwatch_rt_on".to_owned();
+        pw_cfg.dynamic_profile = "60".to_owned();
+        core.save_and_sync_overlay(pw_cfg).unwrap();
+        s.invoke_step(SharedString::from("tune.dynamic-governor"), 1);
+        assert_eq!(
+            core.config().dynamic_profile,
+            "60",
+            "PortWatch must reject tune.dynamic-governor step"
+        );
+        // Re-syncing UI must display Off + disabled in PortWatch.
+        _ctrl.inner.borrow().sync_tune(&app);
+        let row_pw = find_gov();
+        assert!(row_pw.disabled);
+        assert_eq!(row_pw.index, 0);
+        assert!(!row_pw.disabled_reason.is_empty());
     }
 }
