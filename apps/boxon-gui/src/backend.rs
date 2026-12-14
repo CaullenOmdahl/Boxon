@@ -117,6 +117,9 @@ pub struct AppState {
     pub skip_warm: Arc<AtomicBool>,
     pub session_logs: Arc<Mutex<Vec<String>>>,
     pub log_batcher: Arc<SessionLogBatcher>,
+    /// Set while the self-updater is downloading or installing a release so `launch_title` and
+    /// `warm_title` cannot race with runtime binary replacement (`#326`).
+    pub updating: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -153,6 +156,7 @@ impl AppState {
             skip_warm: Arc::new(AtomicBool::new(false)),
             session_logs: Arc::new(Mutex::new(Vec::new())),
             log_batcher: Arc::new(SessionLogBatcher::default()),
+            updating: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -594,7 +598,12 @@ pub async fn launch_title(
         LaunchStatus::Running
     };
     {
+        // INVARIANT (#326): Check `updating` under `launch_state` mutex so `install_update`
+        // cannot slip between checking `is_active()` and starting binary replacement.
         let mut lg = launch_state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.updating.load(Ordering::Acquire) {
+            return Err("An update is currently being installed; wait for it to finish before launching.".to_owned());
+        }
         if lg.is_active() {
             return Err("Stop the current session before launching another.".to_owned());
         }
@@ -917,6 +926,9 @@ pub async fn warm_title(
         let mut lg = launch_state.lock().unwrap_or_else(|e| e.into_inner());
         if lg.is_active() {
             return Err("Stop or wait for the active process before preparing shaders.".to_owned());
+        }
+        if state.updating.load(Ordering::Acquire) {
+            return Err("An update is currently being installed; wait for it to finish before preparing shaders.".to_owned());
         }
         *lg = LaunchStatus::Warming;
     }

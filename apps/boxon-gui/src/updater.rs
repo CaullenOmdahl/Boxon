@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
@@ -135,14 +137,37 @@ pub async fn check_for_updates(
     })
 }
 
+/// RAII guard that holds `AppState::updating` for the duration of `install_update` (`#326`).
+struct UpdateInProgressGuard(Arc<AtomicBool>);
+
+impl UpdateInProgressGuard {
+    fn acquire(flag: &Arc<AtomicBool>) -> Result<Self, String> {
+        if flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("An update is already in progress.".to_owned());
+        }
+        Ok(Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for UpdateInProgressGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[tauri::command]
-// INVARIANT (#318): Refuse self-updates while a game session or shader warm is active, verify
-// every downloaded asset against `SHA256SUMS.txt`, and hold `/tmp/boxon-smoke-gate.lock` across
-// shared Linux cache replacements before touching any installed binary.
+// INVARIANT (#318, #326): Refuse self-updates while a game session or shader warm is active,
+// hold `AppState::updating` across the entire download+install lifecycle so `launch_title` and
+// `warm_title` cannot race, verify every downloaded asset against `SHA256SUMS.txt`, and hold
+// `/tmp/boxon-smoke-gate.lock` across shared Linux cache replacements before touching any binary.
 pub async fn install_update(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<InstallUpdateResult, String> {
+    let _update_guard = UpdateInProgressGuard::acquire(&state.updating)?;
     if state
         .launch_state
         .lock()
@@ -197,6 +222,14 @@ pub async fn install_update(
         companions.push((extra.name.clone(), p));
     }
 
+    if state
+        .launch_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_active()
+    {
+        return Err("A game or shader preparation became active; aborting update before modifying files.".to_owned());
+    }
     emit_progress(&app, "installing", 1, 1, "Applying verified update...");
     let version_str = rel.tag_name.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
@@ -217,15 +250,37 @@ pub fn skip_update_version(state: State<'_, AppState>, version: String) -> Resul
     save_global_config(&path, &cfg).map_err(|e| e.to_string())
 }
 
+/// Resolves the executable path to spawn when relaunching after an in-place update (`#326`).
+///
+/// On Linux, atomically replacing the running binary via `rename` causes `/proc/self/exe` (and
+/// therefore `std::env::current_exe()`) to carry a trailing `" (deleted)"` suffix. Stripping that
+/// suffix targets the newly installed binary at the original path.
+pub fn resolve_relaunch_path(
+    appimage_env: Option<&str>,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(p) = appimage_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    let exe = current_exe?;
+    if exe.as_os_str().is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    if let Some(s) = exe.to_str()
+        && let Some(stripped) = s.strip_suffix(" (deleted)")
+    {
+        return Some(PathBuf::from(stripped));
+    }
+    Some(exe.to_path_buf())
+}
+
 #[tauri::command]
 pub fn relaunch_after_update(app: AppHandle) -> Result<(), String> {
-    let target = std::env::var_os("APPIMAGE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_exe().unwrap_or_default());
-    if target.as_os_str().is_empty() {
-        return Err("Could not determine launcher executable path.".to_owned());
-    }
+    let appimage = std::env::var("APPIMAGE").ok();
+    let cur = std::env::current_exe().ok();
+    let target = resolve_relaunch_path(appimage.as_deref(), cur.as_deref())
+        .ok_or_else(|| "Could not determine launcher executable path.".to_owned())?;
     Command::new(&target)
         .spawn()
         .map_err(|e| format!("Failed to relaunch {}: {e}", target.display()))?;
@@ -416,13 +471,31 @@ pub fn verify_sha256_file(path: &Path, expected_hex: &str) -> Result<(), String>
     Ok(())
 }
 
-fn default_cache_bin_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".cache/boxon-vulkan/bin");
+/// Resolves the Linux runtime cache bin directory with the same precedence as `runner.rs`
+/// (`BOXON_BIN_DIR` -> `$XDG_CACHE_HOME/boxon-vulkan/bin` -> `$HOME/.cache/boxon-vulkan/bin`).
+// INVARIANT (#326): Keep precedence identical to `runner::default_runtime_bin_dir` (Rule 10).
+pub fn resolve_cache_bin_dir(
+    boxon_bin_dir: Option<&str>,
+    xdg_cache_home: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    if let Some(p) = boxon_bin_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(xdg) = xdg_cache_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(xdg).join("boxon-vulkan/bin");
+    }
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(h).join(".cache/boxon-vulkan/bin");
     }
     PathBuf::from("/tmp/boxon-vulkan/bin")
+}
+
+fn default_cache_bin_dir() -> PathBuf {
+    let bin_override = std::env::var("BOXON_BIN_DIR").ok();
+    let xdg = std::env::var("XDG_CACHE_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_cache_bin_dir(bin_override.as_deref(), xdg.as_deref(), home.as_deref())
 }
 
 pub fn detect_install_kind() -> InstallKind {
@@ -595,7 +668,9 @@ fn apply_verified_install(
             {
                 let bin_src = staging.path().join("bin");
                 let lib_src = staging.path().join("lib/boxon");
-                // Hold the host GPU/bin lock across runtime replacement when targeting shared cache.
+                // Hold the host GPU/bin lock across runtime replacement when targeting shared cache,
+                // atomically replacing every file in `bin/` and `lib/boxon/` (preserving symlinks)
+                // without non-atomic in-place `cp -a` overwrites (#326).
                 let cmd_res = Command::new("flock")
                     .arg("-w")
                     .arg("10")
@@ -604,9 +679,21 @@ fn apply_verified_install(
                     .arg("-c")
                     .arg(
                         "set -e; src_bin=\"$1\"; src_lib=\"$2\"; dst_bin=\"$3\"; dst_lib=\"$4\"; exe_dst=\"$5\"; \
-                         mkdir -p \"$dst_bin\" \"$dst_lib\"; \
-                         if [ -f \"$src_bin/boxon-gui\" ]; then cp -f \"$src_bin/boxon-gui\" \"$exe_dst.tmp.$$\" && chmod 755 \"$exe_dst.tmp.$$\" && mv -f \"$exe_dst.tmp.$$\" \"$exe_dst\"; cp -f \"$exe_dst\" \"$dst_lib/boxon-gui.tmp.$$\" && mv -f \"$dst_lib/boxon-gui.tmp.$$\" \"$dst_lib/boxon-gui\"; fi; \
-                         if [ -d \"$src_lib\" ]; then cp -a \"$src_lib/.\" \"$dst_lib/\"; fi",
+                         copy_tree_atomic() { \
+                           s=\"$1\"; d=\"$2\"; [ -d \"$s\" ] || return 0; mkdir -p \"$d\"; \
+                           (cd \"$s\" && find . -mindepth 1) | while IFS= read -r rel; do \
+                             rel=\"${rel#./}\"; sp=\"$s/$rel\"; dp=\"$d/$rel\"; \
+                             if [ -L \"$sp\" ]; then mkdir -p \"$(dirname \"$dp\")\"; ln -snf \"$(readlink \"$sp\")\" \"$dp\"; \
+                             elif [ -d \"$sp\" ]; then mkdir -p \"$dp\"; \
+                             elif [ -f \"$sp\" ]; then mkdir -p \"$(dirname \"$dp\")\"; tmp=\"$dp.boxon-upd.$$\"; cp -p \"$sp\" \"$tmp\" && mv -f \"$tmp\" \"$dp\"; fi; \
+                           done; \
+                         }; \
+                         copy_tree_atomic \"$src_bin\" \"$dst_bin\"; \
+                         if [ -f \"$src_bin/boxon-gui\" ] && [ \"$exe_dst\" != \"$dst_bin/boxon-gui\" ]; then \
+                           mkdir -p \"$(dirname \"$exe_dst\")\"; \
+                           tmp=\"$exe_dst.boxon-upd.$$\"; cp -p \"$src_bin/boxon-gui\" \"$tmp\" && chmod 755 \"$tmp\" && mv -f \"$tmp\" \"$exe_dst\"; \
+                         fi; \
+                         copy_tree_atomic \"$src_lib\" \"$dst_lib\"",
                     )
                     .arg("--")
                     .arg(&bin_src)
@@ -644,14 +731,7 @@ fn apply_verified_install(
             })
         }
         InstallKind::Windows { exe } => {
-            let old = PathBuf::from(format!("{}.old", exe.display()));
-            let _ = std::fs::remove_file(&old);
-            std::fs::rename(exe, &old)
-                .map_err(|e| format!("Could not move running executable aside: {e}"))?;
-            if let Err(err) = std::fs::copy(primary_file, exe) {
-                let _ = std::fs::rename(&old, exe);
-                return Err(format!("Failed writing updated executable: {err}"));
-            }
+            replace_file_with_old_backup(primary_file, exe)?;
             if let Some((_, rt_src)) = companions.iter().find(|(n, _)| n == "boxon-windows-x86_64.exe")
                 && let Some(dir) = exe.parent()
             {
@@ -660,12 +740,7 @@ fn apply_verified_install(
                 } else {
                     dir.join("boxon.exe")
                 };
-                let rt_old = PathBuf::from(format!("{}.old", target_rt.display()));
-                let _ = std::fs::remove_file(&rt_old);
-                if target_rt.exists() {
-                    let _ = std::fs::rename(&target_rt, &rt_old);
-                }
-                let _ = std::fs::copy(rt_src, &target_rt);
+                replace_file_with_old_backup(rt_src, &target_rt)?;
             }
             Ok(InstallUpdateResult {
                 applied: true,
@@ -808,9 +883,8 @@ fn apply_unpacked_tree(
     }
     if let Some(exe_dst) = gui_exe_override {
         let gui_src = bin_src.join("boxon-gui");
-        if gui_src.is_file() {
+        if gui_src.is_file() && exe_dst != bin_dst.join("boxon-gui") {
             atomic_replace_file(&gui_src, exe_dst)?;
-            atomic_replace_file(&gui_src, &lib_dst.join("boxon-gui"))?;
         }
     }
     let lib_src = unpacked.join("lib/boxon");
@@ -839,6 +913,25 @@ fn copy_tree_atomic(src: &Path, dst: &Path) -> Result<(), String> {
         } else if meta.is_file() {
             atomic_replace_file(&path, &target)?;
         }
+    }
+    Ok(())
+}
+
+/// Replaces `dst` with `src` by moving any existing `dst` aside to `dst.old` first, and restores
+/// `dst.old` if copying `src` fails (`#326`).
+fn replace_file_with_old_backup(src: &Path, dst: &Path) -> Result<(), String> {
+    let old = PathBuf::from(format!("{}.old", dst.display()));
+    let _ = std::fs::remove_file(&old);
+    let had_existing = dst.exists();
+    if had_existing {
+        std::fs::rename(dst, &old)
+            .map_err(|e| format!("Could not move existing {} aside: {e}", dst.display()))?;
+    }
+    if let Err(err) = std::fs::copy(src, dst) {
+        if had_existing {
+            let _ = std::fs::rename(&old, dst);
+        }
+        return Err(format!("Failed writing updated {}: {err}", dst.display()));
     }
     Ok(())
 }
@@ -1046,5 +1139,72 @@ bad-line
             let link = std::fs::read_link(lib_dst.join("wine/x86_64-unix/boxon_vkback.so")).unwrap();
             assert_eq!(link, PathBuf::from("../../libvkback_unix.so"));
         }
+    }
+
+    #[test]
+    fn relaunch_path_strips_linux_deleted_suffix_and_prefers_appimage() {
+        assert_eq!(
+            resolve_relaunch_path(
+                Some("/opt/Boxon-0.13.0-x86_64.AppImage"),
+                Some(Path::new("/tmp/.mount/AppRun (deleted)"))
+            ),
+            Some(PathBuf::from("/opt/Boxon-0.13.0-x86_64.AppImage"))
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            resolve_relaunch_path(None, Some(Path::new("/home/u/.local/bin/boxon-gui (deleted)"))),
+            Some(PathBuf::from("/home/u/.local/bin/boxon-gui"))
+        );
+        assert_eq!(
+            resolve_relaunch_path(None, Some(Path::new("/home/u/.local/bin/boxon-gui"))),
+            Some(PathBuf::from("/home/u/.local/bin/boxon-gui"))
+        );
+        assert_eq!(resolve_relaunch_path(None, None), None);
+    }
+
+    #[test]
+    fn resolve_cache_bin_dir_matches_runner_precedence() {
+        assert_eq!(
+            resolve_cache_bin_dir(Some("/tmp/private-bin"), Some("/xdg"), Some("/home/u")),
+            PathBuf::from("/tmp/private-bin")
+        );
+        assert_eq!(
+            resolve_cache_bin_dir(Some("  "), Some("/xdg-cache"), Some("/home/u")),
+            PathBuf::from("/xdg-cache/boxon-vulkan/bin")
+        );
+        assert_eq!(
+            resolve_cache_bin_dir(None, None, Some("/home/u")),
+            PathBuf::from("/home/u/.cache/boxon-vulkan/bin")
+        );
+        assert_eq!(
+            resolve_cache_bin_dir(None, None, None),
+            PathBuf::from("/tmp/boxon-vulkan/bin")
+        );
+    }
+
+    #[test]
+    fn update_guard_blocks_concurrent_installs_and_releases_on_drop() {
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let _g1 = UpdateInProgressGuard::acquire(&flag).unwrap();
+            assert!(flag.load(Ordering::Acquire));
+            let err = UpdateInProgressGuard::acquire(&flag).err().unwrap();
+            assert!(err.contains("already in progress"), "{err}");
+        }
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(UpdateInProgressGuard::acquire(&flag).is_ok());
+    }
+
+    #[test]
+    fn replace_file_with_old_backup_rolls_back_on_copy_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("boxon-release.exe");
+        std::fs::write(&dst, b"original-runtime").unwrap();
+        let missing_src = tmp.path().join("does-not-exist.exe");
+
+        let err = replace_file_with_old_backup(&missing_src, &dst).unwrap_err();
+        assert!(err.contains("Failed writing updated"), "{err}");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"original-runtime");
+        assert!(!tmp.path().join("boxon-release.exe.old").exists());
     }
 }
