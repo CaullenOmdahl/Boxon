@@ -126,6 +126,24 @@ pub fn take_quit_and_shot() -> (bool, bool) {
     })
 }
 
+/// Checks whether the overlay worker bumped `config_epoch` since `last_seen` (#393).
+///
+/// Updates `*last_seen` and returns `true` once per epoch change so the presenter can reload
+/// `overlay.conf` without polling the filesystem on steady frames.
+pub fn poll_config_epoch(last_seen: &mut u32) -> bool {
+    shm().is_some_and(|s| poll_config_epoch_from(s, last_seen))
+}
+
+fn poll_config_epoch_from(s: &OverlayShm, last_seen: &mut u32) -> bool {
+    let cur = s.config_epoch();
+    if cur != *last_seen {
+        *last_seen = cur;
+        true
+    } else {
+        false
+    }
+}
+
 fn read_panel_from(s: &OverlayShm, dst: &mut Vec<u32>) -> Option<OverlayPanel> {
     let meta = s.read_frame_into(dst)?;
     if meta.w == 0 || meta.h == 0 {
@@ -490,6 +508,35 @@ mod tests {
         host.touch_heartbeat_at(expired.max(1));
         assert!(!is_shm_active(&guest));
         assert_eq!(compositor_params_from(&guest, true), (0.0, 0.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_config_epoch_fires_once_per_bump_393() {
+        static SEQ: AtomicU32 = AtomicU32::new(300);
+        let dir = std::env::temp_dir().join(format!(
+            "vkback-ext-overlay-cfg-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("overlay.shm");
+
+        let host = OverlayShm::create(&path).unwrap();
+        let guest = OverlayShm::open(&path).unwrap();
+        let mut last_seen = 0u32;
+
+        assert!(!poll_config_epoch_from(&guest, &mut last_seen));
+        host.bump_config_epoch();
+        assert!(poll_config_epoch_from(&guest, &mut last_seen));
+        assert_eq!(last_seen, 1);
+        assert!(!poll_config_epoch_from(&guest, &mut last_seen));
+
+        host.bump_config_epoch();
+        assert!(poll_config_epoch_from(&guest, &mut last_seen));
+        assert_eq!(last_seen, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

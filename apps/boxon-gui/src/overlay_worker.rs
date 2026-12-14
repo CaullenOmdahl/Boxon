@@ -310,14 +310,14 @@ fn build_overlay_items(core: &AppCore) -> (Vec<SettingItem>, Vec<PortablePreset>
         selector(
             "overlay.preset",
             "Preset",
-            "Switches graphics settings right away.",
+            "Applies live graphics settings now; console profile and RT apply on next launch.",
             &preset_names,
             preset_idx,
         ),
         selector(
             "overlay.fps-limit",
             "Frame rate limit",
-            "Lower limits keep frame times steadier.",
+            "Applies immediately; lower limits keep frame times steadier.",
             &FPS_LIMIT_LABELS,
             fps_index_from_cfg(cfg.fps_title_native, cfg.fps_limit),
         ),
@@ -338,7 +338,7 @@ fn build_overlay_items(core: &AppCore) -> (Vec<SettingItem>, Vec<PortablePreset>
         toggle(
             "overlay.vibration",
             "Controller vibration",
-            "Rumble in game.",
+            "Rumble in game (applies on next launch).",
             vib_on,
         ),
     ];
@@ -494,10 +494,12 @@ fn set_overlay_status(
     status_until.set(Some(Instant::now() + ttl));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_overlay_setting(
     ui: &OverlayWindow,
     core: &AppCore,
     title_name: &str,
+    shm: &OverlayShm,
     on_event: &EventSink,
     status_until: &Cell<Option<Instant>>,
     id: &str,
@@ -549,6 +551,9 @@ fn step_overlay_setting(
         });
         return;
     }
+    // INVARIANT (#393): Bump `config_epoch` only after `save_and_sync_overlay` succeeds so
+    // `vkback` reloads the newly written `overlay.conf` atomically on the next present.
+    shm.bump_config_epoch();
     on_event(SessionEvent::OverlayConfigChanged);
     refresh_overlay_models(ui, core, title_name);
 }
@@ -656,6 +661,7 @@ fn wire_overlay_callbacks(
     {
         let core = Arc::clone(&core);
         let title_name = title_name.clone();
+        let shm = Arc::clone(&shm);
         let on_event = Arc::clone(&on_event);
         let status_until = Rc::clone(&status_until);
         let ui_weak = ui_weak.clone();
@@ -667,6 +673,7 @@ fn wire_overlay_callbacks(
                 &ui,
                 &core,
                 &title_name,
+                &shm,
                 &on_event,
                 &status_until,
                 id.as_str(),
@@ -701,6 +708,7 @@ fn wire_overlay_callbacks(
                     &ui,
                     &core,
                     &title_name,
+                    &shm,
                     &on_event,
                     &status_until,
                     id_str,
@@ -1665,6 +1673,68 @@ mod tests {
             t0.elapsed() < Duration::from_secs(1),
             "overlay teardown must not block on in-flight report HTTP (took {:?})",
             t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn overlay_setting_step_bumps_config_epoch_and_updates_overlay_conf_393() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let mut cfg = core.config();
+        cfg.fps_title_native = true;
+        cfg.fps_limit = 60;
+        core.save_and_sync_overlay(cfg).unwrap();
+
+        let shm_path = dir.path().join("test-overlay-393.shm");
+        let shm = OverlayShm::create(&shm_path).unwrap();
+        shm.publish_host_state(1280, 720, false);
+        shm.set_open(true);
+        shm.push_nav(shm_nav::TOGGLE);
+
+        let worker_shm = OverlayShm::open(&shm_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let sink: EventSink = Arc::new(|_| {});
+        let handle = spawn_overlay_worker(
+            Arc::clone(&core),
+            "Test Title".to_owned(),
+            worker_shm,
+            Arc::clone(&stop),
+            sink,
+        );
+
+        let mut pixels = Vec::new();
+        let mut got_frame = false;
+        for _ in 0..100 {
+            if shm.read_frame_into(&mut pixels).is_some() {
+                got_frame = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got_frame, "overlay must render initial frame");
+        assert_eq!(shm.config_epoch(), 0);
+
+        // Move down from Preset to Frame rate limit, then step right to change it.
+        assert!(shm.push_nav(shm_nav::DOWN));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(shm.push_nav(shm_nav::RIGHT));
+
+        let mut bumped = false;
+        for _ in 0..100 {
+            if shm.config_epoch() >= 1 {
+                bumped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+
+        assert!(bumped, "stepping Frame rate limit must bump SHM config_epoch");
+        let conf = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(
+            conf.contains("fps_limit = 30"),
+            "expected updated fps_limit = 30 in overlay.conf, got:\n{conf}"
         );
     }
 

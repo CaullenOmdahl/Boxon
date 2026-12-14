@@ -264,6 +264,33 @@ fn state() -> &'static Mutex<OverlayState> {
     STATE.get_or_init(|| Mutex::new(OverlayState::default()))
 }
 
+/// Reloads live settings from `overlay.conf` on disk after the external Quick Menu saves a change
+/// and bumps `OverlayShm::config_epoch` (#393).
+///
+/// Unlike `ensure_init`, this intentionally does **not** re-apply launch-time `BOXON_*` / `VKB_*`
+/// environment overrides so explicit mid-session user edits take effect immediately in both
+/// `vkback` (`fps_limit`, `present_mode`, `sharpen`, `aniso`, etc.) and `boxon_core::live_config`
+/// (via `OP_LIVE_FRAME` / `OP_LIVE_OVERLAY`).
+///
+/// Returns `true` when `overlay.conf` was read and applied, `false` if unavailable.
+pub fn reload_from_disk() -> bool {
+    let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+    ensure_init(&mut s);
+    let conf_path = s.conf_path_override.clone().or_else(default_conf_path);
+    let Some(p) = conf_path else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(&p) else {
+        return false;
+    };
+    // INVARIANT (#393): Re-apply `overlay.conf` without re-clobbering by launch-time env vars so
+    // mid-session Quick Menu edits immediately reach `FPS_LIMIT`, `RENDER_SCALE_BITS`, and live
+    // renderer atomics.
+    apply_conf_text(&mut s, &text);
+    UI_EPOCH.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 fn ensure_init(s: &mut OverlayState) {
     if s.initialized {
         return;
@@ -1978,5 +2005,61 @@ precision = 2
         assert!(is_open(), "NAV_TOGGLE must open built-in F10 menu when ext_overlay is inactive");
         nav(NAV_BACK);
         assert!(!is_open(), "NAV_BACK must close built-in F10 menu when ext_overlay is inactive");
+    }
+
+    #[test]
+    fn reload_from_disk_updates_fps_limit_and_render_scale_393() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "vkback-cfg-reload-393-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf_path = dir.join("overlay.conf");
+        std::fs::write(&conf_path, "fps_limit = 60\nrender_scale = 0.85\nprofile_mode = custom\n").unwrap();
+
+        {
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            *st = OverlayState {
+                initialized: true,
+                conf_path_override: Some(conf_path.clone()),
+                ..Default::default()
+            };
+        }
+        FPS_LIMIT.store(u32::MAX, Ordering::Relaxed);
+        FPS_NATIVE_EXPLICIT.store(false, Ordering::Relaxed);
+        RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
+        PROFILE_LOCKED.store(false, Ordering::Relaxed);
+
+        assert!(reload_from_disk());
+        assert_eq!(fps_limit(), 60);
+        assert!(RENDER_SCALE_OVERRIDDEN.load(Ordering::Relaxed));
+        assert!((f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed)) - 0.85).abs() < 1e-4);
+
+        // Update overlay.conf mid-session and reload again -> new values take effect immediately.
+        std::fs::write(&conf_path, "fps_limit = 45\nrender_scale = 0.70\nprofile_mode = custom\n").unwrap();
+        assert!(reload_from_disk());
+        assert_eq!(fps_limit(), 45);
+        assert!((f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed)) - 0.70).abs() < 1e-4);
+
+        // Uncapped ("uncapped" -> 0) and native ("native" -> u32::MAX in PE outputs, 0 in pacer).
+        std::fs::write(&conf_path, "fps_limit = uncapped\n").unwrap();
+        assert!(reload_from_disk());
+        assert_eq!(fps_limit(), 0);
+        assert_eq!(live_pe_outputs().1, 0);
+
+        std::fs::write(&conf_path, "fps_limit = native\n").unwrap();
+        assert!(reload_from_disk());
+        assert_eq!(fps_limit(), 0);
+        assert_eq!(live_pe_outputs().1, u64::from(u32::MAX));
+
+        // Restore clean test state.
+        {
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            st.conf_path_override = None;
+        }
+        RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
