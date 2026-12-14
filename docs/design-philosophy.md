@@ -11,6 +11,7 @@ Boxon uses one unified visual and interaction language across its Desktop launch
   - **Silver Steel** marks active toggles, hardware-capability tags, and shader-preparing badges.
   - **Jade (`ok`) / Coral (`fault`)** indicate ready status and critical/destructive hold confirmations.
 - **One Focus Grammar (`Lid`):** Whether driven by mouse hover, keyboard arrows, or D-pad/left-stick, focus draws an outward steel bracket/seam (`Lid`) around the active element without shifting layout geometry (`crates/boxon-ui/ui/kit/lid.slint`).
+- **Adaptive Monochrome Input Glyphs (`glyph.slint`):** `Mode.gamepad-nav` stays separate from `Mode.keyboard-nav` so gamepad navigation renders controller glyphs while keyboard keys switch cleanly to `Enter` / `Esc` / `Del` keycaps. When `prompt_style = "auto"`, `BoxonApp` and `OverlayWindow` inspect the connected controller family (PlayStation monochrome `✕/○/□/△/L1/R1`, Nintendo positional or labeled `A/B/X/Y/L/R`, or Xbox `A/B/X/Y/LB/RB`).
 
 ## 2. Three Shells, One Contract
 

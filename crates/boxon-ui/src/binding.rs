@@ -237,7 +237,8 @@ fn bump_epoch<H: NavHost>(ui: &H) {
 /// Mirrors engine focus, hold progress and hints into Slint; only writes what changed so a clean
 /// window stays clean.
 fn mirror<H: NavHost>(shared: &Shared, ui: &H) {
-    let keyboard = ui.mode().get_keyboard_nav();
+    let mode = ui.mode();
+    let keyboard = mode.get_keyboard_nav() && !mode.get_gamepad_nav() && !mode.get_overlay();
     let nav = shared.nav.borrow();
     let focus = ui.focus();
     if let Some(current) = nav.focused()
@@ -343,7 +344,7 @@ impl NavBinding {
                 else {
                     return false;
                 };
-                Self::dispatch(&sp, &ui, input);
+                Self::dispatch_with_source(&sp, &ui, input, false);
                 true
             },
             move |text| {
@@ -389,8 +390,15 @@ impl NavBinding {
         outcome
     }
 
-    fn dispatch<H: NavHost>(shared: &Shared, ui: &H, input: NavInput) -> NavOutcome {
-        ui.mode().set_keyboard_nav(true);
+    fn dispatch_with_source<H: NavHost>(
+        shared: &Shared,
+        ui: &H,
+        input: NavInput,
+        gamepad: bool,
+    ) -> NavOutcome {
+        let mode = ui.mode();
+        mode.set_keyboard_nav(true);
+        mode.set_gamepad_nav(gamepad);
         maintain(shared, ui);
         let outcome = shared.nav.borrow_mut().handle(input);
         finish(shared, ui, &outcome);
@@ -402,9 +410,14 @@ impl NavBinding {
         Self::pump_shared(&self.shared, ui, dt)
     }
 
-    /// Feeds one logical input (gamepad events, tests) and applies the outcome.
+    /// Feeds one logical gamepad input (or overlay nav) and applies the outcome, keeping gamepad glyphs active.
     pub fn input<H: NavHost>(&self, ui: &H, input: NavInput) -> NavOutcome {
-        Self::dispatch(&self.shared, ui, input)
+        Self::dispatch_with_source(&self.shared, ui, input, true)
+    }
+
+    /// Feeds one logical keyboard input and applies the outcome, switching hints to keycaps.
+    pub fn keyboard_input<H: NavHost>(&self, ui: &H, input: NavInput) -> NavOutcome {
+        Self::dispatch_with_source(&self.shared, ui, input, false)
     }
 
     /// Forces a node rebuild on the next pump; call after mutating anything that adds or removes

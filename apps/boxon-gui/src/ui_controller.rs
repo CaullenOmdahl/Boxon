@@ -23,8 +23,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use boxon_core::controller::remap::PlayerLeds;
-use boxon_core::controller::{BackendRequest, PromptStyle};
+use boxon_core::controller::remap::{PlayerLeds, UNBOUND};
+use boxon_core::controller::{BackendRequest, FaceLayout, Family, PromptStyle};
 use boxon_ui::binding::{NavBinding, bind_app_nav};
 use boxon_ui::model::{
     SystemOptions, TuneOptions, button, hold, readout, section, selector, system_sections,
@@ -33,8 +33,8 @@ use boxon_ui::model::{
 use boxon_ui::nav::{NavInput, NavOutcome};
 use boxon_ui::{
     AppState, BoxonApp, Focus, LibraryTitle, Mode, PresetItem, PresetOrigin as UiPresetOrigin,
-    SaveItem, SettingItem, SettingSection, ShaderState, Shell, StatusTone, Surface, UiRoute,
-    SheetKind,
+    SaveItem, SettingItem, SettingSection, ShaderState, SheetKind, Shell, StatusTone, Surface,
+    UiPromptStyle, UiRoute,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
@@ -44,7 +44,7 @@ use crate::config::{
     save_title_override,
 };
 use crate::controllers::{self, EditOp as CtrlEditOp};
-use crate::gamepad::{HostGamepad, PadButton};
+use crate::gamepad::{ConnectedPad, HostGamepad, PadButton};
 use crate::gpu::{self, AutoTuneReport, MeasuredGpuProbe, TuneGoal};
 use crate::keys::{self, EditOp as KeyEditOp};
 use crate::overlay_worker::{
@@ -91,6 +91,49 @@ const STREAMING_POOL_VALUES: [u32; 5] = [0, 512, 1024, 2048, 4096];
 const DETILE_BUDGET_VALUES: [u32; 4] = [32, 64, 128, 256];
 const KEY_LAYOUT_VALUES: [&str; 4] = ["auto", "qwerty", "azerty", "qwertz"];
 
+/// Maps Boxon's core [`PromptStyle`] preference + live primary controller [`Family`] into
+/// the Slint [`UiPromptStyle`] and whether Nintendo A/B & X/Y glyphs/buttons should swap.
+pub(crate) fn resolve_ui_prompt_style(
+    preference: PromptStyle,
+    nintendo_labels: bool,
+    slot0: Option<Family>,
+) -> (PromptStyle, UiPromptStyle, bool) {
+    let resolved = preference.resolve(slot0);
+    let ui_style = match resolved {
+        PromptStyle::PlayStation => UiPromptStyle::Playstation,
+        PromptStyle::Nintendo => UiPromptStyle::Nintendo,
+        PromptStyle::Xbox | PromptStyle::Auto => UiPromptStyle::Xbox,
+    };
+    let swap_nintendo = nintendo_labels && resolved == PromptStyle::Nintendo;
+    (resolved, ui_style, swap_nintendo)
+}
+
+fn prompt_style_label(style: PromptStyle) -> &'static str {
+    match style {
+        PromptStyle::Auto => "Auto",
+        PromptStyle::Xbox => "Xbox",
+        PromptStyle::PlayStation => "PlayStation",
+        PromptStyle::Nintendo => "Nintendo",
+    }
+}
+
+fn device_display_label(d: &controllers::DeviceView) -> &str {
+    if d.family.id == "generic" && !d.name.is_empty() {
+        &d.name
+    } else {
+        d.family.label
+    }
+}
+
+fn device_bus_label(bus: &str) -> &'static str {
+    match bus {
+        "usb" => "USB",
+        "bluetooth" => "Bluetooth",
+        "wireless" => "Wireless",
+        _ => "Connected",
+    }
+}
+
 enum UiMsg {
     Session(SessionEvent),
     AutoTuneDone(Box<Result<(AutoTuneReport, MeasuredGpuProbe, PortablePreset), String>>),
@@ -131,6 +174,8 @@ struct ControllerState {
     pending_import_preset: Option<PresetImportPreview>,
     pending_import_save: Option<IncomingSavePlan>,
     active_controller_profile: String,
+    user_picked_controller_profile: bool,
+    sysfs_devices: Vec<controllers::DeviceView>,
     headless_test_mode: bool,
     last_check_user_initiated: bool,
     tx: Sender<UiMsg>,
@@ -169,20 +214,49 @@ impl GuiController {
         });
         app.global::<Mode>().set_shell(shell);
 
+        let mut gamepad = HostGamepad::new();
+        let mut sysfs_devices = Vec::new();
+        let mut active_controller_profile = "all".to_owned();
+        if !headless_test_mode {
+            let _ = gamepad.poll_events();
+            sysfs_devices = controllers::detect_with_live_pads(
+                cfg.controller.mapping_db.clone(),
+                Some(cfg.controller.input_backend.as_str().to_owned()),
+                gamepad.connected_pads(),
+            );
+            if let Some(fam) = gamepad
+                .primary_family()
+                .filter(|f| *f != Family::Generic)
+                .or_else(|| {
+                    sysfs_devices
+                        .iter()
+                        .find_map(|d| Family::from_id(d.family.id))
+                        .filter(|f| *f != Family::Generic)
+                })
+            {
+                active_controller_profile = fam.id().to_owned();
+            }
+            if shell == boxon_ui::Shell::Leanback || !gamepad.connected_pads().is_empty() {
+                app.global::<Mode>().set_gamepad_nav(true);
+            }
+        }
+
         let binding = bind_app_nav(app);
         let (tx, rx) = mpsc::channel();
         let state = Rc::new(RefCell::new(ControllerState {
             core: Arc::clone(&core),
             app_weak: app.as_weak(),
             binding,
-            gamepad: HostGamepad::new(),
+            gamepad,
             was_a_held: false,
             advanced_open: false,
             toast_hide_at: None,
             undo_action: None,
             pending_import_preset: None,
             pending_import_save: None,
-            active_controller_profile: "all".to_owned(),
+            active_controller_profile,
+            user_picked_controller_profile: false,
+            sysfs_devices,
             headless_test_mode,
             last_check_user_initiated: false,
             tx,
@@ -340,24 +414,96 @@ fn install_callbacks(app: &BoxonApp, state: Rc<RefCell<ControllerState>>) {
     }
 }
 
-fn map_pad_button(btn: PadButton) -> Option<NavInput> {
+fn map_pad_button(btn: PadButton, nintendo_swap: bool) -> Option<NavInput> {
     match btn {
         PadButton::Up => Some(NavInput::Up),
         PadButton::Down => Some(NavInput::Down),
         PadButton::Left => Some(NavInput::Left),
         PadButton::Right => Some(NavInput::Right),
-        PadButton::A => Some(NavInput::Confirm),
-        PadButton::B => Some(NavInput::Back),
-        PadButton::X => Some(NavInput::SecondaryX),
-        PadButton::Y => Some(NavInput::SecondaryY),
+        PadButton::A => Some(if nintendo_swap {
+            NavInput::Back
+        } else {
+            NavInput::Confirm
+        }),
+        PadButton::B => Some(if nintendo_swap {
+            NavInput::Confirm
+        } else {
+            NavInput::Back
+        }),
+        PadButton::X => Some(if nintendo_swap {
+            NavInput::SecondaryY
+        } else {
+            NavInput::SecondaryX
+        }),
+        PadButton::Y => Some(if nintendo_swap {
+            NavInput::SecondaryX
+        } else {
+            NavInput::SecondaryY
+        }),
         PadButton::Lb => Some(NavInput::PrevTab),
         PadButton::Rb => Some(NavInput::NextTab),
-        PadButton::Menu => Some(NavInput::Guide),
-        PadButton::View | PadButton::Guide => None,
+        PadButton::Menu | PadButton::Guide => Some(NavInput::Guide),
+        PadButton::View => None,
     }
 }
 
 impl ControllerState {
+    fn effective_slot0_family(&self) -> Option<Family> {
+        self.gamepad.primary_family().or_else(|| {
+            self.sysfs_devices
+                .iter()
+                .find_map(|d| Family::from_id(d.family.id))
+        })
+    }
+
+    fn nintendo_confirm_swap(&self) -> bool {
+        let cfg = self.core.config();
+        cfg.controller.nintendo_labels
+            && self
+                .effective_slot0_family()
+                .is_some_and(|f| f.face_layout() == FaceLayout::Nintendo)
+    }
+
+    fn refresh_detected_devices(&mut self) {
+        if self.headless_test_mode {
+            return;
+        }
+        let cfg = self.core.config();
+        self.sysfs_devices = controllers::detect_with_live_pads(
+            cfg.controller.mapping_db,
+            Some(cfg.controller.input_backend.as_str().to_owned()),
+            self.gamepad.connected_pads(),
+        );
+    }
+
+    fn controllers_button_summary(&self) -> String {
+        let primary = self
+            .gamepad
+            .connected_pads()
+            .first()
+            .map(ConnectedPad::display_label)
+            .or_else(|| {
+                self.sysfs_devices
+                    .first()
+                    .map(|d| device_display_label(d).to_owned())
+            });
+        match primary {
+            Some(name) => {
+                let total = self
+                    .gamepad
+                    .connected_pads()
+                    .len()
+                    .max(self.sysfs_devices.len());
+                if total > 1 {
+                    format!("{name} (+{})", total - 1)
+                } else {
+                    name
+                }
+            }
+            None => "None".to_owned(),
+        }
+    }
+
     fn tick(&mut self) {
         self.drain_messages();
 
@@ -377,10 +523,48 @@ impl ControllerState {
             return;
         };
 
+        let prev_pads = self.gamepad.connected_pads().to_vec();
         let events = self.gamepad.poll_events();
-        let a_held_now = self.gamepad.is_button_held(PadButton::A);
+        if !self.headless_test_mode && self.gamepad.connected_pads() != prev_pads.as_slice() {
+            self.refresh_detected_devices();
+            if let Some(first) = self.gamepad.connected_pads().first() {
+                if !self.user_picked_controller_profile && first.family != Family::Generic {
+                    self.active_controller_profile = first.family.id().to_owned();
+                }
+                app.global::<Mode>().set_gamepad_nav(true);
+                self.show_toast(
+                    &app,
+                    &format!("Controller connected: {}", first.display_label()),
+                    None,
+                );
+            } else {
+                if !self.user_picked_controller_profile {
+                    self.active_controller_profile = self
+                        .sysfs_devices
+                        .iter()
+                        .find_map(|d| Family::from_id(d.family.id))
+                        .filter(|f| *f != Family::Generic)
+                        .map_or_else(|| "all".to_owned(), |f| f.id().to_owned());
+                }
+                self.show_toast(&app, "Controller disconnected.", None);
+            }
+            self.sync_mode(&app);
+            self.sync_system(&app);
+            if app.global::<AppState>().get_sheet() == SheetKind::Controllers {
+                self.sync_controllers_sheet(&app);
+            }
+            self.binding.invalidate();
+        }
+
+        let nintendo_swap = self.nintendo_confirm_swap();
+        let confirm_btn = if nintendo_swap {
+            PadButton::B
+        } else {
+            PadButton::A
+        };
+        let a_held_now = self.gamepad.is_button_held(confirm_btn);
         for btn in events {
-            if let Some(nav_in) = map_pad_button(btn) {
+            if let Some(nav_in) = map_pad_button(btn, nintendo_swap) {
                 let _ = self.binding.input(&app, nav_in);
             }
         }
@@ -431,6 +615,8 @@ impl ControllerState {
             UiMsg::Session(SessionEvent::GameFinished { report }) => {
                 self.gamepad.set_suspended(false);
                 if !self.headless_test_mode {
+                    let _ = self.gamepad.poll_events();
+                    self.refresh_detected_devices();
                     let _ = app.show();
                 }
                 self.sync_all(&app);
@@ -621,9 +807,16 @@ impl ControllerState {
 
     fn sync_mode(&self, app: &BoxonApp) {
         let cfg = self.core.config();
+        let (_, ui_style, swap_nintendo) = resolve_ui_prompt_style(
+            cfg.controller.prompt_style,
+            cfg.controller.nintendo_labels,
+            self.effective_slot0_family(),
+        );
         let mode = app.global::<Mode>();
         mode.set_light(!cfg.dark_theme);
         mode.set_reduced_motion(cfg.reduced_motion);
+        mode.set_prompt_style(ui_style);
+        mode.set_nintendo_labels(swap_nintendo);
         app.global::<Surface>()
             .set_ui_nits((cfg.ui_nits as f32).clamp(80.0, 400.0));
     }
@@ -1076,6 +1269,9 @@ impl ControllerState {
                         set_sel(item, &UI_NITS_LABELS, idx);
                     }
                     "system.gamescope" => item.checked = cfg.use_gamescope,
+                    "system.controllers" => {
+                        item.value_label = SharedString::from(self.controllers_button_summary());
+                    }
                     "system.trigger-resistance" => {
                         let norm = config::normalize_trigger_haptics(&cfg.trigger_haptics);
                         let idx = TRIGGER_VALUES.iter().position(|v| *v == norm).unwrap_or(2);
@@ -1157,14 +1353,46 @@ impl ControllerState {
                             ));
                         }
                     }
-                    "support.vulkan" => apply_hw_check(item, &hw.checks, "vulkan"),
-                    "support.wine" => apply_hw_check(item, &hw.checks, "wine"),
+                    "support.vulkan" => apply_hw_check(item, &hw.checks, "graphics"),
+                    "support.wine" => apply_hw_check(item, &hw.checks, "runtime"),
                     "support.gamepad" => {
-                        if let Some(name) = self.gamepad.connected_name() {
-                            item.value_label = SharedString::from(name);
+                        if let Some(p) = self.gamepad.connected_pads().first() {
+                            let bus_tag = match p.wireless {
+                                Some(true) => "Bluetooth",
+                                Some(false) => "USB",
+                                None => self
+                                    .sysfs_devices
+                                    .first()
+                                    .map_or("Connected", |d| device_bus_label(d.bus)),
+                            };
+                            let raw_name = self
+                                .sysfs_devices
+                                .first()
+                                .filter(|d| !d.name.is_empty())
+                                .map(|d| d.name.as_str())
+                                .unwrap_or(p.raw_name.as_str());
+                            item.value_label = SharedString::from(p.display_label());
+                            item.consequence = SharedString::from(format!(
+                                "{raw_name} ({:04x}:{:04x} · {bus_tag} · SDL3 active)",
+                                p.vendor, p.product
+                            ));
+                            item.tone = StatusTone::Ok;
+                        } else if let Some(d) = self.sysfs_devices.first() {
+                            item.value_label = SharedString::from(device_display_label(d));
+                            item.consequence = SharedString::from(format!(
+                                "{} ({}:{} · {})",
+                                d.name,
+                                d.vendor,
+                                d.product,
+                                device_bus_label(d.bus)
+                            ));
                             item.tone = StatusTone::Ok;
                         } else {
-                            apply_hw_check(item, &hw.checks, "controller");
+                            item.value_label = SharedString::from("None connected");
+                            item.consequence = SharedString::from(
+                                "Connect a controller over USB or Bluetooth, or use Keyboard bindings.",
+                            );
+                            item.tone = StatusTone::Info;
                         }
                     }
                     "dev.enabled" => item.checked = cfg.developer_mode,
@@ -1375,6 +1603,7 @@ impl ControllerState {
             }
             SheetKind::Controllers => {
                 s.set_sheet_title(SharedString::from("Controllers"));
+                self.refresh_detected_devices();
                 self.sync_controllers_sheet(app);
             }
             SheetKind::Keyboard => {
@@ -1498,34 +1727,130 @@ impl ControllerState {
             BackendRequest::Hid => 2,
             BackendRequest::Native => 3,
         };
-        let prompt_live = controllers::controllers_prompt_status(&self.core.config_dir);
-        let prompt_live_str = if prompt_live.published {
-            format!("{} (slot 0: {})", prompt_live.style, prompt_live.slot0)
-        } else {
-            "Not launched yet".to_owned()
+
+        // 1. Live connected hardware section
+        let mut connected_rows = Vec::new();
+        for (idx, d) in self.sysfs_devices.iter().enumerate() {
+            let driven: Vec<&str> = d
+                .family
+                .features
+                .iter()
+                .filter(|f| f.state == "driven")
+                .map(|f| f.label)
+                .collect();
+            let driven_str = if driven.is_empty() {
+                "None".to_owned()
+            } else {
+                driven.join(", ")
+            };
+            let ids = if !d.vendor.is_empty() && !d.product.is_empty() {
+                format!("{}:{}", d.vendor, d.product)
+            } else {
+                "unknown ID".to_owned()
+            };
+            let mut detail = format!("{} ({}) · Driven: {}", d.name, ids, driven_str);
+            if !d.note.is_empty() {
+                detail.push_str(&format!(" · {}", d.note));
+            }
+            let tone = if d.mapping == "missing" {
+                StatusTone::Info
+            } else {
+                StatusTone::Ok
+            };
+            connected_rows.push(readout(
+                &format!("ctrl.dev.{idx}"),
+                device_display_label(d),
+                &detail,
+                &format!("{} · {}", d.family.group, device_bus_label(d.bus)),
+                tone,
+            ));
+        }
+        if connected_rows.is_empty() {
+            connected_rows.push(readout(
+                "ctrl.dev.none",
+                "No controller connected",
+                "Plug in a controller via USB or Bluetooth, then select Refresh.",
+                "None",
+                StatusTone::Info,
+            ));
+        }
+        connected_rows.push(button(
+            "ctrl.detect",
+            "Refresh controllers",
+            "Re-scans connected USB and Bluetooth controllers.",
+            "Refresh",
+            "",
+        ));
+
+        // 2. Controller settings section
+        let slot0_fam = self.effective_slot0_family();
+        let (resolved_style, _, _) = resolve_ui_prompt_style(
+            cfg.controller.prompt_style,
+            cfg.controller.nintendo_labels,
+            slot0_fam,
+        );
+        let style_label = prompt_style_label(resolved_style);
+        let primary_label = self
+            .gamepad
+            .connected_pads()
+            .first()
+            .map(ConnectedPad::display_label)
+            .or_else(|| {
+                self.sysfs_devices
+                    .first()
+                    .map(|d| device_display_label(d).to_owned())
+            });
+        let prompt_consequence = match cfg.controller.prompt_style {
+            PromptStyle::Auto => match primary_label {
+                Some(ref pad) => {
+                    format!("Active: {style_label} prompts (auto-detected from {pad}).")
+                }
+                None => format!(
+                    "Active: {style_label} prompts (default when no pad is connected)."
+                ),
+            },
+            manual => {
+                let auto_resolved = PromptStyle::Auto.resolve(slot0_fam);
+                if let Some(ref pad) = primary_label
+                    && auto_resolved != manual
+                {
+                    format!(
+                        "Active: {style_label} prompts (manual override — connected controller is {pad}; choose Auto to match it)."
+                    )
+                } else {
+                    format!("Active: {style_label} prompts.")
+                }
+            }
         };
 
-        let rows = vec![
-            selector(
-                "ctrl.profile",
-                "Controller profile",
-                "Which controller family these remaps edit.",
-                &prof_labels,
-                prof_idx,
-            ),
-            button(
-                "ctrl.detect",
-                "Detect controllers",
-                "Scans connected gamepads using SDL3 / HID.",
-                "Scan",
-                "",
-            ),
+        let profile_label = prof_labels
+            .get(prof_idx)
+            .copied()
+            .unwrap_or("All controllers");
+        let profile_consequence = if view
+            .profiles
+            .get(prof_idx)
+            .is_some_and(|p| p.customized)
+        {
+            format!("Editing {profile_label} (custom bindings saved).")
+        } else {
+            "Choose All controllers or a specific model to customize button bindings.".to_owned()
+        };
+
+        let settings_rows = vec![
             selector(
                 "ctrl.prompt-style",
                 "Button prompt labels",
-                &format!("Last runtime style: {prompt_live_str}"),
+                &prompt_consequence,
                 &["Auto", "Xbox", "PlayStation", "Nintendo"],
                 prompt_idx,
+            ),
+            selector(
+                "ctrl.profile",
+                "Controller profile",
+                &profile_consequence,
+                &prof_labels,
+                prof_idx,
             ),
             toggle(
                 "ctrl.nintendo-labels",
@@ -1554,14 +1879,55 @@ impl ControllerState {
                 "Reset",
             ),
         ];
-        app.global::<AppState>()
-            .set_sheet_sections(ModelRc::new(VecModel::from(vec![section(
-                "controllers",
-                "CONTROLLER SETTINGS",
-                false,
-                true,
-                rows,
-            )])));
+
+        // 3. Button bindings section for the active profile
+        let mut target_labels = Vec::with_capacity(view.targets.len() + 1);
+        target_labels.push("Unbound");
+        target_labels.extend(view.targets.iter().map(|t| t.label));
+        let mut target_ids = Vec::with_capacity(view.targets.len() + 1);
+        target_ids.push(UNBOUND);
+        target_ids.extend(view.targets.iter().map(|t| t.id));
+
+        let label_for_target = |tid: &str| -> &str {
+            target_ids
+                .iter()
+                .position(|id| *id == tid)
+                .and_then(|idx| target_labels.get(idx).copied())
+                .unwrap_or("Unbound")
+        };
+
+        let mut binding_rows = Vec::with_capacity(view.controls.len());
+        for c in &view.controls {
+            let cur_idx = target_ids
+                .iter()
+                .position(|id| *id == c.target)
+                .unwrap_or(0);
+            let inherited_label = label_for_target(c.inherited);
+            let consequence = if view.profile == "all" {
+                if c.target == c.inherited {
+                    format!("Default for all controllers ({inherited_label}).")
+                } else {
+                    format!("Applies to all controllers (default: {inherited_label}).")
+                }
+            } else if c.target == c.inherited {
+                format!("Inherits All controllers ({inherited_label}).")
+            } else {
+                format!("Overrides All controllers for {profile_label} (inherited: {inherited_label}).")
+            };
+            binding_rows.push(selector(
+                &format!("ctrl.bind.{}", c.id),
+                c.label,
+                &consequence,
+                &target_labels,
+                cur_idx,
+            ));
+        }
+
+        app.global::<AppState>().set_sheet_sections(ModelRc::new(VecModel::from(vec![
+            section("connected-controllers", "CONNECTED CONTROLLERS", false, true, connected_rows),
+            section("controllers", "CONTROLLER SETTINGS", false, true, settings_rows),
+            section("controller-bindings", "BUTTON BINDINGS", false, true, binding_rows),
+        ])));
     }
 
     fn sync_keyboard_sheet(&self, app: &BoxonApp) {
@@ -2154,6 +2520,7 @@ impl ControllerState {
                     let next = wrap_step(cur, view.profiles.len(), delta);
                     if let Some(p) = view.profiles.get(next) {
                         self.active_controller_profile = p.key.to_owned();
+                        self.user_picked_controller_profile = true;
                     }
                 }
                 "prompt-style" => {
@@ -2192,12 +2559,40 @@ impl ControllerState {
                     cfg.controller.input_backend =
                         backends[wrap_step(cur, backends.len(), delta)];
                 }
+                _ if rest.starts_with("bind.") => {
+                    let control = &rest["bind.".len()..];
+                    let mut target_ids = Vec::with_capacity(view.targets.len() + 1);
+                    target_ids.push(UNBOUND);
+                    target_ids.extend(view.targets.iter().map(|t| t.id));
+                    let current_target = view
+                        .controls
+                        .iter()
+                        .find(|c| c.id == control)
+                        .map(|c| c.target)
+                        .unwrap_or(UNBOUND);
+                    let cur = target_ids
+                        .iter()
+                        .position(|t| *t == current_target)
+                        .unwrap_or(0);
+                    let next = wrap_step(cur, target_ids.len(), delta);
+                    let res = controllers::controllers_edit(
+                        cfg.controller.clone(),
+                        self.active_controller_profile.clone(),
+                        CtrlEditOp::Bind {
+                            control: control.to_owned(),
+                            target: target_ids[next].to_owned(),
+                        },
+                    );
+                    cfg.controller = res.settings;
+                }
                 _ => return,
             }
             if let Err(e) = self.core.save_and_sync_overlay(cfg) {
                 self.show_toast(app, &format!("Could not save controller settings: {e}"), None);
                 return;
             }
+            self.sync_mode(app);
+            self.sync_system(app);
             self.sync_controllers_sheet(app);
             return;
         }
@@ -3159,16 +3554,37 @@ impl ControllerState {
                 self.show_toast(app, msg, None);
             }
             "ctrl.detect" => {
-                let cfg = self.core.config();
-                let res = controllers::controllers_detect(
-                    cfg.controller.mapping_db,
-                    Some(cfg.controller.input_backend.as_str().to_owned()),
-                );
-                let msg = if res.devices.is_empty() {
-                    res.message
+                if !self.headless_test_mode {
+                    let _ = self.gamepad.poll_events();
+                    self.refresh_detected_devices();
+                    if !self.user_picked_controller_profile
+                        && let Some(fam) =
+                            self.effective_slot0_family().filter(|f| *f != Family::Generic)
+                    {
+                        self.active_controller_profile = fam.id().to_owned();
+                    }
+                    self.sync_mode(app);
+                    self.sync_system(app);
+                    self.sync_controllers_sheet(app);
+                    self.binding.invalidate();
+                }
+                let msg = if self.sysfs_devices.is_empty() {
+                    "No controller connected.".to_owned()
                 } else {
-                    let names: Vec<String> = res.devices.iter().map(|d| d.name.clone()).collect();
-                    format!("Connected: {}", names.join(", "))
+                    let summary: Vec<String> = self
+                        .sysfs_devices
+                        .iter()
+                        .map(|d| {
+                            let name = device_display_label(d);
+                            let bus = device_bus_label(d.bus);
+                            if !d.vendor.is_empty() && !d.product.is_empty() {
+                                format!("{name} ({}:{} · {bus})", d.vendor, d.product)
+                            } else {
+                                format!("{name} ({bus})")
+                            }
+                        })
+                        .collect();
+                    format!("Detected: {}", summary.join(", "))
                 };
                 self.show_toast(app, &msg, None);
             }
@@ -3515,5 +3931,51 @@ mod tests {
             let summary = canonical_profile_summary(id).expect("canonical summary present");
             assert!(!summary.is_empty());
         }
+    }
+
+    #[test]
+    fn prompt_style_nintendo_swap_and_controller_bindings_wire_end_to_end() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().unwrap();
+        let _ctrl = GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(boxon_ui::Shell::Leanback));
+
+        // DualShock 4 on Auto resolves PlayStation glyphs without Nintendo swap.
+        assert_eq!(
+            resolve_ui_prompt_style(PromptStyle::Auto, true, Some(Family::DualShock4)),
+            (PromptStyle::PlayStation, UiPromptStyle::Playstation, false)
+        );
+        // Switch Pro with nintendo_labels=true resolves Nintendo glyphs + A/B confirm swap.
+        assert_eq!(
+            resolve_ui_prompt_style(PromptStyle::Auto, true, Some(Family::SwitchPro)),
+            (PromptStyle::Nintendo, UiPromptStyle::Nintendo, true)
+        );
+        // Manual override to PlayStation overrides Switch Pro and clears Nintendo swap.
+        assert_eq!(
+            resolve_ui_prompt_style(PromptStyle::PlayStation, true, Some(Family::SwitchPro)),
+            (PromptStyle::PlayStation, UiPromptStyle::Playstation, false)
+        );
+        assert_eq!(map_pad_button(PadButton::B, true), Some(NavInput::Confirm));
+        assert_eq!(map_pad_button(PadButton::A, true), Some(NavInput::Back));
+        assert_eq!(map_pad_button(PadButton::Guide, false), Some(NavInput::Guide));
+
+        // Opening Controllers sheet renders all three sections + button binding rows and persists rebinds.
+        let s = app.global::<AppState>();
+        s.invoke_open_sheet(SheetKind::Controllers);
+        let section_ids: Vec<String> = s
+            .get_sheet_sections()
+            .iter()
+            .map(|sec| sec.id.to_string())
+            .collect();
+        assert_eq!(
+            section_ids,
+            ["connected-controllers", "controllers", "controller-bindings"]
+        );
+
+        let before = core.config();
+        s.invoke_step(SharedString::from("ctrl.bind.touchpad"), 1);
+        let after = core.config();
+        assert_ne!(before, after, "stepping ctrl.bind.touchpad must persist binding");
     }
 }

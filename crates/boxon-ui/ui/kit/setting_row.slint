@@ -47,7 +47,7 @@ export component SettingRow inherits Rectangle {
     callback held();
 
     property <bool> focused: root.active && root.node-id != "" && Focus.current == root.node-id;
-    property <bool> expanded: root.focused || area.has-hover;
+    property <bool> expanded: root.focused || area.has-hover || root.kind == SettingKind.readout;
     property <bool> focusable: root.kind != SettingKind.readout;
 
     function focus-me() {

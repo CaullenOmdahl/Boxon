@@ -1,7 +1,7 @@
 // Machined Case Desktop + Leanback shell (`BoxonApp`) and the in-game `OverlayWindow` (#339).
 // Both windows share Mode / Surface / Scale / Motion / Focus and the same kit; the Rust host owns all state.
 
-import { Shell, Mode } from "../tokens/mode.slint";
+import { Shell, Mode, UiPromptStyle } from "../tokens/mode.slint";
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
 import { Motion } from "../tokens/motion.slint";
@@ -19,7 +19,7 @@ import { SystemView } from "system_view.slint";
 import { AppSheetHost } from "sheets.slint";
 import { OverlayWindow } from "overlay.slint";
 
-export { Shell, Mode, Surface, Scale, Motion, Focus, NodeKind, UiRoute, SheetKind, ShaderState, SettingKind, StatusTone, PresetOrigin, GlyphKind, ActionHint, SettingItem, SettingSection, PresetItem, SaveItem, LibraryTitle, AppState, OverlayState, OverlayWindow }
+export { Shell, Mode, UiPromptStyle, Surface, Scale, Motion, Focus, NodeKind, UiRoute, SheetKind, ShaderState, SettingKind, StatusTone, PresetOrigin, GlyphKind, ActionHint, SettingItem, SettingSection, PresetItem, SaveItem, LibraryTitle, AppState, OverlayState, OverlayWindow }
 
 export component BoxonApp inherits Window {
     title: "Boxon";

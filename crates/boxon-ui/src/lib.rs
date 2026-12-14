@@ -514,6 +514,62 @@ mod tests {
     }
 
     #[test]
+    fn gamepad_vs_keyboard_prompt_mode_and_adaptive_glyph_styles_render() {
+        assert!(install_headless_platform());
+        let (app, window) = headless_window(BoxonApp::new).expect("instantiate BoxonApp headless");
+        window.set_size(slint::PhysicalSize::new(960, 600));
+        let state = app.global::<AppState>();
+        state.set_hero_title("Sample Title".into());
+        let nav: SharedNav = Rc::new(RefCell::new(NavEngine::new()));
+        let binding = NavBinding::wire(&app, nav);
+        app.show().expect("show");
+        render_app(&window, 960, 600);
+
+        // Gamepad input activates keyboard_nav AND gamepad_nav, keeping gamepad glyphs (A/LB/Guide).
+        binding.input(&app, NavInput::Down);
+        assert!(app.global::<Mode>().get_keyboard_nav());
+        assert!(app.global::<Mode>().get_gamepad_nav());
+        let pad_hints: Vec<ActionHint> = state.get_hints().iter().collect();
+        assert!(
+            pad_hints.iter().any(|h| h.glyph == GlyphKind::Lb),
+            "gamepad hints must include shoulder/bumper glyph"
+        );
+        assert!(
+            pad_hints.iter().any(|h| h.glyph == GlyphKind::Guide),
+            "gamepad hints must include Guide glyph"
+        );
+        assert!(
+            pad_hints.iter().all(|h| h.glyph != GlyphKind::Enter),
+            "gamepad hints must not fall back to Enter keycap"
+        );
+
+        // Keyboard input switches gamepad_nav off and renders keycaps.
+        binding.keyboard_input(&app, NavInput::Up);
+        assert!(app.global::<Mode>().get_keyboard_nav());
+        assert!(!app.global::<Mode>().get_gamepad_nav());
+        let key_hints: Vec<ActionHint> = state.get_hints().iter().collect();
+        assert!(key_hints.iter().all(|h| h.glyph != GlyphKind::Lb));
+
+        // Adaptive PlayStation & Nintendo glyph styles render cleanly without Slint errors.
+        for style in [
+            UiPromptStyle::Xbox,
+            UiPromptStyle::Playstation,
+            UiPromptStyle::Nintendo,
+        ] {
+            app.global::<Mode>().set_prompt_style(style);
+            app.global::<Mode>().set_gamepad_nav(true);
+            binding.input(&app, NavInput::Down);
+            let pixels = render_app(&window, 960, 600);
+            assert!(pixels.iter().any(|p| p.alpha > 0));
+        }
+
+        let mut overlay = OverlayRenderer::new(1280, 720).expect("overlay");
+        overlay.set_items(model::overlay_items());
+        overlay.set_prompt_style(UiPromptStyle::Playstation, false);
+        assert!(overlay.render_if_dirty().is_some());
+    }
+
+    #[test]
     fn default_row_models_cover_the_specified_controls() {
         let ids = |sections: &[SettingSection]| -> Vec<String> {
             sections

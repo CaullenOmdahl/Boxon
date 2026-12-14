@@ -221,6 +221,13 @@ impl OverlayRenderer {
             .set_ui_nits(nits.clamp(80.0, 400.0));
     }
 
+    /// Sets the controller prompt glyph style (Xbox / PlayStation / Nintendo) and Nintendo label swap.
+    pub fn set_prompt_style(&self, style: crate::UiPromptStyle, nintendo_labels: bool) {
+        let mode = self.ui.global::<Mode>();
+        mode.set_prompt_style(style);
+        mode.set_nintendo_labels(nintendo_labels);
+    }
+
     /// Publishes the Quick Menu setting rows.
     pub fn set_items(&self, items: Vec<SettingItem>) {
         self.ui

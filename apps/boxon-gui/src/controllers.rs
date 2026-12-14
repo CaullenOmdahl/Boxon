@@ -882,6 +882,77 @@ pub fn controllers_detect(mapping_db: String, input_backend: Option<String>) -> 
     }
 }
 
+/// Merges platform enumeration (`controllers_detect`) with live polled [`crate::gamepad::ConnectedPad`]
+/// entries without duplicating devices already matched by USB/Bluetooth VID/PID.
+pub fn detect_with_live_pads(
+    mapping_db: String,
+    input_backend: Option<String>,
+    live_pads: &[crate::gamepad::ConnectedPad],
+) -> Vec<DeviceView> {
+    let platform = launch_platform(BackendRequest::parse(
+        input_backend.as_deref().unwrap_or(""),
+    ));
+    let mut devices = controllers_detect(mapping_db, input_backend).devices;
+    merge_live_pads_into(&mut devices, live_pads, platform);
+    devices
+}
+
+fn merge_live_pads_into(
+    devices: &mut Vec<DeviceView>,
+    live_pads: &[crate::gamepad::ConnectedPad],
+    platform: Platform,
+) {
+    for pad in live_pads {
+        let vid_hex = (pad.vendor != 0).then(|| format!("{:04x}", pad.vendor));
+        let pid_hex = (pad.product != 0).then(|| format!("{:04x}", pad.product));
+        let already_listed = devices.iter().any(|d| {
+            if let (Some(v), Some(p)) = (&vid_hex, &pid_hex) {
+                d.vendor == *v && d.product == *p
+            } else {
+                d.family.id == pad.family.id() && (!pad.raw_name.is_empty() && d.name == pad.raw_name)
+            }
+        });
+        if already_listed {
+            continue;
+        }
+        let bus_kind = match pad.wireless {
+            Some(true) => Bus::Bluetooth,
+            Some(false) => Bus::Usb,
+            None => Bus::Other(0),
+        };
+        let guid = if pad.vendor != 0 || pad.product != 0 {
+            Guid::from_ids(Ids {
+                bus: bus_kind,
+                vendor: pad.vendor,
+                product: pad.product,
+                version: 0,
+            })
+            .to_string()
+        } else {
+            String::new()
+        };
+        devices.push(DeviceView {
+            name: if pad.raw_name.trim().is_empty() {
+                pad.display_label()
+            } else {
+                pad.raw_name.clone()
+            },
+            vendor: vid_hex.unwrap_or_default(),
+            product: pid_hex.unwrap_or_default(),
+            bus: bus_id(bus_kind),
+            family: family_view(pad.family, platform),
+            guid,
+            mapping: "not_needed",
+            slot: None,
+            note: String::new(),
+            cal_key: cal_key(
+                (pad.vendor != 0 || pad.product != 0).then_some((pad.vendor, pad.product)),
+                "",
+            ),
+        });
+    }
+}
+
 /// The prompt style the last run published.
 pub fn controllers_prompt_status(config_dir: &Path) -> PromptStatus {
     std::fs::read_to_string(prompt_style_path(config_dir))
@@ -1422,5 +1493,42 @@ mod tests {
                 .unwrap();
             assert_eq!(triggers.state, "disabled", "{triggers:?}");
         }
+    }
+
+    #[test]
+    fn live_pads_merge_without_duplicating_matching_vid_pid() {
+        let mut devices = vec![DeviceView {
+            name: "Sony Interactive Entertainment Wireless Controller".to_owned(),
+            vendor: "054c".to_owned(),
+            product: "09cc".to_owned(),
+            bus: "usb",
+            family: family_view(Family::DualShock4, Platform::Unixlib),
+            guid: String::new(),
+            mapping: "built_in",
+            slot: None,
+            note: String::new(),
+            cal_key: "054c:09cc".to_owned(),
+        }];
+        let pads = [
+            crate::gamepad::ConnectedPad {
+                raw_name: "PS4 Controller".to_owned(),
+                vendor: 0x054c,
+                product: 0x09cc,
+                family: Family::DualShock4,
+                wireless: Some(false),
+            },
+            crate::gamepad::ConnectedPad {
+                raw_name: "Xbox Series X Controller".to_owned(),
+                vendor: 0x045e,
+                product: 0x0b12,
+                family: Family::XboxSeries,
+                wireless: Some(true),
+            },
+        ];
+        merge_live_pads_into(&mut devices, &pads, Platform::Unixlib);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].family.id, "dualshock4");
+        assert_eq!(devices[1].family.id, "xbox_series");
+        assert_eq!(devices[1].bus, "bluetooth");
     }
 }

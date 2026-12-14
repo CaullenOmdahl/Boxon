@@ -13,6 +13,8 @@
 
 use std::time::{Duration, Instant};
 
+use boxon_core::controller::Family;
+
 /// Normalized launcher navigation button event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PadButton {
@@ -169,11 +171,39 @@ impl PadRepeatState {
     }
 }
 
+/// Metadata for a live connected host controller resolved via [`Family`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedPad {
+    /// Raw product string reported by SDL3 / XInput.
+    pub raw_name: String,
+    /// USB/Bluetooth vendor ID (`0` when unknown).
+    pub vendor: u16,
+    /// USB/Bluetooth product ID (`0` when unknown).
+    pub product: u16,
+    /// Resolved Boxon controller family (`DualShock 4`, `DualSense`, `Xbox Series X|S controller`, ...).
+    pub family: Family,
+    /// `Some(true)` for wireless/Bluetooth, `Some(false)` for wired USB, `None` when unknown.
+    pub wireless: Option<bool>,
+}
+
+impl ConnectedPad {
+    /// Human-friendly display name preferring [`Family::label`] when non-generic.
+    pub fn display_label(&self) -> String {
+        if self.family != Family::Generic {
+            self.family.label().to_owned()
+        } else if !self.raw_name.trim().is_empty() {
+            self.raw_name.trim().to_owned()
+        } else {
+            "Controller".to_owned()
+        }
+    }
+}
+
 /// Cross-platform host gamepad poller for launcher UI navigation & menu haptics.
 pub struct HostGamepad {
     repeat: PadRepeatState,
     suspended: bool,
-    connected_name: Option<String>,
+    connected_pads: Vec<ConnectedPad>,
     backend: platform::Backend,
 }
 
@@ -190,7 +220,7 @@ impl HostGamepad {
         Self {
             repeat: PadRepeatState::default(),
             suspended: false,
-            connected_name: None,
+            connected_pads: Vec::new(),
             backend: platform::Backend::new(),
         }
     }
@@ -201,8 +231,8 @@ impl HostGamepad {
             return Vec::new();
         }
         let now = Instant::now();
-        let (snap, name) = self.backend.poll(now);
-        self.connected_name = name;
+        let (snap, pads) = self.backend.poll(now);
+        self.connected_pads = pads;
         self.repeat.update(snap, now)
     }
 
@@ -227,16 +257,21 @@ impl HostGamepad {
         self.suspended = suspended;
         self.repeat.reset();
         if suspended {
-            self.connected_name = None;
+            self.connected_pads.clear();
             self.backend.suspend();
         } else {
             self.backend.resume();
         }
     }
 
-    /// Name of the primary currently connected host gamepad, if any.
-    pub fn connected_name(&self) -> Option<String> {
-        self.connected_name.clone()
+    /// Metadata for all currently connected host gamepads in backend poll order.
+    pub fn connected_pads(&self) -> &[ConnectedPad] {
+        &self.connected_pads
+    }
+
+    /// Resolved [`Family`] of the primary connected host gamepad, if any.
+    pub fn primary_family(&self) -> Option<Family> {
+        self.connected_pads.first().map(|p| p.family)
     }
 
     /// Returns `true` if `button` is currently held after the most recent [`Self::poll_events`].
@@ -253,7 +288,9 @@ mod platform {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
-    use super::{PadButton, RawPadSnapshot};
+    use boxon_core::controller::Family;
+
+    use super::{ConnectedPad, PadButton, RawPadSnapshot};
 
     const SDL_INIT_GAMEPAD: u32 = 0x0000_2000;
     const SDL_AXIS_LEFTX: c_int = 0;
@@ -277,15 +314,24 @@ mod platform {
 
     type GamepadPtr = *mut c_void;
 
+    #[repr(C, align(8))]
+    struct RawEvent([u8; 128]);
+
     struct SdlFns {
+        set_hint: unsafe extern "C" fn(*const c_char, *const c_char) -> bool,
         init: unsafe extern "C" fn(u32) -> bool,
         quit_subsystem: unsafe extern "C" fn(u32),
+        pump_events: unsafe extern "C" fn(),
+        poll_event: unsafe extern "C" fn(*mut RawEvent) -> bool,
         update_gamepads: unsafe extern "C" fn(),
         get_gamepads: unsafe extern "C" fn(*mut c_int) -> *mut u32,
         free: unsafe extern "C" fn(*mut c_void),
         open: unsafe extern "C" fn(u32) -> GamepadPtr,
         close: unsafe extern "C" fn(GamepadPtr),
         name: unsafe extern "C" fn(GamepadPtr) -> *const c_char,
+        vendor: unsafe extern "C" fn(GamepadPtr) -> u16,
+        product: unsafe extern "C" fn(GamepadPtr) -> u16,
+        connection: unsafe extern "C" fn(GamepadPtr) -> c_int,
         button: unsafe extern "C" fn(GamepadPtr, c_int) -> bool,
         axis: unsafe extern "C" fn(GamepadPtr, c_int) -> i16,
         rumble: unsafe extern "C" fn(GamepadPtr, u16, u16, u32) -> bool,
@@ -335,14 +381,20 @@ mod platform {
         // SAFETY: `handle` is live; every symbol signature matches SDL3's public C ABI.
         let fns = unsafe {
             Some(SdlFns {
+                set_hint: sym(handle, c"SDL_SetHint")?,
                 init: sym(handle, c"SDL_Init")?,
                 quit_subsystem: sym(handle, c"SDL_QuitSubSystem")?,
+                pump_events: sym(handle, c"SDL_PumpEvents")?,
+                poll_event: sym(handle, c"SDL_PollEvent")?,
                 update_gamepads: sym(handle, c"SDL_UpdateGamepads")?,
                 get_gamepads: sym(handle, c"SDL_GetGamepads")?,
                 free: sym(handle, c"SDL_free")?,
                 open: sym(handle, c"SDL_OpenGamepad")?,
                 close: sym(handle, c"SDL_CloseGamepad")?,
                 name: sym(handle, c"SDL_GetGamepadName")?,
+                vendor: sym(handle, c"SDL_GetGamepadVendor")?,
+                product: sym(handle, c"SDL_GetGamepadProduct")?,
+                connection: sym(handle, c"SDL_GetGamepadConnectionState")?,
                 button: sym(handle, c"SDL_GetGamepadButton")?,
                 axis: sym(handle, c"SDL_GetGamepadAxis")?,
                 rumble: sym(handle, c"SDL_RumbleGamepad")?,
@@ -378,6 +430,16 @@ mod platform {
             let Some(ref fns) = self.fns else {
                 return false;
             };
+            // INVARIANT (#339, #296): Keep Linux signal handlers intact and allow background gamepad
+            // events because Slint/winit owns the window instead of SDL3.
+            // SAFETY: static NUL-terminated hint names/values copied by SDL before `SDL_Init`.
+            unsafe {
+                (fns.set_hint)(c"SDL_NO_SIGNAL_HANDLERS".as_ptr(), c"1".as_ptr());
+                (fns.set_hint)(
+                    c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS".as_ptr(),
+                    c"1".as_ptr(),
+                );
+            }
             // SAFETY: plain SDL3 subsystem init.
             if unsafe { (fns.init)(SDL_INIT_GAMEPAD) } {
                 self.initialized = true;
@@ -406,15 +468,25 @@ mod platform {
             // Lazy re-init on next poll.
         }
 
-        pub(super) fn poll(&mut self, _now: Instant) -> (RawPadSnapshot, Option<String>) {
+        pub(super) fn poll(&mut self, _now: Instant) -> (RawPadSnapshot, Vec<ConnectedPad>) {
             if !self.ensure_init() {
-                return (RawPadSnapshot::default(), None);
+                return (RawPadSnapshot::default(), Vec::new());
             }
             let Some(ref fns) = self.fns else {
-                return (RawPadSnapshot::default(), None);
+                return (RawPadSnapshot::default(), Vec::new());
             };
-            // SAFETY: SDL3 gamepad subsystem is initialized.
-            unsafe { (fns.update_gamepads)() };
+            // Pump and drain pending SDL events so hotplug and background pad updates flush promptly.
+            // SAFETY: SDL3 gamepad subsystem is initialized and `ev` is 8-byte aligned for `SDL_Event`.
+            unsafe {
+                (fns.pump_events)();
+                let mut ev = RawEvent([0u8; 128]);
+                for _ in 0..256 {
+                    if !(fns.poll_event)(&mut ev) {
+                        break;
+                    }
+                }
+                (fns.update_gamepads)();
+            }
             let mut count: c_int = 0;
             // SAFETY: `SDL_GetGamepads` returns a heap array of `count` IDs freed via `SDL_free`.
             let ids_ptr = unsafe { (fns.get_gamepads)(&mut count) };
@@ -452,19 +524,34 @@ mod platform {
             self.open.retain(|_, pad| !pad.is_null());
 
             let mut snap = RawPadSnapshot::default();
-            let mut primary_name = None;
+            let mut pads = Vec::with_capacity(self.open.len());
             for &pad in self.open.values() {
-                if primary_name.is_none() {
+                let raw_name = {
                     // SAFETY: valid open gamepad handle.
                     let ptr = unsafe { (fns.name)(pad) };
-                    if !ptr.is_null() {
+                    if ptr.is_null() {
+                        String::new()
+                    } else {
                         // SAFETY: NUL-terminated string owned by SDL while `pad` is open.
-                        let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
-                        if !s.is_empty() {
-                            primary_name = Some(s);
-                        }
+                        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
                     }
-                }
+                };
+                // SAFETY: valid open gamepad handle.
+                let (vendor, product, conn) =
+                    unsafe { ((fns.vendor)(pad), (fns.product)(pad), (fns.connection)(pad)) };
+                let family = Family::resolve(vendor, product, &raw_name);
+                let wireless = match conn {
+                    1 => Some(false),
+                    2 => Some(true),
+                    _ => None,
+                };
+                pads.push(ConnectedPad {
+                    raw_name,
+                    vendor,
+                    product,
+                    family,
+                    wireless,
+                });
                 for &(sdl_btn, btn) in &SDL_BUTTONS {
                     // SAFETY: valid open gamepad handle.
                     if unsafe { (fns.button)(pad, sdl_btn) } {
@@ -484,7 +571,7 @@ mod platform {
                     snap.left_y = ly;
                 }
             }
-            (snap, primary_name)
+            (snap, pads)
         }
 
         pub(super) fn rumble(&mut self, low: u16, high: u16, duration_ms: u32, _now: Instant) {
@@ -522,7 +609,9 @@ mod platform {
         XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION,
     };
 
-    use super::{PadButton, RawPadSnapshot};
+    use boxon_core::controller::Family;
+
+    use super::{ConnectedPad, PadButton, RawPadSnapshot};
 
     const XINPUT_GAMEPAD_GUIDE: u16 = 0x0400;
 
@@ -619,17 +708,18 @@ mod platform {
 
         pub(super) fn resume(&mut self) {}
 
-        pub(super) fn poll(&mut self, now: Instant) -> (RawPadSnapshot, Option<String>) {
+        pub(super) fn poll(&mut self, now: Instant) -> (RawPadSnapshot, Vec<ConnectedPad>) {
             if let Some((_, until)) = self.rumble_until
                 && now >= until
             {
                 self.stop_rumble();
             }
             let Some(ref fns) = self.fns else {
-                return (RawPadSnapshot::default(), None);
+                return (RawPadSnapshot::default(), Vec::new());
             };
             let mut snap = RawPadSnapshot::default();
             let mut first = None;
+            let mut pads = Vec::new();
             for slot in 0..4u32 {
                 let mut state = XINPUT_STATE::default();
                 // SAFETY: `state` is properly initialized and sized for `XINPUT_STATE`.
@@ -639,6 +729,13 @@ mod platform {
                 if first.is_none() {
                     first = Some(slot);
                 }
+                pads.push(ConnectedPad {
+                    raw_name: format!("XInput Controller {}", slot + 1),
+                    vendor: 0,
+                    product: 0,
+                    family: Family::XInput,
+                    wireless: None,
+                });
                 for &(mask, btn) in &XINPUT_BUTTONS {
                     if (state.Gamepad.wButtons & mask) != 0 {
                         snap.press(btn);
@@ -654,8 +751,7 @@ mod platform {
                 }
             }
             self.primary_slot = first;
-            let name = first.map(|s| format!("XInput Controller {}", s + 1));
-            (snap, name)
+            (snap, pads)
         }
 
         pub(super) fn rumble(&mut self, low: u16, high: u16, duration_ms: u32, now: Instant) {
@@ -691,7 +787,7 @@ mod platform {
 #[cfg(not(any(unix, windows)))]
 mod platform {
     use std::time::Instant;
-    use super::RawPadSnapshot;
+    use super::{ConnectedPad, RawPadSnapshot};
 
     pub(super) struct Backend;
     impl Backend {
@@ -700,8 +796,8 @@ mod platform {
         }
         pub(super) fn suspend(&mut self) {}
         pub(super) fn resume(&mut self) {}
-        pub(super) fn poll(&mut self, _now: Instant) -> (RawPadSnapshot, Option<String>) {
-            (RawPadSnapshot::default(), None)
+        pub(super) fn poll(&mut self, _now: Instant) -> (RawPadSnapshot, Vec<ConnectedPad>) {
+            (RawPadSnapshot::default(), Vec::new())
         }
         pub(super) fn rumble(&mut self, _low: u16, _high: u16, _duration_ms: u32, _now: Instant) {}
     }
@@ -784,5 +880,28 @@ mod tests {
             state.update(snap, t0 + Duration::from_secs(3)),
             vec![PadButton::A, PadButton::Guide]
         );
+    }
+
+    #[test]
+    fn connected_pad_display_label_resolves_usb_ids_to_human_family() {
+        let ds4 = ConnectedPad {
+            raw_name: "PS4 Controller".to_owned(),
+            vendor: 0x054c,
+            product: 0x09cc,
+            family: Family::resolve(0x054c, 0x09cc, "PS4 Controller"),
+            wireless: Some(false),
+        };
+        assert_eq!(ds4.family, Family::DualShock4);
+        assert_eq!(ds4.display_label(), "DualShock 4");
+
+        let generic = ConnectedPad {
+            raw_name: "Custom Fightstick".to_owned(),
+            vendor: 0x1234,
+            product: 0x5678,
+            family: Family::resolve(0x1234, 0x5678, "Custom Fightstick"),
+            wireless: None,
+        };
+        assert_eq!(generic.family, Family::Generic);
+        assert_eq!(generic.display_label(), "Custom Fightstick");
     }
 }

@@ -284,6 +284,30 @@ fn build_overlay_saves(core: &AppCore, _title_name: &str) -> Vec<SaveItem> {
 }
 
 fn refresh_overlay_models(ui: &OverlayWindow, core: &AppCore, title_name: &str) {
+    let cfg = core.config();
+    let status = crate::controllers::controllers_prompt_status(&core.config_dir);
+    let slot0 = status
+        .published
+        .then(|| boxon_core::controller::Family::from_id(&status.slot0))
+        .flatten()
+        .or_else(|| {
+            crate::controllers::controllers_detect(
+                cfg.controller.mapping_db.clone(),
+                Some(cfg.controller.input_backend.as_str().to_owned()),
+            )
+            .devices
+            .into_iter()
+            .find_map(|d| boxon_core::controller::Family::from_id(d.family.id))
+        });
+    let (_, ui_style, swap_nintendo) = crate::ui_controller::resolve_ui_prompt_style(
+        cfg.controller.prompt_style,
+        cfg.controller.nintendo_labels,
+        slot0,
+    );
+    let mode = ui.global::<boxon_ui::Mode>();
+    mode.set_prompt_style(ui_style);
+    mode.set_nintendo_labels(swap_nintendo);
+
     let (items, _, ui_nits) = build_overlay_items(core);
     let saves = build_overlay_saves(core, title_name);
     ui.global::<Surface>()
