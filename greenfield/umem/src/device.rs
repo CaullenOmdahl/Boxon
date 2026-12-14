@@ -97,6 +97,7 @@ impl Memory {
             let prio = [1.0f32];
             let prio2 = [1.0f32, 1.0f32];
             let prio3 = [1.0f32, 1.0f32, 1.0f32];
+            let prio4 = [1.0f32, 1.0f32, 1.0f32, 1.0f32];
             let qfs = instance.get_physical_device_queue_family_properties(pdev);
             // Binds go through their own queue (a compute family if there is one),
             // so they never need the caller's queue.
@@ -113,7 +114,15 @@ impl Memory {
             let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
             if let Some(b) = bind_qf {
                 let n = qfs[b as usize].queue_count;
-                let p: &[f32] = if n >= 3 { &prio3 } else if n >= 2 { &prio2 } else { &prio };
+                // INVARIANT (#264): Queue indices on `bind_qf` are assigned deterministically:
+                // 0 = sparse_queue, 1 = present_queue, 2 = async fill compute_queue,
+                // 3 = dedicated title compute queue (`title_compute_queue`) when `queue_count >= 4`.
+                let p: &[f32] = match bind_family_queue_request(n) {
+                    4 => &prio4,
+                    3 => &prio3,
+                    2 => &prio2,
+                    _ => &prio,
+                };
                 qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(p));
             }
             if let Some(t) = transfer_qf {
@@ -286,6 +295,14 @@ impl Memory {
             let compute_queue = bind_qf
                 .filter(|&b| qfs[b as usize].queue_count >= 3 && qfs[b as usize].queue_flags.contains(vk::QueueFlags::COMPUTE))
                 .map(|b| (device.get_device_queue(b, 2), b));
+            let (title_compute_queue, title_compute_queue_dedicated) = match bind_qf.and_then(|b| {
+                let props = &qfs[b as usize];
+                title_compute_queue_slot(props.queue_count, props.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                    .map(|(slot, dedicated)| ((device.get_device_queue(b, slot), b), dedicated))
+            }) {
+                Some((q, dedicated)) => (Some(q), dedicated),
+                None => (None, false),
+            };
             let transfer_queue = transfer_qf.map(|t| (device.get_device_queue(t, 0), t));
             let order = binds::Order::new(&device)?;
             let mp = instance.get_physical_device_memory_properties(pdev);
@@ -325,7 +342,7 @@ impl Memory {
             let mut cfg = cfg;
             gpusel::clamp_vram_limit_for_device(&mp, &mut cfg);
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, swapchain_colorspace, hdr_metadata, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, compute_derivatives, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, swapchain_colorspace, hdr_metadata, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, compute_derivatives, sparse_queue, present_queue, compute_queue, title_compute_queue, title_compute_queue_dedicated, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
                 map_gen: 1.into(), migrate_dma: Mutex::new(None), migrate_submits: 0.into(),
@@ -338,7 +355,22 @@ impl Memory {
     pub fn queue_family(&self) -> u32 { self.queue_family }
     pub fn present_queue(&self) -> Option<(vk::Queue, u32)> { self.present_queue }
     pub fn compute_queue(&self) -> Option<(vk::Queue, u32)> { self.compute_queue }
+    /// Compute queue for title `kind == 2` async compute lists (`#264`): dedicated `(bind_qf, 3)`
+    /// when `queue_count >= 4`, else shared `(bind_qf, 2)` when `queue_count == 3`.
+    pub fn title_compute_queue(&self) -> Option<(vk::Queue, u32)> { self.title_compute_queue }
+    /// True when [`Self::title_compute_queue`] is a dedicated hardware queue distinct from
+    /// [`Self::compute_queue`].
+    pub fn title_compute_queue_dedicated(&self) -> bool { self.title_compute_queue_dedicated }
     pub fn transfer_queue(&self) -> Option<(vk::Queue, u32)> { self.transfer_queue }
+    /// Distinct queue family indices for `VK_SHARING_MODE_CONCURRENT` buffer creation across the
+    /// primary graphics family and the async compute family (`#264`).
+    #[inline]
+    pub fn buffer_sharing_families(&self) -> ([u32; 2], usize) {
+        buffer_sharing_families_for(
+            self.queue_family,
+            self.title_compute_queue.or(self.compute_queue).map(|(_, f)| f),
+        )
+    }
     /// `device address = title address + device_bias()` for every mapped byte (0 until the first window is made).
     pub fn device_bias(&self) -> u64 {
         self.device_bias.load(Relaxed)
@@ -546,5 +578,62 @@ impl Drop for Memory {
             bindlog::detach(&self.instance);
             self.instance.destroy_instance(None);
         }
+    }
+}
+
+/// Number of queues requested on `bind_qf` (`#264`): up to 4 (`sparse`, `present`, async fill
+/// `compute_queue`, and dedicated `title_compute_queue`).
+#[inline]
+pub(crate) fn bind_family_queue_request(available: u32) -> u32 {
+    available.clamp(1, 4)
+}
+
+/// Selects the queue index and dedication flag for title async compute lists on `bind_qf` (`#264`).
+/// Returns `Some((3, true))` when `available >= 4`, `Some((2, false))` when `available == 3`
+/// (shared with `compute_queue`), and `None` otherwise or when the family lacks `COMPUTE`.
+#[inline]
+pub(crate) fn title_compute_queue_slot(available: u32, has_compute: bool) -> Option<(u32, bool)> {
+    if !has_compute {
+        return None;
+    }
+    if available >= 4 {
+        Some((3, true))
+    } else if available == 3 {
+        Some((2, false))
+    } else {
+        None
+    }
+}
+
+/// Deduplicates the primary graphics family and optional async compute family for `CONCURRENT`
+/// buffer creation (`#264`).
+#[inline]
+pub(crate) fn buffer_sharing_families_for(primary: u32, compute_qf: Option<u32>) -> ([u32; 2], usize) {
+    match compute_qf {
+        Some(f) if f != primary => ([primary, f], 2),
+        _ => ([primary, 0], 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_family_queue_slots_handle_1_to_4_queues_264() {
+        assert_eq!(bind_family_queue_request(1), 1);
+        assert_eq!(bind_family_queue_request(2), 2);
+        assert_eq!(bind_family_queue_request(3), 3);
+        assert_eq!(bind_family_queue_request(4), 4);
+        assert_eq!(bind_family_queue_request(8), 4);
+
+        assert_eq!(title_compute_queue_slot(4, true), Some((3, true)));
+        assert_eq!(title_compute_queue_slot(3, true), Some((2, false)));
+        assert_eq!(title_compute_queue_slot(2, true), None);
+        assert_eq!(title_compute_queue_slot(4, false), None);
+
+        assert_eq!(buffer_sharing_families_for(0, Some(1)), ([0, 1], 2));
+        assert_eq!(buffer_sharing_families_for(0, Some(0)), ([0, 0], 1));
+        assert_eq!(buffer_sharing_families_for(0, None), ([0, 0], 1));
     }
 }

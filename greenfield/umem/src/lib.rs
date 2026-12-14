@@ -607,6 +607,8 @@ pub struct Memory {
     sparse_queue: vk::Queue,
     present_queue: Option<(vk::Queue, u32)>,
     compute_queue: Option<(vk::Queue, u32)>,
+    title_compute_queue: Option<(vk::Queue, u32)>,
+    title_compute_queue_dedicated: bool,
     transfer_queue: Option<(vk::Queue, u32)>,
     /// Binds ordered against the reader's GPU work (`binds`).
     order: binds::Order,
@@ -825,13 +827,25 @@ impl Memory {
         if self.ray_query {
             usage |= U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
         }
-        let buffer = unsafe {
-            self.device.create_buffer(&vk::BufferCreateInfo::default().size(WIN_SIZE)
-                .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY
-                    | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY)
-                .usage(usage)
-                .push_next(&mut cap), None)?
-        };
+        // INVARIANT (#264): Sparse window buffers carry no DCC and are shared `CONCURRENT` across
+        // the graphics and async compute families so title compute lists can access mapped BDA
+        // ranges without queue-family ownership transfers.
+        let (fams, fam_len) = self.buffer_sharing_families();
+        let mut bci = vk::BufferCreateInfo::default()
+            .size(WIN_SIZE)
+            .flags(
+                vk::BufferCreateFlags::SPARSE_BINDING
+                    | vk::BufferCreateFlags::SPARSE_RESIDENCY
+                    | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY,
+            )
+            .usage(usage)
+            .push_next(&mut cap);
+        if fam_len > 1 {
+            bci = bci
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&fams[..fam_len]);
+        }
+        let buffer = unsafe { self.device.create_buffer(&bci, None)? };
         let da = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         // RADV adds a constant (its PRT bit) to sparse addresses; it must be the same for all windows.
         let bias = da.wrapping_sub(idx << WIN_SHIFT);

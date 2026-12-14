@@ -339,9 +339,19 @@ pub(crate) unsafe fn make_chunk(mem: &Memory, kind: Kind, size: u64) -> Result<R
     if mem.has_ray_query() {
         usage |= U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
     }
-    let buffer = match mem.device.create_buffer(&vk::BufferCreateInfo::default().size(size)
+    // INVARIANT (#264): Chunk backing buffers are `CONCURRENT` across graphics + compute families
+    // so unmapped-window / direct chunk buffer accesses from async compute lists need no QFOT.
+    let (fams, fam_len) = mem.buffer_sharing_families();
+    let mut bci = vk::BufferCreateInfo::default()
+        .size(size)
         .usage(usage)
-        .push_next(&mut ext), None) {
+        .push_next(&mut ext);
+    if fam_len > 1 {
+        bci = bci
+            .sharing_mode(vk::SharingMode::CONCURRENT)
+            .queue_family_indices(&fams[..fam_len]);
+    }
+    let buffer = match mem.device.create_buffer(&bci, None) {
         Ok(b) => b,
         Err(e) => { mem.device.free_memory(memory, None); return Err(e.into()); }
     };

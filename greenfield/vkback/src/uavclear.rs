@@ -479,6 +479,19 @@ impl VulkanBackend {
     }
 }
 
+/// Returns `true` when `plan` requires a graphics queue (`vkCmdBeginRendering` +
+/// `vkCmdClearAttachments` for partial-rectangle image UAV clears, `#264`).
+///
+/// INVARIANT (#264): Partial-rectangle image UAV clears emit dynamic rendering commands that are
+/// illegal on a `COMPUTE`-only command pool (`VUID-vkCmdBeginRendering-commandBuffer-cmdpool`).
+/// Callers routing `kind == 2` lists onto the async compute queue must check this predicate and
+/// fall back to the graphics queue when true.
+#[allow(dead_code)] // Wired in #264 Phase 3 (title kind == 2 queue routing).
+#[inline]
+pub(crate) fn uav_plan_requires_graphics(plan: &UavPlan) -> bool {
+    matches!(plan, UavPlan::Image(c) if c.part.is_some())
+}
+
 /// A buffer UAV's runs: its whole view, or the element ranges of `rects` (`left`..`right`).
 fn plan_uav_buffer(desc: &[u32; 10], base: u64, rsize: u64, values: [u32; 4], float: bool, rects: &[Rect]) -> UavPlan {
     let Some(d) = crate::slotplan::decode_buf_range(false, desc, base, rsize) else {
@@ -626,5 +639,34 @@ mod tests {
         // A view not on 4 bytes is refused, a null base is a no-op.
         assert!(matches!(plan_uav_buffer(&d, 0x1002, 0x1000, [0; 4], false, &[]), UavPlan::Skip(_)));
         assert!(matches!(plan_uav_buffer(&d, 0, 0x1000, [0; 4], false, &[]), UavPlan::Nothing));
+    }
+
+    #[test]
+    fn uav_plan_requires_graphics_flags_partial_rect_image_clears_264() {
+        let base_img = ImageClear {
+            id: 1,
+            image: vk::Image::null(),
+            range: vk::ImageSubresourceRange::default(),
+            value: vk::ClearColorValue { uint32: [0; 4] },
+            part: None,
+        };
+        assert!(!uav_plan_requires_graphics(&UavPlan::Nothing));
+        assert!(!uav_plan_requires_graphics(&UavPlan::Skip("test")));
+        assert!(!uav_plan_requires_graphics(&UavPlan::Image(base_img)));
+
+        let part_img = ImageClear {
+            id: 1,
+            image: vk::Image::null(),
+            range: vk::ImageSubresourceRange::default(),
+            value: vk::ClearColorValue { uint32: [0; 4] },
+            part: Some(PartClear {
+                rects: vec![],
+                target: frame::backend::TargetRef { handle: 0, resource: 1, desc: None, depth: false },
+                view: vk::ImageView::null(),
+                extent: vk::Extent2D { width: 16, height: 16 },
+                layers: 1,
+            }),
+        };
+        assert!(uav_plan_requires_graphics(&UavPlan::Image(part_img)));
     }
 }

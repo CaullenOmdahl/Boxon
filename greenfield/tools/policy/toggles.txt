@@ -71,6 +71,7 @@ VKB_PORTWATCH_CSV      path   frame time CSV log written by Presenter::present (
 VKB_PRESENT_MODE       option swapchain present mode override (fifo, mailbox, immediate; default prefers immediate/mailbox, fifo uses 3 images for vsync/streaming, present.rs)
 VKB_PRESENT_WAIT       ab     0 = disable VK_KHR_present_id / VK_KHR_present_wait scanout pacing (default on when driver supports both, present.rs)
 VKB_ASYNC_QUEUES       ab     0 = disable dedicated async compute queue fill handoff (default on when a second compute queue exists, dev.rs)
+VKB_COMPUTE_QUEUE      ab     1 = enable dedicated Vulkan async compute queue for title kind==2 lists (default 0 during #264 bring-up, dev.rs)
 VKB_PTRACE_ANY         debug  prctl(PR_SET_PTRACER_ANY) for eu-stack
 VKB_REFRESH_MB         tune
 VKB_REFRESH_MS         tune
