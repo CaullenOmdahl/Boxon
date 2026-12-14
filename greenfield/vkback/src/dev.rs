@@ -548,11 +548,34 @@ pub fn submit_on_wait(
     signal: Option<(vk::Semaphore, u64)>,
     fence: vk::Fence,
 ) -> ash::prelude::VkResult<()> {
+    if let Some(w) = wait {
+        submit_on_waits(dev, queue, mem, cbs, &[w], signal, fence)
+    } else {
+        submit_on_waits(dev, queue, mem, cbs, &[], signal, fence)
+    }
+}
+
+/// Like [`submit_on`], with zero or more timeline semaphore waits ordered ahead of `cbs` on `queue`
+/// (used for `async_timeline` fill handoff and `#264` `compute_timeline` cross-queue waits).
+pub fn submit_on_waits(
+    dev: &Device,
+    queue: vk::Queue,
+    mem: Option<&umem::Memory>,
+    cbs: &[vk::CommandBuffer],
+    waits: &[(vk::Semaphore, u64, vk::PipelineStageFlags)],
+    signal: Option<(vk::Semaphore, u64)>,
+    fence: vk::Fence,
+) -> ash::prelude::VkResult<()> {
     let _q = queue_lock();
-    if let Some((ws, wv, wst)) = wait {
-        let w_sems = [ws];
-        let w_vals = [wv];
-        let w_stages = [wst];
+    if !waits.is_empty() {
+        let mut w_sems = Vec::with_capacity(waits.len());
+        let mut w_vals = Vec::with_capacity(waits.len());
+        let mut w_stages = Vec::with_capacity(waits.len());
+        for &(ws, wv, wst) in waits {
+            w_sems.push(ws);
+            w_vals.push(wv);
+            w_stages.push(wst);
+        }
         let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&w_vals);
         let si = vk::SubmitInfo::default()
             .wait_semaphores(&w_sems)
@@ -736,6 +759,60 @@ pub(crate) fn submit_async_timeline_on(
     unsafe { dev.queue_submit(queue, &[si], vk::Fence::null()) }?;
     if let Some(m) = keep {
         m.async_reader_submitted(signal_val);
+    }
+    Ok(())
+}
+
+/// Dedicated mutex for `Dev::title_compute_queue` when it holds its own `(bind_qf, 3)` slot (`#264`).
+/// When sharing `(bind_qf, 2)` with `fill.rs` (`title_compute_dedicated == false`), submissions lock
+/// `ASYNC_QUEUE` instead so two threads never submit to the same `VkQueue` concurrently.
+static TITLE_COMPUTE_QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Submits title `kind == 2` compute command buffers onto `Dev::title_compute_queue` with `umem`
+/// sparse-bind ordering and an optional graphics-timeline wait, signaling `(compute_timeline,
+/// signal_val)` and publishing `compute_reader_submitted(signal_val)` to `umem::Order` (`#264`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn submit_title_compute_on_wait(
+    dev: &Device,
+    queue: vk::Queue,
+    dedicated: bool,
+    compute_timeline: vk::Semaphore,
+    keep: Option<&umem::Memory>,
+    cbs: &[vk::CommandBuffer],
+    wait: Option<(vk::Semaphore, u64, vk::PipelineStageFlags)>,
+    signal_val: u64,
+) -> ash::prelude::VkResult<()> {
+    let bind_w = keep.and_then(|m| m.bind_wait());
+    let _guard = if dedicated {
+        umem::lockwait::lock(&TITLE_COMPUTE_QUEUE).unwrap_or_else(|p| p.into_inner())
+    } else {
+        umem::lockwait::lock(&ASYNC_QUEUE).unwrap_or_else(|p| p.into_inner())
+    };
+    let (mut ws, mut wv, mut wst) = (Vec::new(), Vec::new(), Vec::new());
+    if let Some((s, v, st)) = wait {
+        ws.push(s);
+        wv.push(v);
+        wst.push(st);
+    }
+    if let Some((bs, bv)) = bind_w {
+        ws.push(bs);
+        wv.push(bv);
+        wst.push(vk::PipelineStageFlags::ALL_COMMANDS);
+    }
+    let ss = [compute_timeline];
+    let sv = [signal_val];
+    let mut tsi = vk::TimelineSemaphoreSubmitInfo::default()
+        .wait_semaphore_values(&wv)
+        .signal_semaphore_values(&sv);
+    let si = vk::SubmitInfo::default()
+        .wait_semaphores(&ws)
+        .wait_dst_stage_mask(&wst)
+        .command_buffers(cbs)
+        .signal_semaphores(&ss)
+        .push_next(&mut tsi);
+    unsafe { dev.queue_submit(queue, &[si], vk::Fence::null()) }?;
+    if let Some(m) = keep {
+        m.compute_reader_submitted(signal_val);
     }
     Ok(())
 }

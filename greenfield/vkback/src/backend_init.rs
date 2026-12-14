@@ -219,6 +219,8 @@ impl VulkanBackend {
                     compute_inflight: vec![],
                     last_setup_gfx_serial: 0,
                     compute_synced_setup_gfx: 0,
+                    comp_wait_pending: std::cell::Cell::new(0),
+                    compute_sync_carry: crate::state::SavedSyncCarry::default(),
                     async_serial: 0,
                     async_wait_pending: std::cell::Cell::new(0),
                     async_inflight: vec![],

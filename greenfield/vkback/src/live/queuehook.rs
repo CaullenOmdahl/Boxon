@@ -18,7 +18,7 @@ impl From<&ValueWait> for LabelWait {
 
 impl Live {
     /// The queue's description type (2: compute), `u32::MAX` if the object is unknown.
-    fn queue_kind(&self, queue: u64) -> u32 {
+    pub(super) fn queue_kind(&self, queue: u64) -> u32 {
         match self.objects.latest(queue).map(|o| &o.kind) {
             Some(Kind::Queue { desc_type, .. }) => *desc_type,
             _ => u32::MAX,

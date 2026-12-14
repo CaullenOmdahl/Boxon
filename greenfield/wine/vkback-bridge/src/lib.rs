@@ -420,6 +420,15 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
             fence_state().0.lock().unwrap_or_else(|p| p.into_inner()).signals.push_back((serial, fence, value));
             fence_state().1.notify_all();
         }));
+        live.on_compute_submit = Some(Box::new(|serial| {
+            fence_state().0.lock().unwrap_or_else(|p| p.into_inner()).compute_submits.push_back((serial, std::time::Instant::now()));
+            fence_state().1.notify_all();
+        }));
+        live.on_compute_signal = Some(Box::new(|serial, fence, value| {
+            SIGNALS.fetch_add(1, Relaxed);
+            fence_state().0.lock().unwrap_or_else(|p| p.into_inner()).compute_signals.push_back((serial, fence, value));
+            fence_state().1.notify_all();
+        }));
         let dev = live.be.d.dev.clone();
         let timeline = live.be.timeline();
         let compute_timeline = live.be.compute_timeline();

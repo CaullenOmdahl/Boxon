@@ -142,7 +142,8 @@ impl VulkanBackend {
             is_target || !matches!(key, Some(frame::texture::TexKey::Placed { .. }));
         let poolable = self.live && !is_persistent_pool && !is_depth;
         let samples = vk::SampleCountFlags::from_raw(desc.samples.max(1));
-        let sharing_concurrent = !is_target && async_fams.len() > 1;
+        let sharing_concurrent =
+            image_sharing_concurrent(desc.flags, self.d.title_compute_active(), async_fams.len());
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(aspect_of(fmt, true))
             .level_count(vk::REMAINING_MIP_LEVELS)
@@ -982,6 +983,29 @@ fn effective_opt_mip_drop(
     drop
 }
 
+/// Returns `true` when an image should be created `VK_SHARING_MODE_CONCURRENT` across the
+/// graphics and compute queue families (`#264`, `O16`).
+///
+/// INVARIANT (#264, O16): Color render targets (`desc_flags & 1 != 0`) and depth-stencil targets
+/// (`desc_flags & 2 != 0`) ALWAYS stay `VK_SHARING_MODE_EXCLUSIVE` to preserve Mesa RADV DCC and
+/// HTILE compression. Streamed non-target textures (`desc_flags & 7 == 0`) share `CONCURRENT`
+/// whenever a distinct compute family exists, and pure UAV storage images (`desc_flags & 4 != 0`
+/// with `(desc_flags & 3) == 0`, which carry no DCC/HTILE) also share `CONCURRENT` when
+/// `VKB_COMPUTE_QUEUE=1` (`title_compute_active == true`).
+#[inline]
+pub(crate) fn image_sharing_concurrent(
+    desc_flags: u32,
+    title_compute_active: bool,
+    async_fam_count: usize,
+) -> bool {
+    if async_fam_count <= 1 {
+        return false;
+    }
+    let is_target = (desc_flags & 7) != 0;
+    let is_rt_or_ds = (desc_flags & 3) != 0;
+    !is_target || (!is_rt_or_ds && title_compute_active)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1137,5 +1161,23 @@ mod tests {
         // UAV (`uav == true`) linear textures stay in-place regardless of memory type (`texback.rs`).
         assert!(super::linear_in_place_allowed(true, false));
         assert!(super::linear_in_place_allowed(true, true));
+    }
+
+    #[test]
+    fn image_sharing_concurrent_preserves_o16_exclusive_rt_ds_264() {
+        // Single queue family: never CONCURRENT.
+        assert!(!super::image_sharing_concurrent(0, true, 1));
+        assert!(!super::image_sharing_concurrent(4, true, 1));
+        // Streamed non-target textures: CONCURRENT whenever 2 families exist.
+        assert!(super::image_sharing_concurrent(0, false, 2));
+        assert!(super::image_sharing_concurrent(0, true, 2));
+        // Pure UAV storage textures (flags == 4, no RT/DS): CONCURRENT only when VKB_COMPUTE_QUEUE=1.
+        assert!(!super::image_sharing_concurrent(4, false, 2));
+        assert!(super::image_sharing_concurrent(4, true, 2));
+        // Color RT (1), Depth (2), RT+UAV (5), Depth+UAV (6): ALWAYS EXCLUSIVE (O16 DCC/HTILE).
+        for flags in [1u32, 2, 3, 5, 6, 7] {
+            assert!(!super::image_sharing_concurrent(flags, false, 2), "flags={flags}");
+            assert!(!super::image_sharing_concurrent(flags, true, 2), "flags={flags}");
+        }
     }
 }

@@ -211,6 +211,29 @@ pub(crate) type OpenPass = (
     crate::optlayout::PassOptImgs,
 );
 
+/// Saved barrier tracking carry swapped into [`SyncState`] while recording a title `kind == 2`
+/// compute batch so compute-queue barriers never clobber graphics-queue carry (`#264`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SavedSyncCarry {
+    pub(crate) since: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    pub(crate) pending: crate::sync::SyncScopes,
+    pub(crate) need_barrier: bool,
+    pub(crate) war_barrier: Option<(vk::PipelineStageFlags2, vk::PipelineStageFlags2)>,
+    pub(crate) after_barrier: bool,
+}
+
+impl Default for SavedSyncCarry {
+    fn default() -> Self {
+        Self {
+            since: (vk::PipelineStageFlags2::empty(), vk::AccessFlags2::empty()),
+            pending: crate::sync::SyncScopes::default(),
+            need_barrier: true,
+            war_barrier: None,
+            after_barrier: false,
+        }
+    }
+}
+
 /// Timeline serials, command-buffer/setup queues, background `Submitter`, and precise-epoch
 /// barrier/clamp synchronization state owned by [`crate::VulkanBackend`] (`be.sync`).
 pub struct SyncState {
@@ -232,6 +255,11 @@ pub struct SyncState {
     pub(crate) last_setup_gfx_serial: u64,
     /// Highest `last_setup_gfx_serial` already synchronized by a title compute submission (`#264`).
     pub(crate) compute_synced_setup_gfx: u64,
+    /// Pending cross-queue wait on `VulkanBackend::compute_timeline` for the next graphics
+    /// submission (`#264`, analogous to `async_wait_pending`).
+    pub(crate) comp_wait_pending: std::cell::Cell<u64>,
+    /// Separate barrier carry for title `kind == 2` compute recording (`#264`).
+    pub(crate) compute_sync_carry: SavedSyncCarry,
     pub(crate) async_serial: u64,
     pub(crate) async_wait_pending: std::cell::Cell<u64>,
     pub(crate) async_inflight: Vec<(u64, vk::CommandBuffer)>,

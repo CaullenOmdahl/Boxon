@@ -35,6 +35,7 @@ mod storestart;
 mod present;
 mod planes;
 mod queuehook;
+mod queuesync;
 pub use execpar::LIST_THREADS;
 pub use liststage::{Decoded, Decoder};
 use liststage::{ClosedList, Item, SyncStep};
@@ -186,17 +187,23 @@ pub struct Live {
     tele_deferred: u8,
     gpu_ms: f64,
     pub log: Box<dyn FnMut(&str) + Send>,
-    /// Standalone (`BOXON_VKBACK=2`): called with (serial, fence, value) at each queue signal;
-    /// the fence is reached when the timeline passes `serial`.
+    /// Standalone (`BOXON_VKBACK=2`): called with (serial, fence, value) at each graphics queue signal;
+    /// the fence is reached when the graphics timeline passes `serial`.
     pub on_signal: Option<SignalHook>,
-    /// Standalone: called with the serial of each submit.
+    /// Standalone: called with the serial of each graphics submit.
     pub on_submit: Option<Box<dyn FnMut(u64) + Send>>,
+    /// Standalone (`#264`): called with (comp_serial, fence, value) at each compute queue signal.
+    pub on_compute_signal: Option<SignalHook>,
+    /// Standalone (`#264`): called with the serial of each title compute submit.
+    pub on_compute_submit: Option<Box<dyn FnMut(u64) + Send>>,
     /// Standalone: timestamps to write again once the timeline reaches the serial.
     pub on_stamps: Option<StampsHook>,
     /// Renderer time spent on batches (µs), for the per-frame line.
     pub busy_us: u64,
-    /// The last timeline serial handed to `on_submit`.
+    /// The last graphics timeline serial handed to `on_submit`.
     reported_serial: u64,
+    /// The last title compute timeline serial handed to `on_compute_submit` (`#264`).
+    reported_compute_serial: u64,
     /// Last `maporder::done_seq()` observed by `Live::run` so completed remaps release held queues promptly (#210).
     last_remap_done: u64,
     /// The lost device was logged and its work freed.
@@ -206,13 +213,13 @@ pub struct Live {
     /// What each queue holds behind a wait.
     held: HashMap<u64, std::collections::VecDeque<Held>>,
     /// Per fence: the highest value signalled so far, by a queue signal submitted in vkback's
-    /// order or by the CPU. vkback has one queue in submission order, so a queue wait for a value
-    /// already signalled there is met.
-    // INVARIANT (#264): title fence signals and waits emit no GPU synchronization; the one queue's
-    // submission order is the ordering. A second queue needs a semaphore for every such edge.
+    /// order or by the CPU.
+    // INVARIANT (#264): cross-queue fence and label-write semaphore dependencies are tracked in
+    // `qsync` (`live/queuesync.rs`) so `kind == 2` compute queues synchronize cleanly with graphics.
     fence_values: HashMap<u64, u64>,
-    /// Bottom-of-pipe value writes submitted and not yet completed: address -> (value, serial).
-    label_writes: HashMap<u64, (u64, u64)>,
+    /// Cross-queue timeline semaphore graph (`#264`: `last_submit`, `fence_points`, `label_writes`,
+    /// `pending_waits`).
+    qsync: queuesync::QueueSync,
     /// Holds made, waits passed unmet at a present.
     pub wait_stats: (u64, u64),
     /// While `<VKB_LIVE_SHOT>.trace` exists: every list call of the next frame goes to `<shot>.trace.txt`.
@@ -365,15 +372,18 @@ impl Live {
             log,
             on_signal: None,
             on_submit: None,
+            on_compute_signal: None,
+            on_compute_submit: None,
             on_stamps: None,
             busy_us: 0,
             reported_serial: 0,
+            reported_compute_serial: 0,
             last_remap_done: 0,
             lost_handled: false,
             value_unreadable: std::cell::Cell::new(0),
             held: HashMap::new(),
             fence_values: HashMap::new(),
-            label_writes: HashMap::new(),
+            qsync: queuesync::QueueSync::new(),
             wait_stats: (0, 0),
             trace: None,
             present_hint: None,
@@ -701,6 +711,13 @@ impl Live {
                 f(serial);
             }
         }
+        let cserial = self.be.compute_submitted_serial();
+        if cserial > self.reported_compute_serial {
+            self.reported_compute_serial = cserial;
+            if let Some(f) = self.on_compute_submit.as_mut() {
+                f(cserial);
+            }
+        }
     }
 
     fn call_inner(&mut self, seq: u64, this: u64, call: &Call, slots: &[SlotRead], recs: &[Option<Arc<ClosedList>>]) {
@@ -774,17 +791,25 @@ impl Live {
                         ran_pairs.push((l, v));
                     }
                     if !ran_pairs.is_empty() {
+                        let prefer_compute = self.prefer_compute_queue(this);
+                        let list_refs: Vec<&Arc<ClosedList>> = ran_pairs.iter().map(|&(_, v)| v).collect();
+                        self.collect_cross_label_waits(this, &list_refs);
+                        if prefer_compute {
+                            self.be.begin_compute_recording();
+                        }
                         self.run_whole_lists(&ran_pairs);
+                        if prefer_compute {
+                            self.be.end_compute_recording();
+                        }
                         let ran: Vec<u64> = ran_pairs.iter().map(|&(l, _)| l).collect();
-                        self.be.submit(this, &ran);
+                        self.submit_recorded(
+                            this,
+                            &ran,
+                            prefer_compute,
+                            ran_pairs.iter().flat_map(|&(_, v)| v.label_writes.iter().copied()),
+                        );
                         let waits = self.census_list_waits(ran_pairs.iter().map(|&(_, v)| v));
                         self.census_submit(this, &waits, ran_pairs.iter().flat_map(|&(_, v)| v.label_writes.iter().copied()));
-                        let serial = self.be.submitted_serial();
-                        for &(_, v) in &ran_pairs {
-                            for &(a, val) in &v.label_writes {
-                                self.label_writes.insert(a, (val, serial));
-                            }
-                        }
                     }
                 }
                 self.gpu_ms += t.elapsed().as_secs_f64() * 1e3;
@@ -807,6 +832,7 @@ impl Live {
                 if self.held.get(&this).is_some_and(|h| !h.is_empty()) || self.fence_values.get(fence).copied().unwrap_or(0) < *value {
                     self.held.entry(this).or_default().push_back(Held::Wait { fence: *fence, value: *value });
                 } else {
+                    self.qsync.on_fence_wait(this, *fence, *value, true);
                     self.census_wait(this, *fence, *value);
                 }
             }
@@ -819,6 +845,7 @@ impl Live {
             Call::FenceSignal { value } => {
                 self.be.fence_signal(this, *value);
                 self.census_cpu_signal(this, *value);
+                self.qsync.record_cpu_signal(this, *value);
                 let v = self.fence_values.entry(this).or_insert(0);
                 *v = (*v).max(*value);
                 self.release(None);
@@ -916,74 +943,23 @@ impl Live {
     fn signal_now(&mut self, queue: u64, fence: u64, value: u64) {
         self.be.signal(queue, fence, value);
         self.census_signal(queue, fence, value);
-        crate::lat::ev("signal", fence, self.be.submitted_serial());
+        let (vk_kind, serial) =
+            self.qsync.record_gpu_signal(queue, fence, value, self.be.submitted_serial());
+        crate::lat::ev("signal", fence, serial);
         let v = self.fence_values.entry(fence).or_insert(0);
         *v = (*v).max(value);
-        let serial = self.be.submitted_serial();
-        if let Some(f) = self.on_signal.as_mut() {
-            f(serial, fence, value);
-        }
-    }
-
-    /// Whether a value wait is met: by memory, or by a bottom-of-pipe write submitted before it
-    /// that the GPU has not completed yet (vkback runs one queue in submission order).
-    // INVARIANT (#264): "submitted before, not completed" counts as met only on one queue; across
-    // two queues the waiting submission would need a semaphore from the writer's.
-    fn value_met(&self, w: &ValueWait, done: u64) -> bool {
-        if w.address == 0 {
-            return true;
-        }
-        if let Some(&(v, serial)) = self.label_writes.get(&w.address)
-            && serial > done && w.holds_for(v) {
-                return true;
+        match vk_kind {
+            crate::tape::QueueFamilyKind::Compute => {
+                if let Some(f) = self.on_compute_signal.as_mut() {
+                    f(serial, fence, value);
+                }
             }
-        let n = if w.wide { 8 } else { 4 };
-        let mut raw = [0u8; 8];
-        // A value nothing can read (not CPU-mapped and not in umem's mappings, `peek_small` reads both) is
-        // an address the title gave that resolves to nothing: rule 32, loud (it was silently "met" until
-        // wait-audit). It still counts as met, as boxon-gpu-vk does, so the queue goes on rather than hang.
-        if !peek_small(w.address, &mut raw[..n]) {
-            self.value_unreadable.set(self.value_unreadable.get() + 1);
-            let a = w.address;
-            umem::loud::fail("vkback live: a wait value cannot be read (counted as met)", || format!("address {a:#x}, {n} bytes"));
-            return true;
-        }
-        w.holds_for(u64::from_le_bytes(raw))
-    }
-
-    /// Whether any of the lists has a value wait not met at its place (writes earlier in the
-    /// submission count, as they run before it).
-    fn lists_wait(&self, lists: &[Option<Arc<ClosedList>>]) -> bool {
-        if !lists.iter().flatten().any(|v| v.has_waits) {
-            return false;
-        }
-        let done = self.be.completed_serial();
-        let mut local: HashMap<u64, u64> = HashMap::new();
-        for v in lists.iter().flatten() {
-            for &idx in &v.wait_write_idxs {
-                let c = &v.calls[idx as usize];
-                let Ok(rec) = decode::decode_call(c.entry, v.list_id, v.args(c)) else { continue };
-                match rec.call {
-                    Call::Write32 { address, value, .. } => {
-                        local.insert(address, u64::from(value));
-                    }
-                    Call::Write64 { address, value, b: 0, .. } => {
-                        local.insert(address, value);
-                    }
-                    Call::WaitValue { address, op, value } | Call::WaitValue64 { address, op, value } => {
-                        let w = ValueWait { address, op, value, wide: matches!(rec.call, Call::WaitValue64 { .. }) };
-                        if local.get(&address).is_some_and(|&val| w.holds_for(val)) {
-                            continue;
-                        }
-                        if !self.value_met(&w, done) {
-                            return true;
-                        }
-                    }
-                    _ => {}
+            crate::tape::QueueFamilyKind::Graphics => {
+                if let Some(f) = self.on_signal.as_mut() {
+                    f(serial, fence, value);
                 }
             }
         }
-        false
     }
 
     /// Whether a leading remap on queue `q` must block `Present` on `pq`: true for the presenting
@@ -1026,14 +1002,15 @@ impl Live {
                         moved = true;
                         continue;
                     }
-                    let done = self.be.completed_serial();
-                    let ready = match self.held.get(&q).and_then(|h| h.front()) {
+                    let done_gfx = self.be.completed_serial();
+                    let done_comp = self.be.compute_completed_serial();
+                    let (ready, met_clean) = match self.held.get(&q).and_then(|h| h.front()) {
                         None => break,
                         Some(Held::Part { gate, .. }) => {
                             let gate = gate.clone();
                             let mut met = true;
                             for w in &gate {
-                                if !self.value_met(w, done) {
+                                if !self.value_met(w, done_gfx, done_comp) {
                                     met = false;
                                     break;
                                 }
@@ -1044,12 +1021,15 @@ impl Live {
                                     (self.log)(&format!("vkback live: a wait for a memory value was not met at a present: queue {q:#x} runs on ({gate:x?})"));
                                 }
                             }
-                            met || all
+                            (met || all, met)
                         }
-                        Some(Held::Wait { fence, value }) => all || self.fence_values.get(fence).copied().unwrap_or(0) >= *value,
-                        Some(Held::Signal { .. }) => true,
+                        Some(Held::Wait { fence, value }) => {
+                            let met = self.fence_values.get(fence).copied().unwrap_or(0) >= *value;
+                            (all || met, met)
+                        }
+                        Some(Held::Signal { .. }) => (true, true),
                         // Handled above.
-                        Some(Held::Remap { .. }) => false,
+                        Some(Held::Remap { .. }) => (false, false),
                     };
                     if !ready {
                         break;
@@ -1057,6 +1037,9 @@ impl Live {
                     moved = true;
                     match self.held.get_mut(&q).and_then(|h| h.pop_front()) {
                         Some(Held::Part { list, src, cut, gate }) => {
+                            if met_clean {
+                                self.record_gate_cross_waits(q, &gate, done_gfx, done_comp);
+                            }
                             if cut.is_whole() {
                                 let mut local_labels: HashMap<u64, u64> = src.label_writes.iter().copied().collect();
                                 let mut batch: Vec<(u64, Arc<ClosedList>)> = vec![(list, src)];
@@ -1070,7 +1053,7 @@ impl Live {
                                         if w.address != 0 && local_labels.get(&w.address).is_some_and(|&v| w.holds_for(v)) {
                                             continue;
                                         }
-                                        if !self.value_met(w, done) {
+                                        if !self.value_met(w, done_gfx, done_comp) {
                                             met = false;
                                             break;
                                         }
@@ -1084,6 +1067,9 @@ impl Live {
                                             (self.log)(&format!("vkback live: a wait for a memory value was not met at a present: queue {q:#x} runs on ({next_gate:x?})"));
                                         }
                                     }
+                                    if met {
+                                        self.record_gate_cross_waits(q, &next_gate, done_gfx, done_comp);
+                                    }
                                     if let Some(Held::Part { list: l2, src: s2, .. }) = self.held.get_mut(&q).and_then(|h| h.pop_front()) {
                                         for &(a, v) in &s2.label_writes {
                                             local_labels.insert(a, v);
@@ -1091,31 +1077,45 @@ impl Live {
                                         batch.push((l2, s2));
                                     }
                                 }
+                                let prefer_compute = self.prefer_compute_queue(q);
                                 let refs: Vec<(u64, &Arc<ClosedList>)> = batch.iter().map(|(l, s)| (*l, s)).collect();
+                                if prefer_compute {
+                                    self.be.begin_compute_recording();
+                                }
                                 self.run_whole_lists(&refs);
+                                if prefer_compute {
+                                    self.be.end_compute_recording();
+                                }
                                 let ran_ids: Vec<u64> = batch.iter().map(|&(l, _)| l).collect();
-                                self.be.submit(q, &ran_ids);
+                                self.submit_recorded(
+                                    q,
+                                    &ran_ids,
+                                    prefer_compute,
+                                    local_labels.iter().map(|(&a, &v)| (a, v)),
+                                );
                                 let waits = self.census_list_waits(batch.iter().map(|(_, s)| s));
                                 self.census_submit(q, &waits, local_labels.iter().map(|(&a, &v)| (a, v)));
-                                let serial = self.be.submitted_serial();
-                                for (a, v) in local_labels {
-                                    self.label_writes.insert(a, (v, serial));
-                                }
                             } else {
+                                let prefer_compute = self.prefer_compute_queue(q);
+                                if prefer_compute {
+                                    self.be.begin_compute_recording();
+                                }
                                 self.run_list(list, &src, cut.picks());
+                                if prefer_compute {
+                                    self.be.end_compute_recording();
+                                }
                                 self.stats.lists_run += 1;
-                                self.be.submit(q, &[list]);
-                                let serial = self.be.submitted_serial();
                                 let writes = label_writes_of(list, cut.picks().map(|(i, _)| &src[i]), &src.args_buf);
+                                self.submit_recorded(q, &[list], prefer_compute, writes.iter().copied());
                                 let waits: Vec<_> = gate.iter().map(Into::into).collect();
                                 self.census_submit(q, &waits, writes.iter().copied());
-                                for (a, v) in writes {
-                                    self.label_writes.insert(a, (v, serial));
-                                }
                             }
                         }
                         Some(Held::Signal { fence, value }) => self.signal_now(q, fence, value),
-                        Some(Held::Wait { fence, value }) => self.census_wait(q, fence, value),
+                        Some(Held::Wait { fence, value }) => {
+                            self.qsync.on_fence_wait(q, fence, value, met_clean);
+                            self.census_wait(q, fence, value);
+                        }
                         Some(Held::Remap { .. }) | None => {}
                     }
                 }
