@@ -1,4 +1,6 @@
-// Right-edge sheet: 420px on Desktop, 40% of the window on Leanback and Overlay, with a solid scrim (#339).
+// Sheet (#339, #405): a right-edge panel for a focused task. `sheet-width` (420px) on Desktop, 40% of
+// the window in Leanback and the Overlay, over the `scrim`. `panel` fill with a `line` left border,
+// no shadow; the title is the display face in uppercase, with a `line` rule under the header.
 
 import { Mode } from "../tokens/mode.slint";
 import { Surface } from "../tokens/surface.slint";
@@ -27,7 +29,7 @@ export component Sheet inherits Rectangle {
 
     // Scrim: the case ground colour at partial alpha; swallows pointer input while open.
     if root.scrim: Rectangle {
-        background: Surface.ground.with-alpha(0.72);
+        background: Surface.scrim;
         opacity: root.open ? 1.0 : 0.0;
         animate opacity { duration: Motion.sheet; }
         TouchArea {
@@ -46,28 +48,30 @@ export component Sheet inherits Rectangle {
         // Panel swallows presses so they never reach the scrim.
         TouchArea { }
 
-        // Crisp seam of ground along the left edge
         Rectangle {
             x: 0px;
-            width: Scale.seam;
-            background: Surface.ground;
+            width: Scale.hair;
+            background: Surface.edge;
         }
 
         VerticalLayout {
             opacity: root.content-opacity;
-            padding-left: Scale.u * 5 + Scale.seam;
-            padding-right: Scale.u * 5;
-            padding-top: Scale.u * 4;
-            padding-bottom: Scale.u * 4;
-            spacing: Scale.u * 3;
+            padding-left: Scale.panel-pad + Scale.hair;
+            padding-right: Scale.panel-pad;
+            padding-top: Scale.u * 3;
+            padding-bottom: Scale.panel-pad;
+            spacing: Scale.u * 4;
 
             HorizontalLayout {
-                spacing: Scale.u * 3;
+                spacing: Scale.gap;
+                min-height: Scale.hit-min;
                 Text {
-                    text: root.title;
+                    text: root.title.to-uppercase();
                     color: Surface.ink;
+                    font-family: Scale.f-display;
                     font-size: Scale.t-title;
-                    font-weight: 700;
+                    font-weight: Scale.w-display;
+                    letter-spacing: Scale.track-title;
                     horizontal-stretch: 1;
                     vertical-alignment: center;
                     overflow: elide;
@@ -81,6 +85,11 @@ export component Sheet inherits Rectangle {
                     active: root.open;
                     clicked => { root.close(); }
                 }
+            }
+
+            Rectangle {
+                height: Scale.hair;
+                background: Surface.edge;
             }
 
             @children

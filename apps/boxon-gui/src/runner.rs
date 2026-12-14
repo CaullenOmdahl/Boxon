@@ -1952,7 +1952,7 @@ impl LaunchPlan {
     }
 
     /// Attaches an external Slint overlay shared-memory path (`VKB_OVERLAY_SHM`) to this plan's
-    /// launch environment so `vkback` composites the Machined Case overlay sheet (#339).
+    /// launch environment so `vkback` composites the Pit wall Quick Menu panel (#339, #405).
     pub fn attach_overlay_shm(&mut self, shm_path: &Path) {
         let val = shm_path.display().to_string();
         for list in [&mut self.env, &mut self.warm_env] {

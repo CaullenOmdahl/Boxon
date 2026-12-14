@@ -1,11 +1,21 @@
-// Machined Case Desktop + Leanback shell (`BoxonApp`) and the in-game `OverlayWindow` (#339).
+// Pit wall Desktop + Leanback shell (`BoxonApp`) and the in-game `OverlayWindow` (#339, #405).
 // Both windows share Mode / Surface / Scale / Motion / Focus and the same kit; the Rust host owns all state.
+
+// INVARIANT (#405): the brand faces are compiled in, so every host (and the headless overlay
+// renderer) draws Pit wall type without relying on installed fonts. Licences: ../fonts/*-OFL.txt.
+import "../fonts/Inter-Medium.ttf";
+import "../fonts/Inter-SemiBold.ttf";
+import "../fonts/Inter-Bold.ttf";
+import "../fonts/BarlowCondensed-Bold.ttf";
+import "../fonts/BarlowCondensed-ExtraBold.ttf";
+import "../fonts/JetBrainsMono-SemiBold.ttf";
+import "../fonts/JetBrainsMono-Bold.ttf";
 
 import { Shell, Mode, UiPromptStyle } from "../tokens/mode.slint";
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
 import { Motion } from "../tokens/motion.slint";
-import { Focus, Lid, NodeKind } from "../kit/lid.slint";
+import { Focus, FocusRing, NodeKind } from "../kit/focus.slint";
 import { Toast } from "../kit/toast.slint";
 import { HintBar, ActionHint } from "../kit/hint_bar.slint";
 import { BrandSplash } from "../kit/brand_splash.slint";
@@ -59,7 +69,7 @@ export component BoxonApp inherits Window {
         }
 
         VerticalLayout {
-            spacing: Scale.seam;
+            spacing: 0px;
 
             Spine {
                 active: root.sheet-closed;
@@ -106,6 +116,6 @@ export component BoxonApp inherits Window {
             finished => { AppState.splash-visible = false; }
         }
 
-        Lid {}
+        FocusRing {}
     }
 }

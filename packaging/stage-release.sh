@@ -73,6 +73,10 @@ echo "==> desktop entry, icon, licence"
 install -Dm644 packaging/boxon.desktop.in "$STAGE/usr/share/applications/boxon.desktop"
 install -Dm644 brand/logos/boxon-icon-16.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/boxon.svg"
 install -Dm644 LICENSE "$STAGE/usr/share/licenses/boxon/LICENSE"
+# #405: the brand typefaces are compiled into boxon-gui; the OFL 1.1 asks their licence to travel with them.
+for ofl in crates/boxon-ui/ui/fonts/*-OFL.txt; do
+  install -Dm644 "$ofl" "$STAGE/usr/share/licenses/boxon/fonts/$(basename "$ofl")"
+done
 
 echo "==> glibc symbol floor"
 "$REPO/packaging/check-glibc-floor.sh" "${BOXON_GLIBC_FLOOR:-2.35}" "$STAGE/usr/bin" "$STAGE/usr/lib/boxon"

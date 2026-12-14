@@ -26,24 +26,25 @@ The boxon-ui unit test `palette_matches_brand_tokens` fails when the palette is 
   - Barlow Condensed 800, uppercase, for titles and panel headers.
   - Inter for labels and prose.
   - JetBrains Mono with tabular figures for every value.
-- **One focus grammar.** Mouse, keyboard and controller all focus with the same visible indicator, and focus never shifts layout. Target: a 2px `focus` ring at `focus-offset`.
+- **One focus grammar.** Mouse, keyboard and controller all focus with the same visible indicator, and focus never shifts layout. It is a 2px `focus` ring at `focus-offset`.
 - **Corners.** Panels and tiles are square (`radius-0`). Controls round to `radius-control` (4px).
 - **Input glyphs.** The glyphs (`glyph.slint`) are Boxon's own drawn shapes, never a console maker's logo or artwork.
   - `Mode.gamepad-nav` stays separate from `Mode.keyboard-nav`. Gamepad navigation shows controller glyphs; keyboard navigation shows `Enter` / `Esc` / `Del` keycaps.
   - With `prompt_style = "auto"`, the glyph family follows the connected controller: PlayStation-style symbols, Nintendo positional or labelled `A/B/X/Y/L/R`, or `A/B/X/Y/LB/RB`.
 - **Motion.** Motion is functional only: a sheet slides and the hold-to-confirm fill grows. Reduced motion removes slides but keeps progress visible.
 
-### Migration status (#405)
+### In the Slint app (#405)
 
-| Done in phase 1 | Still Machined Case until phase 2 |
-| --- | --- |
-| Generated palette | Chamfered `NotchedPlate` panels |
-| Brand light-theme status colors | Amber `Lid` focus bar instead of the focus ring |
-| `control-fill` | Amber X in the Spine wordmark |
-| Overlay dim and nits from tokens | Archivo instead of Inter / Barlow Condensed |
-| | 28px hit targets on Desktop instead of `control-height` |
+The Slint UI (`crates/boxon-ui/ui/`) follows every rule above:
 
-In phase 2 the crate's style test (`machined_case_slint_token_policy_enforced`, with its 2px radius cap and font-file ban) is updated together with the kit.
+- **Colours** come only from `tokens/palette.slint`, which `brand/gen_tokens_slint.py` generates from `brand/tokens.json`. The test `palette_matches_brand_tokens` fails if the two drift.
+- **Type** uses the bundled faces in `ui/fonts/` (Inter, Barlow Condensed, JetBrains Mono, all SIL OFL 1.1), compiled into the binary so the launcher and the headless Quick Menu renderer never depend on installed fonts. See [asset-policy.md](asset-policy.md#brand-typefaces).
+- **Surfaces.** `Panel` (`kit/panel.slint`) is the one surface: `panel` fill, 1px `line` border, square corners, no shadow. Settings render as one bordered list with `line` dividers between rows.
+- **Focus.** `FocusRing` (`kit/focus.slint`) is drawn once at the window root, around whichever control holds `Focus`. It is `focus-width` wide at `focus-offset` (2px on Desktop, scaled by 1.75 in Leanback), shows only during keyboard or controller use, and never moves layout. Hold progress is the HoldButton's own `status-fault` fill, not part of the ring.
+- **Brand.** The Spine draws the real mark (`kit/mark.slint`) and the outlined wordmark (`kit/wordmark.slint`) from `brand/logos/`; the X is the only scarlet in the UI.
+- **Scale.** Desktop controls are `control-height` (44px); Leanback multiplies every size by `lean-scale` and uses the TV safe area.
+
+The crate test `pit_wall_slint_token_policy_enforced` keeps colours in the palette, bans gradients and shadows, caps `border-radius` at 4px and allows no file under `ui/` except Slint sources and the licensed fonts. `amber_is_limited_to_primary_action_focus_and_brand` keeps amber to the primary action, the focus ring and the mark, and scarlet to the wordmark. `xtask policy` applies the same rules to staged changes.
 
 ## 2. Three Shells, One Contract
 

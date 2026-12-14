@@ -1,15 +1,17 @@
-// Library surface: hero featured plate, shader status, quick links and the title grid (#339).
+// Library surface (#339, #405): the Continue hero panel with package artwork (#358), shader status,
+// quick links and the title grid.
 
 import { Mode } from "../tokens/mode.slint";
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
-import { NotchedPlate } from "../kit/notched_plate.slint";
+import { Panel } from "../kit/panel.slint";
 import { BoxonButton, ButtonKind } from "../kit/button.slint";
 import { Badge, BadgeTone } from "../kit/badge.slint";
 import { ProgressBar } from "../kit/progress_bar.slint";
 import { GlyphKind } from "../kit/glyph.slint";
-import { Focus, NodeKind } from "../kit/lid.slint";
+import { Focus, NodeKind } from "../kit/focus.slint";
 import { FocusAnchor } from "../kit/focus_anchor.slint";
+import { Mark } from "../kit/mark.slint";
 import { UiRoute, SheetKind, ShaderState, LibraryTitle } from "../model/types.slint";
 import { AppState } from "../model/state.slint";
 import { Scroller } from "scroller.slint";
@@ -22,24 +24,25 @@ component TitleTile inherits Rectangle {
 
     background: transparent;
 
-    NotchedPlate {
+    Panel {
         width: 100%;
         height: 100%;
         selected: root.title.selected;
-        fill: ta.has-hover ? Surface.raised : Surface.plate;
+        hovered: ta.has-hover;
     }
 
     HorizontalLayout {
         padding: Scale.u * 3;
+        padding-top: Scale.u * 3 + Scale.bar;
         spacing: Scale.u * 3;
         alignment: start;
 
-        // Framed square cover slot with machined fallback plate (#358).
+        // Framed square cover slot with a plain `well` fallback (#358).
         Rectangle {
             width: Scale.u * 16;
             height: Scale.u * 16;
             background: Surface.well;
-            border-width: 1px;
+            border-width: Scale.hair;
             border-color: Surface.edge;
             clip: true;
 
@@ -55,7 +58,7 @@ component TitleTile inherits Rectangle {
                 text: "GDK";
                 color: Surface.muted;
                 font-size: Scale.t-label;
-                font-weight: Scale.w-label;
+                font-weight: 700;
                 font-family: Scale.f-mono;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -69,20 +72,24 @@ component TitleTile inherits Rectangle {
             Text {
                 text: root.title.title;
                 color: Surface.ink;
+                font-family: Scale.f-ui;
                 font-size: Scale.t-row;
-                font-weight: 700;
+                font-weight: 600;
                 overflow: elide;
             }
             Text {
                 text: root.title.status;
                 color: Surface.muted;
+                font-family: Scale.f-mono;
                 font-size: Scale.t-caption;
+                font-weight: 600;
                 overflow: elide;
             }
         }
     }
 
     ta := TouchArea {
+        mouse-cursor: pointer;
         clicked => {
             Focus.current = "title." + root.title.id;
             Focus.pointer-focus("title." + root.title.id);
@@ -103,16 +110,16 @@ component TitleGrid inherits Rectangle {
 
     property <length> tw: Scale.u * 56;
     property <length> th: Scale.u * 22;
-    property <int> cols: Math.max(1, Math.floor((root.width + Scale.seam) / (root.tw + Scale.seam)));
+    property <int> cols: Math.max(1, Math.floor((root.width + Scale.gap) / (root.tw + Scale.gap)));
     property <int> rows: Math.ceil(root.titles.length / root.cols);
 
-    preferred-height: root.rows * (root.th + Scale.seam);
+    preferred-height: root.rows * (root.th + Scale.gap);
     min-height: root.preferred-height;
     background: transparent;
 
     for t[i] in root.titles: TitleTile {
-        x: Math.mod(i, root.cols) * (root.tw + Scale.seam);
-        y: Math.floor(i / root.cols) * (root.th + Scale.seam);
+        x: Math.mod(i, root.cols) * (root.tw + Scale.gap);
+        y: Math.floor(i / root.cols) * (root.th + Scale.gap);
         width: root.tw;
         height: root.th;
         title: t;
@@ -132,9 +139,9 @@ export component LibraryView inherits Rectangle {
             alignment: start;
             padding-left: Scale.safe-x;
             padding-right: Scale.safe-x;
-            padding-top: Scale.u * 4;
-            padding-bottom: Scale.u * 4;
-            spacing: Scale.seam;
+            padding-top: Scale.u * 5;
+            padding-bottom: Scale.u * 5;
+            spacing: Scale.u * 4;
 
             if AppState.preflight-visible: PreflightBanner {
                 active: root.active;
@@ -144,9 +151,8 @@ export component LibraryView inherits Rectangle {
                 active: root.active;
             }
 
-            // Hero featured plate
-            NotchedPlate {
-                selected: true;
+            // Continue hero
+            Panel {
                 preferred-height: hero.preferred-height;
                 min-height: hero.min-height;
 
@@ -155,12 +161,12 @@ export component LibraryView inherits Rectangle {
                     spacing: Scale.u * 5;
                     alignment: start;
 
-                    // Framed square package cover artwork slot with machined fallback (#358).
+                    // Framed square package cover artwork slot with the mark as fallback (#358).
                     Rectangle {
                         width: Scale.u * 36;
                         height: Scale.u * 36;
                         background: Surface.well;
-                        border-width: 1px;
+                        border-width: Scale.hair;
                         border-color: Surface.edge;
                         clip: true;
 
@@ -172,20 +178,21 @@ export component LibraryView inherits Rectangle {
                         }
                         if !AppState.hero-has-cover: VerticalLayout {
                             alignment: center;
-                            spacing: Scale.u;
-                            Text {
-                                text: "BOXON";
-                                color: Surface.muted;
-                                font-size: Scale.t-label;
-                                font-weight: Scale.w-label;
-                                font-family: Scale.f-mono;
-                                letter-spacing: Scale.u * 0.4;
-                                horizontal-alignment: center;
+                            spacing: Scale.u * 3;
+                            HorizontalLayout {
+                                alignment: center;
+                                Mark {
+                                    height: Scale.u * 12;
+                                    mono: true;
+                                    mono-ink: Surface.muted;
+                                }
                             }
                             Text {
                                 text: "NO ARTWORK";
                                 color: Surface.muted;
+                                font-family: Scale.f-mono;
                                 font-size: Scale.t-caption;
+                                font-weight: 600;
                                 horizontal-alignment: center;
                             }
                         }
@@ -198,16 +205,19 @@ export component LibraryView inherits Rectangle {
                         Text {
                             text: "CONTINUE";
                             color: Surface.muted;
-                            font-size: Scale.t-label;
-                            font-weight: Scale.w-label;
-                            letter-spacing: Scale.u * 0.4;
+                            font-family: Scale.f-display;
+                            font-size: Scale.t-section;
+                            font-weight: Scale.w-display;
+                            letter-spacing: Scale.track-section;
                         }
 
                         Text {
                             text: AppState.hero-title;
                             color: Surface.ink;
+                            font-family: Scale.f-display;
                             font-size: Scale.t-display;
-                            font-weight: 700;
+                            font-weight: Scale.w-display;
+                            letter-spacing: Scale.t-display * 0.01;
                             overflow: elide;
                         }
 
@@ -216,12 +226,16 @@ export component LibraryView inherits Rectangle {
                             Text {
                                 text: "Preset";
                                 color: Surface.muted;
+                                font-family: Scale.f-ui;
                                 font-size: Scale.t-body;
+                                font-weight: Scale.w-body;
+                                min-width: Scale.u * 20;
                                 vertical-alignment: center;
                             }
                             Text {
                                 text: AppState.hero-preset;
                                 color: Surface.ink;
+                                font-family: Scale.f-ui;
                                 font-size: Scale.t-body;
                                 font-weight: 600;
                                 vertical-alignment: center;
@@ -235,10 +249,14 @@ export component LibraryView inherits Rectangle {
                             Text {
                                 text: "Shaders";
                                 color: Surface.muted;
+                                font-family: Scale.f-ui;
                                 font-size: Scale.t-body;
+                                font-weight: Scale.w-body;
+                                min-width: Scale.u * 20;
                                 vertical-alignment: center;
                             }
                             Badge {
+                                y: (parent.height - self.height) / 2;
                                 text: AppState.hero-shader == ShaderState.ready ? "Ready"
                                     : (AppState.hero-shader == ShaderState.needed ? "Need preparing" : "Preparing");
                                 tone: AppState.hero-shader == ShaderState.ready ? BadgeTone.ok : BadgeTone.silver;
@@ -260,7 +278,10 @@ export component LibraryView inherits Rectangle {
                             Text {
                                 text: "Measured";
                                 color: Surface.muted;
+                                font-family: Scale.f-ui;
                                 font-size: Scale.t-body;
+                                font-weight: Scale.w-body;
+                                min-width: Scale.u * 20;
                                 vertical-alignment: center;
                             }
                             Text {
@@ -268,6 +289,7 @@ export component LibraryView inherits Rectangle {
                                 color: Surface.ink;
                                 font-size: Scale.t-num;
                                 font-family: Scale.f-mono;
+                                font-weight: 700;
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
                             }
@@ -275,9 +297,9 @@ export component LibraryView inherits Rectangle {
 
                         // One primary action only: Prepare shaders / Skip to launch / Continue
                         HorizontalLayout {
-                            spacing: Scale.seam;
+                            spacing: Scale.gap;
                             alignment: start;
-                            padding-top: Scale.u * 2;
+                            padding-top: Scale.u * 4;
 
                             BoxonButton {
                                 label: AppState.hero-shader == ShaderState.needed ? "Prepare shaders"
@@ -321,14 +343,23 @@ export component LibraryView inherits Rectangle {
 
             // Library shelf header
             HorizontalLayout {
-                spacing: Scale.seam;
-                padding-top: Scale.u * 4;
+                spacing: Scale.gap;
+                padding-top: Scale.u * 2;
                 Text {
-                    text: "LIBRARY  " + AppState.library-folder;
+                    text: "LIBRARY";
                     color: Surface.muted;
-                    font-size: Scale.t-label;
-                    font-weight: Scale.w-label;
-                    letter-spacing: Scale.u * 0.4;
+                    font-family: Scale.f-display;
+                    font-size: Scale.t-section;
+                    font-weight: Scale.w-display;
+                    letter-spacing: Scale.track-section;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: AppState.library-folder;
+                    color: Surface.muted;
+                    font-family: Scale.f-mono;
+                    font-size: Scale.t-caption;
+                    font-weight: 600;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                     overflow: elide;

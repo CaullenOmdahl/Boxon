@@ -1,4 +1,6 @@
-// Crisp rectangular tag: origin (Built-in / Yours / Measured) and channel (Stable / Beta) (#339).
+// Badge / StatusPill (#339, #405): a small mono uppercase tag with a square chip. `ok` and `fault`
+// colour the chip and border; the words always carry the state. `slate` is neutral, `silver` marks
+// an origin or channel (Yours, Beta) with an `ink` chip.
 
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
@@ -14,22 +16,37 @@ export component Badge inherits Rectangle {
     in property <string> text;
     in property <BadgeTone> tone: BadgeTone.slate;
 
-    height: Scale.u * 5;
+    property <color> tint: root.tone == BadgeTone.ok ? Surface.ok
+        : (root.tone == BadgeTone.fault ? Surface.fault
+        : (root.tone == BadgeTone.silver ? Surface.ink : Surface.muted));
+
+    height: Scale.u * 6;
     min-width: Scale.u * 8;
     preferred-width: lay.preferred-width;
-    border-radius: 1px;
-    background: root.tone == BadgeTone.silver ? Surface.lid-selected
-        : (root.tone == BadgeTone.ok ? Surface.ok
-        : (root.tone == BadgeTone.fault ? Surface.fault : Surface.structure));
+    max-width: lay.preferred-width;
+    horizontal-stretch: 0;
+    border-radius: 4px;
+    border-width: Scale.hair;
+    border-color: root.tone == BadgeTone.slate ? Surface.line-control : root.tint;
+    background: Surface.well;
 
     lay := HorizontalLayout {
         padding-left: Scale.u * 2;
         padding-right: Scale.u * 2;
+        spacing: Scale.u * 1.5;
+        Rectangle {
+            width: Scale.u * 2;
+            height: Scale.u * 2;
+            y: (parent.height - self.height) / 2;
+            background: root.tint;
+        }
         Text {
-            text: root.text;
-            color: root.tone == BadgeTone.slate ? Surface.ink : Surface.on-solid;
+            text: root.text.to-uppercase();
+            color: Surface.ink;
+            font-family: Scale.f-mono;
             font-size: Scale.t-label;
-            font-weight: Scale.w-label;
+            font-weight: 700;
+            letter-spacing: Scale.t-label * 0.02;
             vertical-alignment: center;
         }
     }

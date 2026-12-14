@@ -1,4 +1,6 @@
-// Two-cell square track in a well with a square knob; silver top cap when checked (#339).
+// Toggle (#339, #405): a square switch. Off: `well` track, `line-control` border, `ink-muted` knob.
+// On: the track fills `status-ok` and the knob moves right in `on-signal`. The SettingRow label says
+// what is on; colour is never the only signal.
 
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
@@ -10,32 +12,25 @@ export component Toggle inherits Rectangle {
     callback toggled();
 
     width: Scale.u * 13;
-    height: Scale.u * 6.5;
-    background: Surface.well;
-    border-width: 1px;
-    border-color: Surface.edge;
-
-    // Silver top cap marks the checked state (never amber)
-    Rectangle {
-        visible: root.checked;
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: Scale.lid;
-        background: Surface.lid-selected;
-    }
+    height: Scale.u * 7;
+    border-radius: 4px;
+    border-width: Scale.hair;
+    border-color: root.checked ? Surface.ok : Surface.line-control;
+    background: root.checked ? Surface.ok : Surface.well;
 
     Rectangle {
         width: parent.height - Scale.u * 2;
         height: self.width;
         y: Scale.u;
         x: root.checked ? parent.width - self.width - Scale.u : Scale.u;
-        background: root.checked ? Surface.ink : Surface.structure;
+        border-radius: 2px;
+        background: root.checked ? Surface.on-signal : Surface.muted;
         animate x { duration: Motion.move; }
     }
 
     TouchArea {
         enabled: !root.disabled;
+        mouse-cursor: root.disabled ? default : pointer;
         clicked => { root.toggled(); }
     }
 }

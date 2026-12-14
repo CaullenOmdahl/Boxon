@@ -3,7 +3,7 @@
 import { Mode } from "../tokens/mode.slint";
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
-import { NotchedPlate } from "../kit/notched_plate.slint";
+import { Panel } from "../kit/panel.slint";
 import { BoxonButton, ButtonKind } from "../kit/button.slint";
 import { HoldButton } from "../kit/hold_button.slint";
 import { PresetTile } from "../kit/preset_tile.slint";
@@ -17,20 +17,20 @@ component PresetGrid inherits Rectangle {
     in property <[PresetItem]> presets;
     in property <bool> active: true;
 
-    property <length> tw: Scale.u * 82;
+    property <length> tw: Scale.u * 92;
     property <length> th: Scale.u * 40;
     // One extra cell for the + Import tile.
     property <int> cells: root.presets.length + 1;
-    property <int> cols: Math.max(1, Math.floor((root.width + Scale.seam) / (root.tw + Scale.seam)));
+    property <int> cols: Math.max(1, Math.floor((root.width + Scale.gap) / (root.tw + Scale.gap)));
     property <int> rows: Math.ceil(root.cells / root.cols);
 
-    preferred-height: root.rows * (root.th + Scale.seam);
+    preferred-height: root.rows * (root.th + Scale.gap);
     min-height: root.preferred-height;
     background: transparent;
 
     for p[i] in root.presets: PresetTile {
-        x: Math.mod(i, root.cols) * (root.tw + Scale.seam);
-        y: Math.floor(i / root.cols) * (root.th + Scale.seam);
+        x: Math.mod(i, root.cols) * (root.tw + Scale.gap);
+        y: Math.floor(i / root.cols) * (root.th + Scale.gap);
         width: root.tw;
         height: root.th;
         preset-id: p.id;
@@ -46,13 +46,13 @@ component PresetGrid inherits Rectangle {
 
     // + Import tile
     Rectangle {
-        x: Math.mod(root.presets.length, root.cols) * (root.tw + Scale.seam);
-        y: Math.floor(root.presets.length / root.cols) * (root.th + Scale.seam);
+        x: Math.mod(root.presets.length, root.cols) * (root.tw + Scale.gap);
+        y: Math.floor(root.presets.length / root.cols) * (root.th + Scale.gap);
         width: root.tw;
         height: root.th;
         background: transparent;
 
-        NotchedPlate {
+        Panel {
             width: 100%;
             height: 100%;
             fill: Surface.well;
@@ -90,9 +90,10 @@ export component TuneView inherits Rectangle {
             Text {
                 text: "PRESETS";
                 color: Surface.muted;
-                font-size: Scale.t-label;
-                font-weight: Scale.w-label;
-                letter-spacing: Scale.u * 0.4;
+                font-family: Scale.f-display;
+                font-size: Scale.t-section;
+                font-weight: Scale.w-display;
+                letter-spacing: Scale.track-section;
             }
 
             PresetGrid {
@@ -106,15 +107,14 @@ export component TuneView inherits Rectangle {
                 min-height: modified.min-height;
                 background: transparent;
 
-                NotchedPlate {
+                Panel {
                     width: 100%;
                     height: 100%;
-                    fill: Surface.raised;
                 }
 
                 modified := HorizontalLayout {
                     padding: Scale.u * 3;
-                    spacing: Scale.seam;
+                    spacing: Scale.gap;
                     Text {
                         text: "Modified";
                         color: Surface.ink;
@@ -149,14 +149,24 @@ export component TuneView inherits Rectangle {
             Text {
                 text: "AUTO-TUNE";
                 color: Surface.muted;
-                font-size: Scale.t-label;
-                font-weight: Scale.w-label;
-                letter-spacing: Scale.u * 0.4;
+                font-family: Scale.f-display;
+                font-size: Scale.t-section;
+                font-weight: Scale.w-display;
+                letter-spacing: Scale.track-section;
             }
 
             VerticalLayout {
-                spacing: Scale.seam;
+                spacing: Scale.gap;
 
+              Rectangle {
+                preferred-height: autotune.preferred-height + 2 * Scale.hair;
+                min-height: autotune.min-height + 2 * Scale.hair;
+                background: Surface.plate;
+                border-width: Scale.hair;
+                border-color: Surface.edge;
+
+               autotune := VerticalLayout {
+                padding: Scale.hair;
                 SettingRow {
                     node-id: "autotune.mode";
                     active: root.active;
@@ -173,8 +183,8 @@ export component TuneView inherits Rectangle {
                     preferred-height: tune-actions.preferred-height;
                     background: Surface.plate;
                     tune-actions := HorizontalLayout {
-                        padding: Scale.u * 3;
-                        spacing: Scale.u * 3;
+                        padding: Scale.u * 4;
+                        spacing: Scale.gap;
                         alignment: start;
                         BoxonButton {
                             label: AppState.autotune-running ? "Measuring…" : "Run Auto-Tune";
@@ -186,6 +196,8 @@ export component TuneView inherits Rectangle {
                         }
                     }
                 }
+               }
+              }
 
                 // Post-session suggestion banner
                 if AppState.autotune-suggestion != "": Rectangle {
@@ -193,10 +205,9 @@ export component TuneView inherits Rectangle {
                     min-height: suggestion.min-height;
                     background: transparent;
 
-                    NotchedPlate {
+                    Panel {
                         width: 100%;
                         height: 100%;
-                        fill: Surface.raised;
                         selected: true;
                     }
 

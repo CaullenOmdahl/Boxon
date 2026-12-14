@@ -1,9 +1,11 @@
-// Hold-to-confirm destructive action: pointer press-and-hold or nav-engine hold both fill over 600 ms (#339).
+// HoldButton (#339, #405): a destructive action confirmed by a 600 ms hold (pointer press, or the nav
+// engine's A / Enter hold). Secondary styling; a `status-fault` fill grows along the bottom edge.
+// The label always says it needs holding. Releasing early resets it.
 
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
 import { Motion } from "../tokens/motion.slint";
-import { Focus, NodeKind } from "lid.slint";
+import { Focus, NodeKind } from "focus.slint";
 import { FocusAnchor } from "focus_anchor.slint";
 
 export component HoldButton inherits Rectangle {
@@ -18,22 +20,27 @@ export component HoldButton inherits Rectangle {
     property <float> shown: Math.max(root.local, Focus.hold-id == root.node-id && root.node-id != "" ? Focus.hold-progress : 0.0);
 
     height: Scale.hit-min;
-    min-width: Scale.u * 24;
+    min-width: txt.preferred-width + Scale.u * 6;
+    preferred-width: txt.preferred-width + Scale.u * 10;
+    clip: true;
+    opacity: root.disabled ? 0.45 : 1.0;
+    border-radius: 4px;
+    border-width: Scale.hair;
     background: Surface.raised;
-    opacity: root.disabled ? 0.4 : 1.0;
+    border-color: root.shown > 0.0 ? Surface.fault : (ta.has-hover && !root.disabled ? Surface.muted : Surface.line-control);
 
-    // Fill in neutral structure grey; the amber Lid carries the same progress above the control.
     Rectangle {
         x: 0px;
-        y: 0px;
-        height: 100%;
+        y: parent.height - self.height;
+        height: Scale.progress;
         width: parent.width * root.shown;
-        background: Surface.structure;
+        background: Surface.fault;
     }
 
-    Text {
+    txt := Text {
         text: root.shown > 0.0 ? "Hold… " + root.label : "Hold to " + root.label;
         color: Surface.ink;
+        font-family: Scale.f-ui;
         font-size: Scale.t-body;
         font-weight: 600;
         horizontal-alignment: center;
@@ -54,6 +61,7 @@ export component HoldButton inherits Rectangle {
 
     ta := TouchArea {
         enabled: !root.disabled;
+        mouse-cursor: root.disabled ? default : pointer;
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down) {
                 Focus.current = root.node-id;

@@ -1,4 +1,4 @@
-//! Deterministic navigation engine for the Machined Case UI (#339).
+//! Deterministic navigation engine for the Pit wall UI (#339, #405).
 //!
 //! Ownership: one [`NavEngine`] per Slint window (`BoxonApp` or `OverlayWindow`). It owns the focus
 //! graph (nodes reported by Slint `FocusAnchor`s), the focused node id, per `(UiRoute, SheetKind)`

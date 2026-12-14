@@ -1,10 +1,11 @@
-// 280 ms three-face isometric cube assembly (fade under reduced motion) (#339).
-// The brand mark is the one place the cube's top face carries the signal colour.
+// BrandSplash (#339, #405): the mark assembles in 280 ms, its amber layer settling onto the box
+// (a fade in place under reduced motion). Draws brand/logos/boxon-mark.svg through `Mark`.
 
 import { Mode } from "../tokens/mode.slint";
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
 import { Motion } from "../tokens/motion.slint";
+import { Mark } from "mark.slint";
 
 export component BrandSplash inherits Rectangle {
     in property <bool> running: false;
@@ -12,8 +13,8 @@ export component BrandSplash inherits Rectangle {
 
     property <float> t: root.running ? 1.0 : 0.0;
     property <bool> done: false;
-    // Assembly distance in viewbox units; reduced motion fades in place instead.
-    property <float> gap: Mode.reduced-motion ? 0.0 : (1.0 - root.t) * 18.0;
+    // How far the layer floats above its resting place, in mark units (of 48); reduced motion fades in place.
+    property <float> gap: Mode.reduced-motion ? 0.0 : (1.0 - root.t) * 14.0;
 
     visible: root.running && !root.done;
     background: Surface.ground;
@@ -36,56 +37,11 @@ export component BrandSplash inherits Rectangle {
 
     TouchArea { }
 
-    Rectangle {
-        width: Scale.u * 24;
+    Mark {
         height: Scale.u * 24;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         opacity: root.t;
-
-        // Top face (signal)
-        Path {
-            y: root.gap * 1px * -1;
-            width: 100%;
-            height: 100%;
-            viewbox-width: 48;
-            viewbox-height: 48;
-            fill: Surface.signal;
-            MoveTo { x: 24; y: 2; }
-            LineTo { x: 44; y: 13; }
-            LineTo { x: 24; y: 24; }
-            LineTo { x: 4; y: 13; }
-            Close {}
-        }
-
-        // Left face (silver)
-        Path {
-            x: root.gap * 1px * -1;
-            width: 100%;
-            height: 100%;
-            viewbox-width: 48;
-            viewbox-height: 48;
-            fill: Surface.lid-selected;
-            MoveTo { x: 4; y: 17; }
-            LineTo { x: 24; y: 28; }
-            LineTo { x: 24; y: 46; }
-            LineTo { x: 4; y: 35; }
-            Close {}
-        }
-
-        // Right face (structure)
-        Path {
-            x: root.gap * 1px;
-            width: 100%;
-            height: 100%;
-            viewbox-width: 48;
-            viewbox-height: 48;
-            fill: Surface.structure;
-            MoveTo { x: 24; y: 28; }
-            LineTo { x: 44; y: 17; }
-            LineTo { x: 44; y: 35; }
-            LineTo { x: 24; y: 46; }
-            Close {}
-        }
+        lift: root.gap;
     }
 }

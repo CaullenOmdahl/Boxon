@@ -6,7 +6,7 @@
 //!   an SPSC 32-entry `nav_ring` (title/controller -> launcher overlay), `quit_requested` and
 //!   `shot_requested` flags, and a seqlock (`frame_seq`) protecting pixel dimensions and bytes.
 //! - Pixel buffer reserves virtual space for up to `1920 * 2160` `u32` words (`r | g<<8 | b<<16 | a<<24`),
-//!   allowing a 40%-width Machined Case overlay sheet even at 4K (`1536 * 2160`), with OS pages
+//!   allowing a 40%-width Quick Menu panel even at 4K (`1536 * 2160`), with OS pages
 //!   only faulted in up to the active rectangle size.
 //!
 //! INVARIANT (#339): This module lives in `boxon-formats` (std-only) so `vkback` and `boxon-gui`

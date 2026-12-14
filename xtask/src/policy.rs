@@ -18,7 +18,7 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     "comp", "vert", "frag", "glsl", "cpp", "c", "h", "in", "py", "css", "html", "js", "svg",
     // services/telemetry-worker/: Cloudflare Worker TypeScript source & D1 SQL migrations (#318).
     "ts", "sql",
-    // crates/boxon-ui/: declarative Machined Case Slint UI sources (#339).
+    // crates/boxon-ui/: declarative Pit wall Slint UI sources (#339, #405).
     "slint",
 ];
 const ALLOWED_NAMES: &[&str] = &[
@@ -36,10 +36,40 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
+/// Why the Pit wall brand faces ship in the repository (#405).
+const BRAND_FONT_REASON: &str = "Pit wall brand typeface (SIL Open Font License 1.1, licence text beside it in crates/boxon-ui/ui/fonts/): embedded into the Slint UI so the launcher, Leanback and the in-game Quick Menu render the brand type on every host (owner's decision, 2026-12-15; docs/asset-policy.md)";
+
 const EXCEPTIONS: &[(&str, &str)] = &[
     (
         "crates/boxon-formats/src/bcpack-tables.bin",
         "DirectStorage BCPack codec constant tables (128 rANS models, 5 rank tables, 512 BC7 control words, BCn dictionaries; 77,982 bytes, zero target binary or asset data): required to decode BCPack streams and cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),    (
+        "crates/boxon-ui/ui/fonts/BarlowCondensed-Bold.ttf",
+        BRAND_FONT_REASON,
+    ),
+    (
+        "crates/boxon-ui/ui/fonts/BarlowCondensed-ExtraBold.ttf",
+        BRAND_FONT_REASON,
+    ),
+    (
+        "crates/boxon-ui/ui/fonts/Inter-Medium.ttf",
+        BRAND_FONT_REASON,
+    ),
+    (
+        "crates/boxon-ui/ui/fonts/Inter-SemiBold.ttf",
+        BRAND_FONT_REASON,
+    ),
+    (
+        "crates/boxon-ui/ui/fonts/Inter-Bold.ttf",
+        BRAND_FONT_REASON,
+    ),
+    (
+        "crates/boxon-ui/ui/fonts/JetBrainsMono-SemiBold.ttf",
+        BRAND_FONT_REASON,
+    ),
+    (
+        "crates/boxon-ui/ui/fonts/JetBrainsMono-Bold.ttf",
+        BRAND_FONT_REASON,
     ),
 ];
 
@@ -207,13 +237,14 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         {
             problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
         }
-        problems.extend(machined_case_slint_problems(path, content));
+        problems.extend(pit_wall_slint_problems(path, content));
     }
     problems
 }
 
-/// Enforces Machined Case token discipline on `.slint` files outside `crates/boxon-ui/ui/tokens/` (#339).
-fn machined_case_slint_problems(path: &str, content: &[u8]) -> Vec<String> {
+/// Enforces Pit wall token discipline on `.slint` files outside `crates/boxon-ui/ui/tokens/` (#339, #405):
+/// no raw colours, gradients or shadows, and corners no rounder than `radius-control` (4px).
+fn pit_wall_slint_problems(path: &str, content: &[u8]) -> Vec<String> {
     if !path.starts_with("crates/boxon-ui/ui/")
         || !path.ends_with(".slint")
         || path.starts_with("crates/boxon-ui/ui/tokens/")
@@ -231,23 +262,21 @@ fn machined_case_slint_problems(path: &str, content: &[u8]) -> Vec<String> {
             ));
         }
         if code.contains("@linear-gradient") || code.contains("@radial-gradient") {
-            problems.push(format!(
-                "line {line_no}: gradients are banned in Machined Case"
-            ));
+            problems.push(format!("line {line_no}: gradients are banned in Pit wall"));
         }
         if code.contains("drop-shadow") {
             problems.push(format!(
-                "line {line_no}: drop-shadow is banned in Machined Case (use seams)"
+                "line {line_no}: drop-shadow is banned in Pit wall (panels are flat, bordered with `line`)"
             ));
         }
         if let Some(after) = code.split("border-radius:").nth(1) {
             let token = after.split([';', '}']).next().unwrap_or("").trim();
             if let Some(px_str) = token.strip_suffix("px")
                 && let Ok(px) = px_str.trim().parse::<f32>()
-                && px > 2.0
+                && px > 4.0
             {
                 problems.push(format!(
-                    "line {line_no}: border-radius {px}px exceeds Machined Case 2px cap"
+                    "line {line_no}: border-radius {px}px exceeds the Pit wall `radius-control` 4px cap"
                 ));
             }
         }
@@ -281,7 +310,8 @@ fn longest_encoded_run(content: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::check;
+    use super::{EXCEPTIONS, check};
+    use std::path::Path;
 
     /// Enforces the policy wherever tests run, even in clones without the hook.
     #[test]
@@ -377,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_machined_case_slint_token_rules() {
+    fn enforces_pit_wall_slint_token_rules() {
         assert!(
             check(
                 "crates/boxon-ui/ui/tokens/palette.slint",
@@ -388,7 +418,7 @@ mod tests {
         assert!(
             check(
                 "crates/boxon-ui/ui/kit/card.slint",
-                b"// #f59e0b in comment is fine\nRectangle { background: Surface.plate; border-radius: 2px; }\n"
+                b"// #f59e0b in comment is fine\nRectangle { background: Surface.plate; border-radius: 4px; }\n"
             )
             .is_empty()
         );
@@ -420,5 +450,33 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn only_the_listed_brand_fonts_are_exempt() {
+        // INVARIANT (#405): the OFL brand faces are exempt by exact path, each with its licence
+        // beside it; any other font file, anywhere, is still refused.
+        let fonts: Vec<&str> = EXCEPTIONS
+            .iter()
+            .filter(|(p, _)| p.ends_with(".ttf"))
+            .map(|(p, _)| *p)
+            .collect();
+        assert_eq!(fonts.len(), 7);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for font in &fonts {
+            assert!(font.starts_with("crates/boxon-ui/ui/fonts/"), "{font}");
+            let family = font
+                .rsplit('/')
+                .next()
+                .and_then(|n| n.split('-').next())
+                .expect("family");
+            let licence = root.join(format!("crates/boxon-ui/ui/fonts/{family}-OFL.txt"));
+            let text = std::fs::read_to_string(&licence).expect("licence beside the font");
+            assert!(
+                text.contains("SIL Open Font License, Version 1.1"),
+                "{family}"
+            );
+        }
+        assert!(!check("crates/boxon-ui/ui/fonts/Other.ttf", b"\0\x01\0\0").is_empty());
     }
 }

@@ -2,7 +2,7 @@
 
 import { Mode } from "../tokens/mode.slint";
 import { Scale } from "../tokens/scale.slint";
-import { Focus } from "../kit/lid.slint";
+import { Focus } from "../kit/focus.slint";
 
 export component Scroller inherits Flickable {
     in property <bool> active: true;
@@ -13,7 +13,7 @@ export component Scroller inherits Flickable {
 
     // INVARIANT (#339): Snap content-y immediately with a 0.5px deadband rather than animating
     // content-y, preventing an asymptotic Focus.y <-> content-y feedback loop that keeps Slint
-    // animations active indefinitely and stalls the focus Lid.
+    // animations active indefinitely and stalls the focus ring.
     // INVARIANT (#339): Guard `root.height <= Focus.height || root.content-height <= root.height`
     // and clamp `pad <= (root.height - Focus.height) / 2` so initial layout (when Flickable height
     // is still smaller than `2 * pad + Focus.height`) cannot ping-pong `content-y` between top

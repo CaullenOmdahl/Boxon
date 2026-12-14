@@ -1,29 +1,51 @@
-// Typography and spatial scale tables for Desktop (2-ft) and Leanback (10-ft) (#339).
+// Pit wall typography and spatial scale for Desktop (2-ft) and Leanback (10-ft) (#339, #405).
+// Values mirror brand/tokens.json: `control-height` 44px, `space-*` on a 4px grid, `focus-width` /
+// `focus-offset` 2px, and Leanback multiplies every length by `shell-lean-scale` (1.75).
+// The three families are bundled in ../fonts/ and registered by ../shells/app.slint.
 
 import { Mode } from "mode.slint";
 
 export global Scale {
-    out property <string> f-ui: "Archivo";
+    // Inter: labels and prose. Barlow Condensed: uppercase titles and section headers. JetBrains Mono: values.
+    out property <string> f-ui: "Inter";
+    out property <string> f-display: "Barlow Condensed";
     out property <string> f-mono: "JetBrains Mono";
+
     out property <float> k: Mode.lean ? 1.75 : 1.0;
+    // 4px grid step (`space-1`).
     out property <length> u: 4px * k;
-    out property <length> seam: Mode.lean ? 4px : 2px;
-    out property <length> lid: Mode.lean ? 6px : 3px;
-    out property <length> notch: 2 * u;
-    out property <length> row: Mode.lean ? 72px : 40px;
-    out property <length> hit-min: Mode.lean ? 64px : 28px;
+    // Gap between sibling controls and panels (`space-2`).
+    out property <length> gap: 8px * k;
+    // Structural line width (`line` borders and dividers).
+    out property <length> hair: Mode.lean ? 2px : 1px;
+    // Selected-state bar on tabs and tiles.
+    out property <length> bar: Mode.lean ? 5px : 3px;
+    out property <length> focus-w: Mode.lean ? 3px : 2px;
+    out property <length> focus-off: Mode.lean ? 3px : 2px;
+    out property <length> progress: 4px * k;
+    out property <length> row: Mode.lean ? 84px : 48px;
+    // Minimum hit target (`control-height`).
+    out property <length> hit-min: Mode.lean ? 77px : 44px;
+    out property <length> hint-h: Mode.lean ? 63px : 36px;
     out property <length> safe-x: Mode.lean ? 96px : 24px;
     out property <length> safe-y: Mode.lean ? 54px : 20px;
+    out property <length> panel-pad: 18px * k;
 
-    out property <length> t-label: Mode.lean ? 18px : 11px;
-    out property <length> t-caption: Mode.lean ? 20px : 12px;
-    out property <length> t-body: Mode.lean ? 26px : 14px;
-    out property <length> t-row: Mode.lean ? 28px : 15px;
-    out property <length> t-title: Mode.lean ? 34px : 20px;
-    out property <length> t-display: Mode.lean ? 48px : 30px;
-    out property <length> t-num: Mode.lean ? 24px : 13px;
+    out property <length> t-label: Mode.lean ? 21px : 12px;
+    out property <length> t-caption: Mode.lean ? 21px : 12px;
+    out property <length> t-body: Mode.lean ? 26px : 15px;
+    out property <length> t-row: Mode.lean ? 26px : 15px;
+    out property <length> t-section: Mode.lean ? 23px : 13px;
+    out property <length> t-title: Mode.lean ? 35px : 20px;
+    out property <length> t-display: Mode.lean ? 56px : 32px;
+    out property <length> t-wordmark: Mode.lean ? 32px : 20px;
+    out property <length> t-num: Mode.lean ? 23px : 13px;
 
-    out property <int> w-body: Mode.lean || Mode.overlay ? 500 : 400;
-    out property <int> w-row: Mode.lean ? 600 : 500;
-    out property <int> w-label: Mode.lean ? 650 : 600;
+    out property <int> w-body: 500;
+    out property <int> w-row: 600;
+    out property <int> w-label: 600;
+    out property <int> w-display: 800;
+    // Letter spacing of uppercase display text (`panel-title` 0.04em, section caps 0.08em).
+    out property <length> track-title: t-title * 0.04;
+    out property <length> track-section: t-section * 0.08;
 }

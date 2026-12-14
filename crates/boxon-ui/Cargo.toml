@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Machined Case Slint UI tokens, kit components, and Desktop/Leanback/Overlay shells for Boxon."
+description = "Pit wall Slint UI tokens, kit components, and Desktop/Leanback/Overlay shells for Boxon."
 
 [dependencies]
 slint = { version = "1.19.1", default-features = false, features = [

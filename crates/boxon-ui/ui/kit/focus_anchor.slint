@@ -1,6 +1,6 @@
-// Invisible per-control focus registration: reports its window rect to the nav engine and parks the Lid (#339).
+// Invisible per-control focus registration: reports its window rect to the nav engine so the root focus ring can be drawn around it (#339, #405).
 
-import { Focus, NodeKind } from "lid.slint";
+import { Focus, NodeKind } from "focus.slint";
 
 export component FocusAnchor inherits Rectangle {
     in property <string> node-id;

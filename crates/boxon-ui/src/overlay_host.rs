@@ -1,4 +1,4 @@
-//! Headless in-game overlay renderer for the Machined Case `OverlayWindow` (#339).
+//! Headless in-game overlay renderer for the Pit wall `OverlayWindow` (#339, #405).
 //!
 //! Ownership: [`OverlayRenderer`] owns one `OverlayWindow`, its software-rendered window adapter,
 //! its [`NavEngine`], and the premultiplied RGBA8 scratch buffers handed to the vkback present pass.
@@ -300,7 +300,7 @@ impl OverlayRenderer {
         })
     }
 
-    /// `true` while Slint animations (focus Lid, sheet slide) still need frames.
+    /// `true` while Slint animations (focus ring fade, sheet slide) still need frames.
     #[must_use]
     pub fn has_active_animations(&self) -> bool {
         self.window.has_active_animations()

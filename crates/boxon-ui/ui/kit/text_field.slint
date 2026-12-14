@@ -1,8 +1,9 @@
-// Single- or multi-line text entry in a well, with a silver cap while focused (#339).
+// TextField (#339, #405): single- or multi-line text entry. `well` fill, `line-control` border,
+// `radius-control` corners; the border turns `focus` while the text is being edited.
 
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
-import { Focus, NodeKind } from "lid.slint";
+import { Focus, NodeKind } from "focus.slint";
 import { FocusAnchor } from "focus_anchor.slint";
 
 export component TextField inherits Rectangle {
@@ -13,27 +14,21 @@ export component TextField inherits Rectangle {
     in property <bool> active: true;
     callback edited(string);
 
-    min-height: root.multiline ? Scale.row * 3 : Scale.row;
+    min-height: root.multiline ? Scale.hit-min * 3 : Scale.hit-min;
     background: Surface.well;
-    border-width: 1px;
-    border-color: Surface.edge;
-
-    Rectangle {
-        visible: input.has-focus;
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: Scale.lid;
-        background: Surface.lid-selected;
-    }
+    border-radius: 4px;
+    border-width: input.has-focus ? Scale.focus-w : Scale.hair;
+    border-color: input.has-focus ? Surface.focus : Surface.line-control;
 
     Text {
         x: Scale.u * 3;
-        y: Scale.u * 2;
+        y: root.multiline ? Scale.u * 2.5 : (parent.height - self.preferred-height) / 2;
         visible: root.text == "";
         text: root.placeholder;
         color: Surface.muted;
+        font-family: Scale.f-ui;
         font-size: Scale.t-body;
+        font-weight: Scale.w-body;
     }
 
     // INVARIANT (#375): Nav Confirm on a `NodeKind.field` bumps `Focus.edit-seq` with
@@ -47,12 +42,14 @@ export component TextField inherits Rectangle {
 
     input := TextInput {
         x: Scale.u * 3;
-        y: Scale.u * 2;
+        y: root.multiline ? Scale.u * 2.5 : (parent.height - self.preferred-height) / 2;
         width: parent.width - Scale.u * 6;
-        height: parent.height - Scale.u * 4;
+        height: root.multiline ? parent.height - Scale.u * 5 : self.preferred-height;
         text <=> root.text;
         color: Surface.ink;
+        font-family: Scale.f-ui;
         font-size: Scale.t-body;
+        font-weight: Scale.w-body;
         single-line: !root.multiline;
         wrap: root.multiline ? word-wrap : no-wrap;
         edited => { root.edited(self.text); }

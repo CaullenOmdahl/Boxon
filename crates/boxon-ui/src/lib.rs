@@ -67,7 +67,7 @@ mod tests {
     }
 
     #[test]
-    fn machined_case_mode_invariants_and_headless_software_render() {
+    fn shell_mode_invariants_and_headless_software_render() {
         assert!(install_headless_platform());
         let (app, window) = headless_window(BoxonApp::new).expect("instantiate BoxonApp headless");
         window.set_size(slint::PhysicalSize::new(960, 600));
@@ -473,7 +473,7 @@ mod tests {
         );
         assert_eq!(nav_input_from_key("q", false), None);
 
-        // Anchors registered themselves; the Lid follows engine focus into Slint.
+        // Anchors registered themselves; the focus ring follows engine focus into Slint.
         let engine = binding.engine();
         assert!(
             engine.borrow().node_count() >= 8,
@@ -512,7 +512,7 @@ mod tests {
             "Library nodes dropped"
         );
 
-        // Hold progress is mirrored into Focus.hold-* for the amber Lid fill.
+        // Hold progress is mirrored into Focus.hold-* for the HoldButton fill.
         engine.borrow_mut().pointer_focus("tab.tune");
         engine
             .borrow_mut()
@@ -597,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn below_the_fold_scroll_places_lid_on_focused_row_and_settles_animations() {
+    fn below_the_fold_scroll_places_focus_ring_on_focused_row_and_settles_animations() {
         assert!(install_headless_platform());
         let (app, window) = headless_window(BoxonApp::new).expect("instantiate BoxonApp headless");
         let (w, h) = (1280u32, 720u32);
@@ -635,12 +635,13 @@ mod tests {
 
         assert!(
             !window.has_active_animations(),
-            "scroller + Lid must settle without an infinite Focus.y feedback loop"
+            "scroller + focus ring must settle without an infinite Focus.y feedback loop"
         );
         let focus = app.global::<Focus>();
         assert_eq!(focus.get_current().as_str(), "tune.fps-limit");
         assert!(focus.get_visible());
-        let lid_y = focus.get_y().round() as usize;
+        // Leanback ring: `focus-w` 3px at `focus-offset` 3px, so its top edge spans y-6 ..= y-4.
+        let ring_y = focus.get_y().round() as usize - 5;
         let is_amber_row = |y: usize| -> usize {
             (0..w as usize)
                 .filter(|&x| {
@@ -650,12 +651,12 @@ mod tests {
                 .count()
         };
         assert!(
-            is_amber_row(lid_y + 2) >= (w as usize / 2),
-            "amber Lid must be rendered directly atop tune.fps-limit at y={lid_y}"
+            is_amber_row(ring_y) >= (w as usize / 2),
+            "amber focus ring must be drawn around tune.fps-limit at y={ring_y}"
         );
         assert!(
             is_amber_row(21) < 100,
-            "Lid must not remain stalled at top spine y=21"
+            "focus ring must not remain stalled at the top spine y=21"
         );
     }
 
@@ -774,8 +775,11 @@ mod tests {
         }
     }
 
+    /// INVARIANT (#339, #405): Pit wall token discipline. Colours live only in the generated palette,
+    /// no gradients or shadows, corners no rounder than `radius-control` (4px), and the only non-Slint
+    /// files under `ui/` are the bundled OFL brand fonts with their licences.
     #[test]
-    fn machined_case_slint_token_policy_enforced() {
+    fn pit_wall_slint_token_policy_enforced() {
         let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let ui_root = crate_root.join("ui");
         let mut files = Vec::new();
@@ -787,7 +791,9 @@ mod tests {
         );
 
         let tokens = ui_root.join("tokens");
+        let fonts = ui_root.join("fonts");
         let mut hex_in_palette = false;
+        let mut font_files = 0;
         for path in &files {
             let rel = path
                 .strip_prefix(crate_root)
@@ -795,10 +801,26 @@ mod tests {
                 .display()
                 .to_string();
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-            // No binary font files anywhere under the crate: families are referenced by name only.
+            if path.starts_with(&fonts) {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if ext == "ttf" {
+                    let family = name.split('-').next().unwrap_or("");
+                    assert!(
+                        fonts.join(format!("{family}-OFL.txt")).is_file(),
+                        "{rel}: a bundled font needs its OFL licence beside it"
+                    );
+                    font_files += 1;
+                } else {
+                    assert!(
+                        name.ends_with("-OFL.txt"),
+                        "{rel}: ui/fonts holds fonts and their licences only"
+                    );
+                }
+                continue;
+            }
             assert!(
                 !matches!(ext, "ttf" | "otf" | "woff" | "woff2"),
-                "{rel}: binary fonts are banned (use family names)"
+                "{rel}: fonts live in ui/fonts only"
             );
             assert_eq!(ext, "slint", "{rel}: ui/ holds only .slint sources");
             let text = std::fs::read_to_string(path).expect("read slint file");
@@ -828,7 +850,7 @@ mod tests {
                 );
                 assert!(
                     !code.contains("drop-shadow"),
-                    "{at}: drop-shadow is banned (use seams)"
+                    "{at}: drop-shadow is banned (panels are flat, bordered with `line`)"
                 );
                 if let Some(after) = code.split("border-radius:").nth(1) {
                     let token = after.split([';', '}']).next().unwrap_or("").trim();
@@ -837,14 +859,18 @@ mod tests {
                             .trim()
                             .parse()
                             .unwrap_or_else(|_| panic!("{at}: border-radius must be a literal px"));
-                        assert!(px <= 2.0, "{at}: border-radius {px}px exceeds the 2px cap");
+                        assert!(
+                            px <= 4.0,
+                            "{at}: border-radius {px}px exceeds the 4px `radius-control` cap"
+                        );
                     } else {
-                        panic!("{at}: border-radius must be a literal 0px..=2px, found `{token}`");
+                        panic!("{at}: border-radius must be a literal 0px..=4px, found `{token}`");
                     }
                 }
             }
         }
         assert!(hex_in_palette, "palette.slint defines the colours");
+        assert_eq!(font_files, 7, "the seven bundled brand faces");
     }
 
     /// INVARIANT (#405): `ui/tokens/palette.slint` is generated from `brand/tokens.json`, the single
@@ -865,15 +891,12 @@ mod tests {
     }
 
     #[test]
-    fn amber_is_limited_to_primary_action_lid_and_brand() {
-        // Amber (`signal` / `lid-focus`) may only appear in the primary button, the traveling Lid,
-        // the BOXON X in the spine, and the brand splash cube; never as a warning or status colour.
-        let allowed = [
-            "button.slint",
-            "lid.slint",
-            "spine.slint",
-            "brand_splash.slint",
-        ];
+    /// INVARIANT (#405): amber fills mark the one primary action (`button.slint`) and the mark's top
+    /// face (`mark.slint`); the amber `focus` ring is drawn only by `focus.slint` (and a TextField's
+    /// editing border); scarlet `brand-x` only by the wordmark. Never a warning or status colour.
+    fn amber_is_limited_to_primary_action_focus_and_brand() {
+        let allowed = ["button.slint", "mark.slint"];
+        let focus_allowed = ["focus.slint", "text_field.slint"];
         let ui_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
         let mut files = Vec::new();
         slint_files(&ui_root.join("kit"), &mut files);
@@ -882,15 +905,21 @@ mod tests {
         for path in files {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let text = std::fs::read_to_string(&path).expect("read slint file");
-            let uses_amber = text.lines().any(|l| {
-                let code = l.split("//").next().unwrap_or("");
-                code.contains("Surface.signal")
-                    || code.contains("Surface.lid-focus")
-                    || code.contains("Palette.signal")
-            });
+            let uses = |needle: &str| {
+                text.lines()
+                    .any(|l| l.split("//").next().unwrap_or("").contains(needle))
+            };
             assert!(
-                !uses_amber || allowed.contains(&name),
+                !(uses("Surface.signal") || uses("Palette.signal")) || allowed.contains(&name),
                 "{name}: amber outside the allowed set"
+            );
+            assert!(
+                !uses("Surface.focus") || focus_allowed.contains(&name),
+                "{name}: the focus colour outside the focus ring"
+            );
+            assert!(
+                !uses("Surface.brand-x") || name == "wordmark.slint",
+                "{name}: scarlet is only the wordmark's X"
             );
         }
     }
@@ -1225,9 +1254,21 @@ mod tests {
             !selector.contains("width: Scale.u * 6"),
             "Selector arrow TouchAreas must not be narrower than Scale.hit-min"
         );
+        // Both arrows are instances of the one `Arrow` TouchArea component (#405), so the width
+        // rule is checked on that component and on its two uses.
+        let arrow = selector
+            .split("component Arrow inherits TouchArea {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("Selector defines its Arrow TouchArea component");
         assert!(
-            selector.matches("width: Scale.hit-min;").count() >= 2,
-            "Both Selector arrow TouchAreas must use Scale.hit-min"
+            arrow.contains("width: Scale.hit-min;"),
+            "Selector arrow TouchAreas must use Scale.hit-min"
+        );
+        assert_eq!(
+            selector.matches("        Arrow {").count(),
+            2,
+            "Both Selector arrows must be Arrow TouchAreas"
         );
         let dev_ids: Vec<String> = model::system_sections(model::SystemOptions {
             developer: true,

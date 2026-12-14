@@ -1,5 +1,4 @@
-// Root-level traveling amber focus Lid and the shared `Focus` registry (#339).
-// The Lid slides across the window to mark the focused control; it is hidden during pure mouse use.
+// The shared `Focus` registry and the root-level focus ring (#339, #405).
 
 import { Mode } from "../tokens/mode.slint";
 import { Surface } from "../tokens/surface.slint";
@@ -39,37 +38,26 @@ export global Focus {
 
     // Every `FocusAnchor` reports its window rect here; `active == false` removes the node.
     callback report(string, length, length, length, length, NodeKind, bool);
-    // A pointer press moved focus to this node (Lid stays hidden unless keyboard nav is active).
+    // A pointer press moved focus to this node (the ring stays hidden unless keyboard nav is active).
     callback pointer-focus(string);
 }
 
-export component Lid inherits Rectangle {
-    x: Focus.x;
-    y: Focus.y;
-    width: Focus.width;
-    height: Scale.lid;
+// The focus ring: one indicator for keyboard and controller navigation, drawn at the root of the
+// window above everything else so no scroll viewport or panel clips it (`focus-width` ring at
+// `focus-offset`, brand/tokens.json). Pointer-only use hides it, like CSS `:focus-visible`.
+// INVARIANT (#339): track Focus.{x,y,width,height} directly, with no position animation, so scrolling
+// or a SettingRow's consequence expanding never restarts or stalls the indicator.
+// INVARIANT (#405): the ring never changes layout and never shows hold progress; a hold target draws
+// its own fill (keyed by its `node-id`, #385), so the two cannot disagree.
+export component FocusRing inherits Rectangle {
+    x: Focus.x - Scale.focus-off - Scale.focus-w;
+    y: Focus.y - Scale.focus-off - Scale.focus-w;
+    width: Focus.width + 2 * (Scale.focus-off + Scale.focus-w);
+    height: Focus.height + 2 * (Scale.focus-off + Scale.focus-w);
     opacity: Focus.visible && Mode.keyboard-nav ? 1.0 : 0.0;
-    background: Focus.hold-progress > 0.0 ? Surface.structure : Surface.lid-focus;
-
-    // INVARIANT (#339): Track Focus.{x,y,width} directly so scrolling or SettingRow consequence
-    // expansion never restarts/stalls Lid positioning.
+    background: transparent;
+    border-width: Scale.focus-w;
+    border-color: Surface.focus;
+    border-radius: 4px;
     animate opacity { duration: Motion.instant; }
-
-    // Hold-to-confirm fill (0.0 ..= 1.0 of the Lid width)
-    Rectangle {
-        x: 0px;
-        y: 0px;
-        height: parent.height;
-        width: parent.width * Focus.hold-progress;
-        background: Surface.lid-focus;
-    }
-
-    // Machined contrast groove underneath the amber Lid (keeps primary buttons distinct from focus Lid)
-    Rectangle {
-        x: 0px;
-        y: parent.height;
-        width: parent.width;
-        height: Scale.seam;
-        background: Surface.on-signal;
-    }
 }
