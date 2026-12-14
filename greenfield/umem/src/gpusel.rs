@@ -47,6 +47,12 @@ impl fmt::Display for PciAddr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuType { Discrete, Integrated, Virtual, Cpu, Other }
 impl GpuType {
+    /// True when the device is a unified-memory APU / integrated GPU (`INTEGRATED_GPU`), where
+    /// `DEVICE_LOCAL` and host-visible GTT heaps share physical DRAM (`#362`).
+    pub fn is_uma(self) -> bool {
+        self == GpuType::Integrated
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             GpuType::Discrete => "discrete",
@@ -783,12 +789,69 @@ pub fn heap_budget_of(
 
 /// The largest `DEVICE_LOCAL` heap ([`largest_device_local_heap`]) and its [`heap_budget_of`], or
 /// `None` when the device has no device-local heap. What the `auto` streaming budget tiers from
-/// (#272); `Memory::local_heap_budget` is this over the live device.
+/// on discrete GPUs (#272); `Memory::local_heap_budget` is this over the live device.
 pub fn local_heap_budget(
     mp: &vk::PhysicalDeviceMemoryProperties,
     bud: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
 ) -> Option<(u32, crate::Budget)> {
     largest_device_local_heap(mp).map(|h| (h, heap_budget_of(mp, bud, h)))
+}
+
+/// The largest non-`DEVICE_LOCAL` (host-visible GTT / shared system memory) heap, or `None` when
+/// every heap is `DEVICE_LOCAL` (e.g. single-unified-heap UMA drivers).
+pub fn largest_host_heap(mp: &vk::PhysicalDeviceMemoryProperties) -> Option<u32> {
+    let n = (mp.memory_heap_count as usize).min(mp.memory_heaps.len());
+    let mut best: Option<(u32, u64)> = None;
+    for (i, h) in mp.memory_heaps[..n].iter().enumerate() {
+        if !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            && best.is_none_or(|(_, s)| h.size > s)
+        {
+            best = Some((i as u32, h.size));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// Effective GPU memory pool budget for `gpu_type` (`#362`):
+/// - On discrete GPUs (`!gpu_type.is_uma()`), delegates directly to [`local_heap_budget`] (zero
+///   change from `#272`).
+/// - On UMA / integrated APUs (`gpu_type.is_uma()`), combines the largest `DEVICE_LOCAL` heap
+///   (BIOS carve-out on Linux/RADV or dedicated segment on WDDM) with the largest non-`DEVICE_LOCAL`
+///   unified GTT heap when both exist as separate heaps; on single-unified-heap UMA drivers (no
+///   separate non-`DEVICE_LOCAL` heap), returns the single `DEVICE_LOCAL` heap without
+///   double-counting.
+///
+/// INVARIANT (#362): discrete GPUs MUST keep reading only `local_heap_budget`; UMA GPUs MUST NOT
+/// double-count a single unified `DEVICE_LOCAL` heap or clamp high-RAM APUs to a small BIOS
+/// carve-out.
+pub fn effective_gpu_budget(
+    mp: &vk::PhysicalDeviceMemoryProperties,
+    bud: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
+    gpu_type: GpuType,
+) -> Option<(u32, crate::Budget)> {
+    let local = local_heap_budget(mp, bud);
+    if !gpu_type.is_uma() {
+        return local;
+    }
+    let host = largest_host_heap(mp).map(|h| (h, heap_budget_of(mp, bud, h)));
+    match (local, host) {
+        (Some((lh, lb)), Some((hh, hb))) => {
+            let primary = if hb.heap_size > lb.heap_size { hh } else { lh };
+            Some((
+                primary,
+                crate::Budget {
+                    heap_size: lb.heap_size.saturating_add(hb.heap_size),
+                    heap_budget: lb.heap_budget.saturating_add(hb.heap_budget),
+                    heap_usage: lb.heap_usage.saturating_add(hb.heap_usage),
+                    budget_ext: lb.budget_ext && hb.budget_ext,
+                    ..Default::default()
+                },
+            ))
+        }
+        (Some(l), None) => Some(l),
+        (None, Some(h)) => Some(h),
+        (None, None) => None,
+    }
 }
 
 /// The first memory type (lowest index) whose flags contain `want` and none of `not`.
@@ -832,7 +895,19 @@ pub fn physical_line_budget(
     bud: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
     kind_vram_heap: u32,
 ) -> crate::Budget {
-    match local_heap_budget(mp, bud) {
+    physical_line_budget_for(mp, bud, kind_vram_heap, GpuType::Discrete)
+}
+
+/// [`physical_line_budget`] parameterized by `gpu_type` (`#362`): on `GpuType::Integrated` reads
+/// [`effective_gpu_budget`] so a small BIOS carve-out does not trip high-pressure eviction while
+/// unified GTT memory is free; on discrete GPUs reads [`local_heap_budget`].
+pub fn physical_line_budget_for(
+    mp: &vk::PhysicalDeviceMemoryProperties,
+    bud: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
+    kind_vram_heap: u32,
+    gpu_type: GpuType,
+) -> crate::Budget {
+    match effective_gpu_budget(mp, bud, gpu_type) {
         Some((_, b)) if b.heap_budget > 0 => b,
         _ => heap_budget_of(mp, bud, kind_vram_heap),
     }
@@ -869,13 +944,18 @@ pub fn effective_vram_limit(vram_bytes: u64, requested: Option<u64>) -> Option<u
     Some(requested.map_or(cap, |r| r.min(cap)))
 }
 
-pub(crate) fn clamp_vram_limit_for_device(mp: &vk::PhysicalDeviceMemoryProperties, cfg: &mut crate::Config) {
-    let vram_bytes = largest_device_local_heap(mp).map_or(0, |h| mp.memory_heaps[h as usize].size);
+pub(crate) fn clamp_vram_limit_for_device(
+    mp: &vk::PhysicalDeviceMemoryProperties,
+    gpu_type: GpuType,
+    cfg: &mut crate::Config,
+) {
+    let vram_bytes = effective_gpu_budget(mp, None, gpu_type).map_or(0, |(_, b)| b.heap_size);
     let prev = cfg.vram_limit;
     cfg.vram_limit = effective_vram_limit(vram_bytes, prev);
     if cfg.vram_limit != prev {
+        let label = if gpu_type.is_uma() { "unified GPU" } else { "device-local VRAM" };
         (cfg.log)(&format!(
-            "umem: vram_limit set to {} MiB for {} MiB device-local VRAM",
+            "umem: vram_limit set to {} MiB for {} MiB {label}",
             cfg.vram_limit.unwrap_or(0) / crate::MIB,
             vram_bytes / crate::MIB,
         ));
@@ -1322,8 +1402,63 @@ mod tests {
         };
         clamp_vram_limit_for_device(
             &heaps(&[(8 * g, true), (32 * g, false), (256 * crate::MIB, true)]),
+            GpuType::Discrete,
             &mut cfg,
         );
         assert_eq!(cfg.vram_limit, effective_vram_limit(8 * g, None));
+    }
+
+    /// `#362`: UMA / integrated APU layouts combine carve-out + GTT without double-counting single
+    /// unified heaps, while discrete GPUs stay strictly on the largest `DEVICE_LOCAL` heap.
+    #[test]
+    fn uma_effective_gpu_budget_handles_carveout_and_single_heap_layouts_362() {
+        let g = crate::GIB;
+        let m = crate::MIB;
+        // 1. Linux/RADV APU layout: 512 MiB BIOS carve-out (DEVICE_LOCAL) + 32 GiB GTT (host).
+        let radv_apu = heaps(&[(512 * m, true), (32 * g, false)]);
+        let mut bud = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        bud.heap_budget[0] = 480 * m;
+        bud.heap_usage[0] = 128 * m;
+        bud.heap_budget[1] = 28 * g;
+        bud.heap_usage[1] = 4 * g;
+
+        let (h_uma, b_uma) =
+            effective_gpu_budget(&radv_apu, Some(&bud), GpuType::Integrated).unwrap();
+        assert_eq!(h_uma, 1);
+        assert_eq!(b_uma.heap_size, 512 * m + 32 * g);
+        assert_eq!(b_uma.heap_budget, 480 * m + 28 * g);
+        assert_eq!(b_uma.heap_usage, 128 * m + 4 * g);
+        assert!(b_uma.budget_ext);
+
+        // Discrete GPU on the exact same heap layout still reads only heap 0 (DEVICE_LOCAL).
+        let (h_disc, b_disc) =
+            effective_gpu_budget(&radv_apu, Some(&bud), GpuType::Discrete).unwrap();
+        assert_eq!(h_disc, 0);
+        assert_eq!(b_disc.heap_size, 512 * m);
+        assert_eq!(b_disc.heap_budget, 480 * m);
+        assert_eq!(b_disc.heap_usage, 128 * m);
+
+        // `clamp_vram_limit_for_device` on UMA sizes from the combined 32.5 GiB pool, not 512 MiB.
+        let mut cfg = crate::Config { vram_limit: None, ..Default::default() };
+        clamp_vram_limit_for_device(&radv_apu, GpuType::Integrated, &mut cfg);
+        assert_eq!(cfg.vram_limit, effective_vram_limit(512 * m + 32 * g, None));
+
+        // 2. Single-unified-heap UMA layout (ANV / Apple Silicon): one 24 GiB DEVICE_LOCAL heap.
+        let single_uma = heaps(&[(24 * g, true)]);
+        let mut bud2 = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        bud2.heap_budget[0] = 22 * g;
+        bud2.heap_usage[0] = 3 * g;
+        let (h_single, b_single) =
+            effective_gpu_budget(&single_uma, Some(&bud2), GpuType::Integrated).unwrap();
+        assert_eq!(h_single, 0);
+        assert_eq!(b_single.heap_size, 24 * g);
+        assert_eq!(b_single.heap_budget, 22 * g);
+        assert_eq!(b_single.heap_usage, 3 * g);
+
+        // `physical_line_budget_for` tracks unified pool on UMA and carve-out/VRAM on discrete.
+        let line_uma = physical_line_budget_for(&radv_apu, Some(&bud), 0, GpuType::Integrated);
+        assert_eq!(line_uma.heap_budget, 480 * m + 28 * g);
+        let line_disc = physical_line_budget_for(&radv_apu, Some(&bud), 0, GpuType::Discrete);
+        assert_eq!(line_disc.heap_budget, 480 * m);
     }
 }

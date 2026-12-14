@@ -979,4 +979,66 @@ mod tests {
             }
         );
     }
+
+    /// `#362`: high-RAM UMA APUs with a small BIOS carve-out (e.g. 512 MiB `DEVICE_LOCAL` + 32 GiB
+    /// GTT) resolve `auto` from the combined unified pool (`high` tier) rather than clamping to the
+    /// 512 MiB carve-out, and single-unified-heap UMA drivers do not double-count.
+    #[test]
+    fn uma_carveout_apu_resolves_high_tier_without_carveout_clamp_362() {
+        use ash::vk;
+        let mut radv_apu = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 2,
+            ..Default::default()
+        };
+        radv_apu.memory_heaps[0] = vk::MemoryHeap {
+            size: 512 * MIB,
+            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+        radv_apu.memory_heaps[1] = vk::MemoryHeap {
+            size: 32 * GIB,
+            flags: vk::MemoryHeapFlags::empty(),
+        };
+        let mut bud = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        bud.heap_budget[0] = 480 * MIB;
+        bud.heap_usage[0] = 420 * MIB; // >85% of carve-out alone!
+        bud.heap_budget[1] = 28 * GIB;
+        bud.heap_usage[1] = 4 * GIB;
+
+        let (_, uma_b) = umem::gpusel::effective_gpu_budget(
+            &radv_apu,
+            Some(&bud),
+            umem::gpusel::GpuType::Integrated,
+        )
+        .unwrap();
+        let r_uma = resolve(Setting::Auto, uma_b.into());
+        assert_eq!(r_uma.cap_bytes, 0, "high-RAM APU with budget ext needs no artificial cap");
+        assert_eq!(r_uma.pool_floor_bytes, SOFT_CAP_CEILING);
+        // Physical pressure reads the unified pool, so 420/480 MiB carve-out usage does NOT trip
+        // high-pressure eviction while 24 GiB of unified GTT is free.
+        let line_uma = umem::gpusel::physical_line_budget_for(
+            &radv_apu,
+            Some(&bud),
+            0,
+            umem::gpusel::GpuType::Integrated,
+        );
+        assert!(!crate::residency::vram_high_pressure(
+            line_uma.heap_usage,
+            line_uma.heap_budget
+        ));
+        assert!(crate::residency::has_safety_floor(
+            line_uma.heap_usage,
+            line_uma.heap_budget
+        ));
+
+        // Same carve-out without budget ext also resolves to high tier (no carve-out cap).
+        let (_, uma_no_ext) = umem::gpusel::effective_gpu_budget(
+            &radv_apu,
+            None,
+            umem::gpusel::GpuType::Integrated,
+        )
+        .unwrap();
+        let r_no_ext = resolve(Setting::Auto, uma_no_ext.into());
+        assert_eq!(r_no_ext.cap_bytes, 0);
+        assert_eq!(r_no_ext.pool_floor_bytes, SOFT_CAP_CEILING);
+    }
 }
