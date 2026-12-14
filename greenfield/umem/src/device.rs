@@ -57,6 +57,7 @@ impl Memory {
             let choice = gpusel::choose(&gpus, sel.as_ref(), needs).map_err(fail)?;
             (cfg.log)(&format!("gpu: using {}", choice.explain(&gpus, sel.as_ref(), needs)));
             let pdev = pdevs[choice.index];
+            let gpu_type = gpus[choice.index].kind;
             let avail = instance.enumerate_device_extension_properties(pdev)?;
             let has = |n: &std::ffi::CStr| avail.iter().any(|e| e.extension_name_as_c_str().map(|x| x == n).unwrap_or(false));
             let mut exts = vec![];
@@ -340,9 +341,9 @@ impl Memory {
             }
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
             let mut cfg = cfg;
-            gpusel::clamp_vram_limit_for_device(&mp, &mut cfg);
+            gpusel::clamp_vram_limit_for_device(&mp, gpu_type, &mut cfg);
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, swapchain_colorspace, hdr_metadata, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, compute_derivatives, sparse_queue, present_queue, compute_queue, title_compute_queue, title_compute_queue_dedicated, transfer_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, gpu_type, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, swapchain_colorspace, hdr_metadata, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, compute_derivatives, sparse_queue, present_queue, compute_queue, title_compute_queue, title_compute_queue_dedicated, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
                 map_gen: 1.into(), migrate_dma: Mutex::new(None), migrate_submits: 0.into(),
@@ -455,6 +456,11 @@ impl Memory {
             .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::khr::maintenance5::NAME)))
     }
     pub fn physical_device(&self) -> vk::PhysicalDevice { self.pdev }
+    /// Physical device classification (`Discrete`, `Integrated`, etc.).
+    pub fn gpu_type(&self) -> gpusel::GpuType { self.gpu_type }
+    /// True on unified-memory APUs / integrated GPUs (`vk::PhysicalDeviceType::INTEGRATED_GPU`,
+    /// `#362`), where `Kind::Vram` and `Kind::Gtt` share the same physical DRAM.
+    pub fn is_uma(&self) -> bool { self.gpu_type.is_uma() }
     pub fn memory_type(&self, k: Kind) -> Option<u32> { self.types[k.index()] }
     pub fn has_kind(&self, k: Kind) -> bool { self.types[k.index()].is_some() }
     /// Returns a snapshot of allocation, lookup, and sparse-bind counters.
@@ -499,20 +505,31 @@ impl Memory {
         crate::gpusel::local_heap_budget(&mp, self.has_budget.then_some(&bud))
     }
 
+    /// Effective GPU memory pool budget (`gpusel::effective_gpu_budget`, `#362`): identical to
+    /// [`Self::local_heap_budget`] on discrete GPUs, and combines the `DEVICE_LOCAL` carve-out with
+    /// the unified GTT heap on `INTEGRATED_GPU` APUs without double-counting single-heap UMA
+    /// drivers. `held`/`used` are `0`.
+    pub fn effective_gpu_budget(&self) -> Option<(u32, Budget)> {
+        let (mp, bud) = self.memory_props_and_budget();
+        crate::gpusel::effective_gpu_budget(&mp, self.has_budget.then_some(&bud), self.gpu_type)
+    }
+
     /// The budget of the heap the physical VRAM line reads (vkback `residency::over_line`,
-    /// `device_local_pressure`, `vram_has_safety_floor`): the largest `DEVICE_LOCAL` heap
-    /// ([`Self::local_heap_budget`]), falling back to `Kind::Vram`'s heap only on a device without
-    /// one (`gpusel::physical_line_budget`). `held`/`used` are `0`.
+    /// `device_local_pressure`, `vram_has_safety_floor`): [`Self::effective_gpu_budget`] (largest
+    /// `DEVICE_LOCAL` heap on discrete GPUs; unified pool on `INTEGRATED_GPU`, `#362`), falling
+    /// back to `Kind::Vram`'s heap only on a device without one (`gpusel::physical_line_budget_for`).
+    /// `held`/`used` are `0`.
     ///
-    /// INVARIANT (#272): the same heap the `auto` streaming budget is sized from and the one the
-    /// arena places streamed textures in; not `budget(Kind::Vram)`, a ~256 MiB BAR heap on cards
-    /// without resizable BAR. On a ReBAR card both are one heap and the numbers are equal.
+    /// INVARIANT (#272, #362): the same heap/pool the `auto` streaming budget is sized from and the
+    /// one the arena places streamed textures in; not `budget(Kind::Vram)`, a ~256 MiB BAR heap on
+    /// cards without resizable BAR, and not a small BIOS carve-out on high-RAM APUs.
     pub fn physical_line_budget(&self) -> Budget {
         let (mp, bud) = self.memory_props_and_budget();
-        crate::gpusel::physical_line_budget(
+        crate::gpusel::physical_line_budget_for(
             &mp,
             self.has_budget.then_some(&bud),
             self.heaps[Kind::Vram.index()],
+            self.gpu_type,
         )
     }
 

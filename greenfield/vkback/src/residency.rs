@@ -273,10 +273,10 @@ impl VulkanBackend {
         Some(cached_budget_with(tm, &CACHE, |m| m.physical_line_budget()))
     }
 
-    /// Cached budget (50 ms TTL) of the device's largest `DEVICE_LOCAL` heap
-    /// (`umem::Memory::local_heap_budget`): the heap streamed textures are placed in and the one
-    /// the `auto` streaming budget tiers from (#272). `EMPTY_BUDGET` (`auto` -> legacy) when the
-    /// device has no device-local heap; `None` without title memory.
+    /// Cached budget (50 ms TTL) of the device's effective GPU memory pool
+    /// (`umem::Memory::effective_gpu_budget`: largest `DEVICE_LOCAL` heap on discrete GPUs;
+    /// unified carve-out + GTT pool on UMA / integrated APUs, `#272`, `#362`). `EMPTY_BUDGET`
+    /// (`auto` -> legacy) when the device has no matching heap; `None` without title memory.
     fn cached_local_budget(&self) -> Option<umem::Budget> {
         let tm = self.tm.as_ref()?;
         static CACHE: std::sync::Mutex<BudgetCacheSlot> = std::sync::Mutex::new(BudgetCacheSlot {
@@ -285,7 +285,7 @@ impl VulkanBackend {
             budget: EMPTY_BUDGET,
         });
         Some(cached_budget_with(tm, &CACHE, |m| {
-            m.local_heap_budget().map_or(EMPTY_BUDGET, |(_, b)| b)
+            m.effective_gpu_budget().map_or(EMPTY_BUDGET, |(_, b)| b)
         }))
     }
 
@@ -307,7 +307,7 @@ impl VulkanBackend {
         if LOGGED.swap(mb, Relaxed) != mb
             && let Some(tm) = self.tm.as_ref()
         {
-            let heap = tm.m.local_heap_budget().map(|(h, _)| h);
+            let heap = tm.m.effective_gpu_budget().map(|(h, _)| h);
             let line_heap = self.cached_line_budget().map_or(0, |v| v.heap_size);
             crate::hotkey::log(&crate::streambudget::report_line(
                 setting,

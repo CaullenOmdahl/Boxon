@@ -797,6 +797,16 @@ impl VulkanBackend {
         };
     }
 
+    /// Whether VRAM->GTT demotion scans are enabled for this device (`#362`).
+    ///
+    /// INVARIANT (#362): on UMA / integrated APUs (`is_uma == true`), `Kind::Vram` and `Kind::Gtt`
+    /// share physical DRAM, so VRAM->GTT migration copies burn bandwidth and pause/freeze the
+    /// renderer for zero bus-crossing or capacity benefit; idle-image eviction (`let_go_idle`)
+    /// still enforces the unified memory budget.
+    pub(crate) fn demote_allowed_for_device(is_uma: bool) -> bool {
+        !is_uma
+    }
+
     /// Whether a scan should start now; `Some(refusals so far)` when it should (the gating and
     /// cooldown of the former synchronous scan, unchanged).
     fn demote_scan_due(&mut self) -> Option<u64> {
@@ -807,6 +817,9 @@ impl VulkanBackend {
             return None;
         }
         let tm = self.tm.as_ref()?;
+        if !Self::demote_allowed_for_device(tm.m.is_uma()) {
+            return None;
+        }
         let budget = tm.m.budget(umem::Kind::Vram);
         if budget.heap_budget != 0
             && budget.heap_usage.saturating_mul(100) < budget.heap_budget.saturating_mul(60)
@@ -1158,5 +1171,12 @@ mod tests {
                 (0x9080_0000, (4 << 20) | DEMOTE_VRAM_COMPACT_FLAG),
             ]
         );
+    }
+
+    /// `#362`: UMA / integrated APUs bypass VRAM->GTT demotion scans while discrete GPUs keep them.
+    #[test]
+    fn uma_bypasses_vram_demotion_scans_362() {
+        assert!(VulkanBackend::demote_allowed_for_device(false));
+        assert!(!VulkanBackend::demote_allowed_for_device(true));
     }
 }

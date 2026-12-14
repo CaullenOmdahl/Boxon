@@ -587,6 +587,7 @@ pub struct Memory {
     _entry: ash::Entry,
     instance: ash::Instance,
     pdev: vk::PhysicalDevice,
+    gpu_type: gpusel::GpuType,
     device: ash::Device,
     ext: os::ExtDev,
     queue_family: u32,

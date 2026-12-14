@@ -68,11 +68,14 @@ impl VulkanBackend {
             crate::config_overlay::set_vrs_supported(d.vrs.supported());
             let gpl_on = gpl::enabled(d.gpl_fast);
             let accel_fn = rtas::RtasPool::is_supported(&d).then(|| ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev));
-            // #312: default-on stable-SRV ReBAR shadow cache for live title memory (`VKB_SRV_SHADOW=0` disables).
-            let srvshadow = if tm.is_some() {
-                srvshadow::SrvShadowCache::from_env(
+            // #312/#362: default-on stable-SRV ReBAR shadow cache on discrete GPUs (`VKB_SRV_SHADOW=0`
+            // disables); default-off on UMA / integrated APUs where GTT and VRAM share physical DRAM.
+            // INVARIANT (#362): pass `tm.m.is_uma()` so UMA skips redundant DRAM->DRAM mirroring.
+            let srvshadow = if let Some(t) = tm.as_ref() {
+                srvshadow::SrvShadowCache::from_env_for(
                     srvshadow::VkAllocator::new(&d).map(|a| Box::new(a) as Box<dyn srvshadow::SlabAllocator>),
                     n.max(RAW_TWIN) as usize,
+                    t.m.is_uma(),
                 )
             } else {
                 None

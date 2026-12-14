@@ -355,26 +355,28 @@ pub(crate) struct SrvShadowCache {
 }
 
 impl SrvShadowCache {
-    /// The budget `VKB_SRV_SHADOW` selects (`DEFAULT_BUDGET` when unset), or `None` when disabled.
-    pub(crate) fn budget_from_env() -> Option<u64> {
-        match crate::envc!("VKB_SRV_SHADOW") {
-            Ok(v) => Self::budget_value(v),
-            Err(_) => Some(DEFAULT_BUDGET),
+    /// INVARIANT (#362): on UMA (`is_uma`), `VKB_SRV_SHADOW` unset/empty disables mirroring; explicit overrides still work.
+    pub(crate) fn budget_for_env_value(is_uma: bool, env_val: Option<&str>) -> Option<u64> {
+        match env_val {
+            Some(v) if is_uma && v.trim().is_empty() => None,
+            Some(v) => Self::budget_value(v),
+            None => (!is_uma).then_some(DEFAULT_BUDGET),
         }
     }
 
-    /// `VKB_SRV_SHADOW` semantics: `0` off; unset/empty/`1` = `1536 MiB`; an integer `N >= 64` =
-    /// `N` MiB; anything else off.
+    pub(crate) fn budget_from_env_for(is_uma: bool) -> Option<u64> {
+        let raw = crate::envc!("VKB_SRV_SHADOW").ok();
+        let b = Self::budget_for_env_value(is_uma, raw);
+        if is_uma && b.is_none() && raw.is_none_or(|v| v.trim().is_empty()) { crate::hotkey::log("srvshadow: disabled (UMA / integrated GPU)"); }
+        b
+    }
+
+    /// `VKB_SRV_SHADOW` semantics: `0` off; unset/empty/`1` = `1536 MiB`; `N >= 64` = `N` MiB.
     pub(crate) fn budget_value(v: &str) -> Option<u64> {
         let v = v.trim();
-        if v == "0" {
-            return None;
-        }
-        if v.is_empty() || v == "1" {
-            return Some(DEFAULT_BUDGET);
-        }
-        let n: u64 = v.parse().ok()?;
-        (n >= 64).then_some(n << 20)
+        if v == "0" { return None; }
+        if v.is_empty() || v == "1" { return Some(DEFAULT_BUDGET); }
+        v.parse::<u64>().ok().filter(|&n| n >= 64).map(|n| n << 20)
     }
 
     /// Remaining VRAM bytes available for shadow slabs after enforcing both the `3 GiB` headroom
@@ -388,10 +390,9 @@ impl SrvShadowCache {
         by_headroom.min(by_pct)
     }
 
-    /// Builds the cache from the switch and the device. `None` when the switch is off or the
-    /// device has no ReBAR memory type: every call site is then a plain `Option` check.
-    pub(crate) fn from_env(alloc: Option<Box<dyn SlabAllocator>>, num_slots: usize) -> Option<Arc<Self>> {
-        let budget = Self::budget_from_env()?;
+    /// Builds the cache from the switch and device (`is_uma` disables by default, `#362`).
+    pub(crate) fn from_env_for(alloc: Option<Box<dyn SlabAllocator>>, num_slots: usize, is_uma: bool) -> Option<Arc<Self>> {
+        let budget = Self::budget_from_env_for(is_uma)?;
         let alloc = alloc?;
         let vram_room: Box<dyn Fn() -> Option<u64> + Send + Sync> = Box::new(|| {
             let m = crate::selfread::UMEM.get()?;
@@ -1989,5 +1990,25 @@ mod tests {
         });
         assert_eq!(calls.get(), 1);
         assert_eq!(evicted, 1);
+    }
+
+    /// `#362`: `SrvShadowCache` defaults off on UMA / integrated APUs (no PCIe bus to cross) while
+    /// still honoring explicit `VKB_SRV_SHADOW` overrides and staying default-on for discrete GPUs.
+    #[test]
+    fn srv_shadow_defaults_off_on_uma_and_on_for_discrete_362() {
+        // Discrete GPU: default-on when unset or empty, honors explicit overrides.
+        assert_eq!(SrvShadowCache::budget_for_env_value(false, None), Some(DEFAULT_BUDGET));
+        assert_eq!(SrvShadowCache::budget_for_env_value(false, Some("")), Some(DEFAULT_BUDGET));
+        assert_eq!(SrvShadowCache::budget_for_env_value(false, Some("0")), None);
+        assert_eq!(SrvShadowCache::budget_for_env_value(false, Some("1")), Some(DEFAULT_BUDGET));
+        assert_eq!(SrvShadowCache::budget_for_env_value(false, Some("512")), Some(512 << 20));
+
+        // UMA / integrated APU: default-off when unset or empty, honors explicit overrides.
+        assert_eq!(SrvShadowCache::budget_for_env_value(true, None), None);
+        assert_eq!(SrvShadowCache::budget_for_env_value(true, Some("")), None);
+        assert_eq!(SrvShadowCache::budget_for_env_value(true, Some("  ")), None);
+        assert_eq!(SrvShadowCache::budget_for_env_value(true, Some("0")), None);
+        assert_eq!(SrvShadowCache::budget_for_env_value(true, Some("1")), Some(DEFAULT_BUDGET));
+        assert_eq!(SrvShadowCache::budget_for_env_value(true, Some("512")), Some(512 << 20));
     }
 }
