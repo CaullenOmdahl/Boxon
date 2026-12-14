@@ -338,6 +338,20 @@ impl SyncScopes {
         !self.to_gfx.0.is_empty() || !self.to_cs.0.is_empty() || !self.to_other.0.is_empty()
     }
 
+    /// Whether `pre_op_precise` will emit a pending cross-stage barrier for `class`.
+    ///
+    /// INVARIANT (#336): Must match the `pending` dispatch in `pre_op_precise` so `gpuprof`
+    /// `mode=op` does not emit empty `ALL_COMMANDS` timestamp marks when only `pending.to_other`
+    /// is non-empty on draws or dispatches.
+    #[inline]
+    pub fn has_pending_for(&self, class: &str) -> bool {
+        match class {
+            "op: dispatch" | crate::INDIRECT_CLASS => !self.to_cs.0.is_empty(),
+            "op: draw" => !self.to_gfx.0.is_empty(),
+            _ => self.any(),
+        }
+    }
+
     #[inline]
     pub fn take_all(&mut self, since: &mut StageScope) -> StageScope {
         let src = or_scope(*since, or_scope(self.to_gfx, or_scope(self.to_cs, self.to_other)));
@@ -459,6 +473,74 @@ impl VulkanBackend {
         let arr = [b];
         unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&arr)) };
         self.sync.sync_stats.barriers += 1;
+    }
+}
+
+/// Pure predicate mirroring whether `pre_op_precise`/`pre_op_inner` or `exact_copy_due` will emit
+/// barriers or copies for `class`, used to gate `gpuprof`'s `"sync: barriers + descriptor copies"`
+/// mark (`#336`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pre_op_needs_sync_mark(
+    precise: bool,
+    class: &str,
+    need_barrier: bool,
+    after_barrier: bool,
+    conflict: bool,
+    has_war_barrier: bool,
+    pending: &SyncScopes,
+    desc_pending: bool,
+    dirty: bool,
+    att_hazard: bool,
+    exact_due: bool,
+) -> bool {
+    if exact_due || desc_pending {
+        return true;
+    }
+    if precise {
+        need_barrier
+            || after_barrier
+            || conflict
+            || class == "op: copy"
+            || has_war_barrier
+            || pending.has_pending_for(class)
+            || att_hazard
+    } else {
+        dirty
+    }
+}
+
+impl VulkanBackend {
+    /// Whether `pre_op` will emit a barrier, descriptor copy, or exact unaligned-view copy for
+    /// `class` (`#336`). Called only when `self.marks_on` is true.
+    pub(crate) fn pre_op_has_sync_work(&self, class: &'static str) -> bool {
+        let att_hazard = if !self.sync.precise {
+            false
+        } else if class == "op: draw" {
+            !self.same_pass()
+                && self
+                    .rec
+                    .targets
+                    .iter()
+                    .chain(self.rec.depth_target.iter())
+                    .any(|t| self.sync.att_written.contains(&t.resource))
+        } else if class == "op: clear" {
+            self.sync.clear_att.is_some_and(|a| self.sync.att_written.contains(&a))
+        } else {
+            false
+        };
+        pre_op_needs_sync_mark(
+            self.sync.precise,
+            class,
+            self.sync.need_barrier,
+            self.sync.after_barrier,
+            self.sync.conflict,
+            self.sync.war_barrier.is_some(),
+            &self.sync.sync_stats.pending,
+            !self.desc.pending.is_empty(),
+            self.sync.dirty,
+            att_hazard,
+            self.desc.exact.any_due(),
+        )
     }
 
     /// Precise sync. Descriptor writes are hoisted to the start of the current epoch (one copy batch,
@@ -1192,5 +1274,75 @@ mod tests {
         assert_eq!(need, EBarrierNeed::Memory);
         assert_eq!(objs, vec![0x100, 0x200]);
         assert_eq!(presents, vec![0x200]);
+    }
+
+    #[test]
+    fn sync_scopes_has_pending_for_ignores_to_other_on_draw_and_dispatch_336() {
+        let mut pending = SyncScopes::default();
+        let mut since = (vk::PipelineStageFlags2::ALL_GRAPHICS, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE);
+        assert!(pending.step_to_cs(&mut since).is_some());
+        // After step_to_cs, to_gfx is non-empty; step_to_gfx moves it to to_other and clears to_gfx.
+        assert!(pending.step_to_gfx(&mut since).is_some());
+        assert!(pending.to_cs.0.is_empty());
+        assert!(pending.to_gfx.0.is_empty());
+        assert!(!pending.to_other.0.is_empty());
+        assert!(pending.any());
+
+        // Draws, dispatches, and indirects do not flush `to_other` in `pre_op_precise`.
+        assert!(!pending.has_pending_for("op: draw"));
+        assert!(!pending.has_pending_for("op: dispatch"));
+        assert!(!pending.has_pending_for(crate::INDIRECT_CLASS));
+        // Other ops (`clear`, `copy`) flush `pending.any()` via `barrier_since`.
+        assert!(pending.has_pending_for("op: clear"));
+        assert!(pending.has_pending_for("op: copy"));
+
+        // Re-populate `to_cs` only: dispatch/indirect see it, draw does not.
+        pending.to_cs = (vk::PipelineStageFlags2::ALL_GRAPHICS, vk::AccessFlags2::SHADER_WRITE);
+        assert!(pending.has_pending_for("op: dispatch"));
+        assert!(pending.has_pending_for(crate::INDIRECT_CLASS));
+        assert!(!pending.has_pending_for("op: draw"));
+
+        // Re-populate `to_gfx` only: draw sees it, dispatch/indirect do not.
+        pending.to_cs = (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE);
+        pending.to_gfx = (vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_WRITE);
+        assert!(pending.has_pending_for("op: draw"));
+        assert!(!pending.has_pending_for("op: dispatch"));
+        assert!(!pending.has_pending_for(crate::INDIRECT_CLASS));
+    }
+
+    #[test]
+    fn pre_op_needs_sync_mark_matches_precise_and_non_precise_paths_336() {
+        let to_other_only = SyncScopes {
+            to_other: (vk::PipelineStageFlags2::ALL_GRAPHICS, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
+            ..Default::default()
+        };
+
+        // Precise mode: persistent `to_other` + `dirty` alone must NOT emit a sync mark on draw/dispatch.
+        assert!(!pre_op_needs_sync_mark(
+            true, "op: draw", false, false, false, false, &to_other_only, false, true, false, false
+        ));
+        assert!(!pre_op_needs_sync_mark(
+            true, "op: dispatch", false, false, false, false, &to_other_only, false, true, false, false
+        ));
+        // WAR barrier, attachment hazard, exact copies, and copies DO emit a sync mark.
+        assert!(pre_op_needs_sync_mark(
+            true, "op: draw", false, false, false, true, &to_other_only, false, false, false, false
+        ));
+        assert!(pre_op_needs_sync_mark(
+            true, "op: draw", false, false, false, false, &to_other_only, false, false, true, false
+        ));
+        assert!(pre_op_needs_sync_mark(
+            true, "op: dispatch", false, false, false, false, &to_other_only, false, false, false, true
+        ));
+        assert!(pre_op_needs_sync_mark(
+            true, "op: copy", false, false, false, false, &SyncScopes::default(), false, false, false, false
+        ));
+        // Non-precise mode (`pre_op_inner`): depends on `dirty`, `desc_pending`, or `exact_due`.
+        assert!(!pre_op_needs_sync_mark(
+            false, "op: draw", true, true, true, true, &to_other_only, false, false, true, false
+        ));
+        assert!(pre_op_needs_sync_mark(
+            false, "op: draw", false, false, false, false, &SyncScopes::default(), false, true, false, false
+        ));
     }
 }
