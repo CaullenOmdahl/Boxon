@@ -18,6 +18,9 @@ impl Live {
             self.be.unread_named(self.present_hint.as_slice());
         }
         self.be.res.pins.advance_frame();
+        if let Some(sh) = &self.be.srvshadow {
+            sh.begin_present();
+        }
         let demoted = crate::demote::take_demoted();
         if !demoted.is_empty() {
             self.be.refresh_demoted_texwatch(&demoted);

@@ -48,6 +48,14 @@ pub(crate) const MIN_RANGE: u64 = 256;
 pub(crate) const DEFAULT_BUDGET: u64 = 1536 << 20;
 /// Largest SRV range mirrored (a single view's copy is bounded).
 pub(crate) const MAX_RANGE: u64 = 32 << 20;
+/// Per-present cold-miss mirroring byte budget (`8 MiB`, `#231`). One entry per present is always
+/// permitted even if larger than this budget so large static SRVs up to `MAX_RANGE` are never starved.
+// INVARIANT (#231): Pace cold-miss ReBAR mirroring per present so cutscene DirectStorage bursts
+// never stall `vkback-desc` -> `vkback-submit` -> `umem` remap release for 100+ ms; steady-state
+// working sets warm over the first few seconds and retain full ReBAR shadowing.
+pub(crate) const COLD_BYTES_PER_PRESENT: u64 = 8 << 20;
+/// Per-present cold-miss mirroring entry count budget (`128`, `#231`).
+pub(crate) const COLD_COUNT_PER_PRESENT: u32 = 128;
 /// VRAM that must stay free before a new slab is taken.
 pub(crate) const HEADROOM: u64 = 3 << 30;
 /// Maximum total VRAM usage percentage permitted for shadow slab growth (keeps >= 7% margin below
@@ -177,6 +185,7 @@ pub(crate) struct MirrorLocal {
     skip_excl: u64,
     skip_read: u64,
     skip_alloc: u64,
+    skip_paced: u64,
     new_slots: Vec<(u32, u32)>,
 }
 
@@ -235,6 +244,7 @@ struct AtomicStats {
     skip_excl: AtomicU64,
     skip_read: AtomicU64,
     skip_alloc: AtomicU64,
+    skip_paced: AtomicU64,
 }
 
 struct Inner {
@@ -292,8 +302,6 @@ struct Inner {
     pending_retry: Vec<u32>,
     bytes: u64,
     counters: Counters,
-    alloc: Box<dyn SlabAllocator>,
-    vram_room: Box<dyn Fn() -> Option<u64> + Send + Sync>,
 }
 
 /// A copy from the guest range into a live mirror, as recorded in the same command buffer.
@@ -312,6 +320,10 @@ pub(crate) type ExclStamp = (usize, usize, usize, usize, u64);
 /// The opt-in stable-SRV shadow cache.
 pub(crate) struct SrvShadowCache {
     inner: RwLock<Inner>,
+    /// Serializes 64 MiB Vulkan ReBAR slab allocations off `inner`'s write lock (#231).
+    alloc_mu: Mutex<()>,
+    alloc: Box<dyn SlabAllocator>,
+    vram_room: Box<dyn Fn() -> Option<u64> + Send + Sync>,
     excl_stamp: Mutex<ExclStamp>,
     snap_dirty: Arc<AtomicBool>,
     room_probe: Arc<AtomicU64>,
@@ -320,6 +332,9 @@ pub(crate) struct SrvShadowCache {
     high_excl: Arc<AtomicBool>,
     slot_owner: Arc<[AtomicU32]>,
     serial: Arc<AtomicU64>,
+    /// Per-present cold-miss pacing counters reset by `begin_present()` (#231).
+    frame_cold_bytes: AtomicU64,
+    frame_cold_count: AtomicU32,
     stats: AtomicStats,
 }
 
@@ -433,9 +448,10 @@ impl SrvShadowCache {
                 pending_retry: vec![],
                 bytes: 0,
                 counters: Counters::default(),
-                alloc,
-                vram_room,
             }),
+            alloc_mu: Mutex::new(()),
+            alloc,
+            vram_room,
             excl_stamp: Mutex::new((usize::MAX, 0, 0, 0, 0)),
             snap_dirty,
             room_probe,
@@ -444,6 +460,8 @@ impl SrvShadowCache {
             high_excl,
             slot_owner,
             serial,
+            frame_cold_bytes: AtomicU64::new(0),
+            frame_cold_count: AtomicU32::new(0),
             stats: AtomicStats::default(),
         }
     }
@@ -519,6 +537,9 @@ impl SrvShadowCache {
         if local.skip_alloc != 0 {
             self.stats.skip_alloc.fetch_add(std::mem::take(&mut local.skip_alloc), Relaxed);
         }
+        if local.skip_paced != 0 {
+            self.stats.skip_paced.fetch_add(std::mem::take(&mut local.skip_paced), Relaxed);
+        }
         if local.new_slots.is_empty() {
             return;
         }
@@ -581,6 +602,31 @@ impl SrvShadowCache {
     /// The renderer's current submission serial (`VulkanBackend::bump_serial`).
     pub(crate) fn set_serial(&self, serial: u64) {
         self.serial.store(serial, Relaxed);
+    }
+
+    /// Resets the per-present cold-miss mirroring pacing budget (`Live::present`, `#231`).
+    pub(crate) fn begin_present(&self) {
+        self.frame_cold_bytes.store(0, Relaxed);
+        self.frame_cold_count.store(0, Relaxed);
+    }
+
+    /// Attempts to claim per-present cold-miss budget for `len` bytes. Always allows at least one
+    /// entry per present so static SRVs larger than `COLD_BYTES_PER_PRESENT` are never starved.
+    #[inline]
+    fn try_take_cold_budget(&self, len: u64) -> bool {
+        let count = self.frame_cold_count.load(Relaxed);
+        let bytes = self.frame_cold_bytes.load(Relaxed);
+        if count > 0 && (count >= COLD_COUNT_PER_PRESENT || bytes >= COLD_BYTES_PER_PRESENT) {
+            return false;
+        }
+        let prev_count = self.frame_cold_count.fetch_add(1, Relaxed);
+        let prev_bytes = self.frame_cold_bytes.fetch_add(len, Relaxed);
+        if prev_count > 0 && (prev_count >= COLD_COUNT_PER_PRESENT || prev_bytes >= COLD_BYTES_PER_PRESENT) {
+            self.frame_cold_count.fetch_sub(1, Relaxed);
+            self.frame_cold_bytes.fetch_sub(len, Relaxed);
+            return false;
+        }
+        true
     }
 
     #[cfg(test)]
@@ -915,7 +961,7 @@ impl SrvShadowCache {
                 let has_room = if (packed >> 1) == bucket {
                     (packed & 1) != 0
                 } else {
-                    let ok = (r.vram_room)().is_some_and(|room| room >= SLAB_BYTES);
+                    let ok = (self.vram_room)().is_some_and(|room| room >= SLAB_BYTES);
                     self.room_probe.store((bucket << 1) | u64::from(ok), Relaxed);
                     ok
                 };
@@ -924,6 +970,12 @@ impl SrvShadowCache {
                     return None;
                 }
             }
+        }
+        // Pace cold-miss `read_backing` + ReBAR copies per present (#231) so cutscene streaming
+        // bursts never stall `vkback-desc` -> `vkback-submit` -> `umem` remap release.
+        if !self.try_take_cold_budget(len) {
+            local.skip_paced += 1;
+            return None;
         }
         let mut backing = Vec::new();
         for p in Self::pages(addr, len) {
@@ -948,13 +1000,30 @@ impl SrvShadowCache {
                 local.skip_read += 1;
                 return None;
             }
+            // INVARIANT (#231): Allocate the slice (and any new 64 MiB ReBAR slab) and perform the
+            // PCIe ReBAR `copy_nonoverlapping` OUTSIDE `self.inner`'s write lock so `vkback-desc0..3`
+            // and `vkback-live` (`title_written`, `flush_snapshot`) never serialize on slab ioctls or
+            // multi-megabyte ReBAR copies.
+            let serial = self.serial.load(Relaxed);
+            let Some((slab, off, slab_ptr, slab_da)) = self.alloc_slice(len, serial) else {
+                local.skip_alloc += 1;
+                return None;
+            };
+            let need = (len + SLICE_ALIGN - 1) & !(SLICE_ALIGN - 1);
+            if slab_ptr != 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(staging.as_ptr(), (slab_ptr as *mut u8).add(off as usize), len as usize);
+                }
+            }
+            let da = slab_da + off;
             let mut s = self.lock();
             if let Some(e) = s.entries.get(&key) {
                 if Self::backing_matches(m, addr, len, e) {
-                    let (da, id) = (e.da, e.id);
+                    let (existing_da, id) = (e.da, e.id);
+                    Self::push_free_coalesced(&mut s.free, slab, off, need, 0, serial);
                     Self::bind_slot_locked(&mut s, slot, id);
                     local.hits += 1;
-                    return Some(da);
+                    return Some(existing_da);
                 }
                 Self::evict_locked(&mut s, key, false);
             }
@@ -963,6 +1032,7 @@ impl SrvShadowCache {
             let backing_ok = m.backing_of(first as usize).map(|x| x.0) == backing.first().copied()
                 && m.backing_of(last as usize).map(|x| x.0) == backing.last().copied();
             if !backing_ok {
+                Self::push_free_coalesced(&mut s.free, slab, off, need, 0, serial);
                 local.skip_span += 1;
                 return None;
             }
@@ -971,19 +1041,10 @@ impl SrvShadowCache {
                 || Self::overlaps_desc_heap(&s, addr, len)
                 || Self::excluded(&s, Self::pages(addr, len))
             {
+                Self::push_free_coalesced(&mut s.free, slab, off, need, 0, serial);
                 local.skip_excl += 1;
                 return None;
             }
-            let serial = self.serial.load(Relaxed);
-            let Some((slab, off)) = Self::alloc_locked(&mut s, len, serial) else {
-                local.skip_alloc += 1;
-                return None;
-            };
-            let slab_ptr = s.slabs[slab].ptr as *mut u8;
-            unsafe {
-                std::ptr::copy_nonoverlapping(staging.as_ptr(), slab_ptr.add(off as usize), len as usize);
-            }
-            let da = s.slabs[slab].da + off;
             let pages: Vec<u64> = Self::pages(addr, len).collect();
             let id = Self::next_entry_id(&mut s);
             let entry = Entry {
@@ -1020,31 +1081,53 @@ impl SrvShadowCache {
         })
     }
 
-    fn alloc_locked(s: &mut Inner, len: u64, serial: u64) -> Option<(usize, u64)> {
-        let need = (len + SLICE_ALIGN - 1) & !(SLICE_ALIGN - 1);
-        if let Some(i) = s.free.iter().position(|f| f.retire_at <= serial && f.len >= need) {
-            let f = s.free.remove(i);
-            if f.len > need {
-                s.free.push(Free { slab: f.slab, off: f.off + need, len: f.len - need, retire_at: f.retire_at });
-            }
-            return Some((f.slab, f.off));
+    fn take_free_locked(s: &mut Inner, need: u64, serial: u64) -> Option<(usize, u64, usize, u64)> {
+        let i = s.free.iter().position(|f| f.retire_at <= serial && f.len >= need)?;
+        let f = s.free.remove(i);
+        if f.len > need {
+            s.free.push(Free { slab: f.slab, off: f.off + need, len: f.len - need, retire_at: f.retire_at });
         }
-        if s.disabled || s.slab_bytes.saturating_add(SLAB_BYTES) > s.budget {
-            return None;
+        let slab = s.slabs[f.slab];
+        Some((f.slab, f.off, slab.ptr, slab.da))
+    }
+
+    /// Reserves a 256-byte-aligned ReBAR slice, allocating a new `64 MiB` slab under `alloc_mu`
+    /// (outside `self.inner`'s write lock) when no retired free slice fits (#231).
+    fn alloc_slice(&self, len: u64, serial: u64) -> Option<(usize, u64, usize, u64)> {
+        let need = (len + SLICE_ALIGN - 1) & !(SLICE_ALIGN - 1);
+        {
+            let mut s = self.lock();
+            if let Some(hit) = Self::take_free_locked(&mut s, need, serial) {
+                return Some(hit);
+            }
+            if s.disabled || s.slab_bytes.saturating_add(SLAB_BYTES) > s.budget {
+                return None;
+            }
+        }
+        let _alloc_guard = self.alloc_mu.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut s = self.lock();
+            if let Some(hit) = Self::take_free_locked(&mut s, need, serial) {
+                return Some(hit);
+            }
+            if s.disabled || s.slab_bytes.saturating_add(SLAB_BYTES) > s.budget {
+                return None;
+            }
         }
         // INVARIANT (#312): never take a slab without >= 3 GiB free and staying <= 78% of VRAM
         // budget (below `residency::vram_high_pressure`'s 85% cliff); an unknown figure disables growth.
-        let Some(room) = (s.vram_room)() else {
-            s.disabled = true;
+        let Some(room) = (self.vram_room)() else {
+            self.lock().disabled = true;
             return None;
         };
         if room < SLAB_BYTES {
             return None;
         }
-        let Some(slab) = s.alloc.alloc(SLAB_BYTES) else {
-            s.disabled = true;
+        let Some(slab) = self.alloc.alloc(SLAB_BYTES) else {
+            self.lock().disabled = true;
             return None;
         };
+        let mut s = self.lock();
         s.room_probe.store(0, Relaxed);
         let idx = s.slabs.len();
         // INVARIANT (#312): slices are 256-byte aligned in device-address space too, so a slab whose
@@ -1052,10 +1135,16 @@ impl SrvShadowCache {
         let skip = (SLICE_ALIGN - slab.da % SLICE_ALIGN) % SLICE_ALIGN;
         s.slabs.push(slab);
         s.slab_bytes += SLAB_BYTES;
+        if s.disabled {
+            if SLAB_BYTES > skip {
+                s.free.push(Free { slab: idx, off: skip, len: SLAB_BYTES - skip, retire_at: 0 });
+            }
+            return None;
+        }
         if SLAB_BYTES > skip + need {
             s.free.push(Free { slab: idx, off: skip + need, len: SLAB_BYTES - skip - need, retire_at: 0 });
         }
-        (skip + need <= SLAB_BYTES).then_some((idx, skip))
+        (skip + need <= SLAB_BYTES).then_some((idx, skip, slab.ptr, slab.da))
     }
 
     fn push_free_coalesced(free: &mut Vec<Free>, slab: usize, mut off: u64, mut len: u64, retire_at: u64, serial: u64) {
@@ -1133,45 +1222,75 @@ impl SrvShadowCache {
     /// CPU/remap/DirectStorage writes: matched by title page **and** by backing page (the same dual
     /// lookup as `TexWatch::written`), striking pages and evicting every overlapping mirror.
     pub(crate) fn title_written(&self, ranges: &[(u64, u64)], backing: impl Fn(u64) -> Option<(u64, u64)>) -> usize {
+        if ranges.is_empty() {
+            return 0;
+        }
+        // INVARIANT (#231): Fast-path under shared read lock so DirectStorage writes that do not
+        // overlap any mirrored or tracked page return immediately without taking the write lock.
+        let mut hits: Vec<(u64, Option<u64>)> = Vec::new();
+        {
+            let r = self.read();
+            if r.page_entries.is_empty() && r.backing_pages.is_empty() && r.strikes.is_empty() {
+                return 0;
+            }
+            let check_backing = !r.backing_pages.is_empty();
+            for &(start, len) in ranges {
+                if len == 0 {
+                    continue;
+                }
+                for p in Self::pages(start, len) {
+                    let b_hit = if check_backing {
+                        backing(p).map(|(b, _)| b).filter(|b| r.backing_pages.contains_key(b))
+                    } else {
+                        None
+                    };
+                    if b_hit.is_some()
+                        || r.page_entries.contains_key(&p)
+                        || r.strikes.contains_key(&p)
+                        || r.cpu_hot.contains(&p)
+                    {
+                        hits.push((p, b_hit));
+                    }
+                }
+            }
+        }
+        if hits.is_empty() {
+            return 0;
+        }
         let mut s = self.lock();
         let before = s.counters.cpu_inv;
         let mut bumped = false;
-        for &(start, len) in ranges {
-            if len == 0 {
+        for (p, b_hit) in hits {
+            let mut keys: Vec<Key> = Vec::new();
+            if let Some(v) = s.page_entries.get(&p) {
+                keys.extend(v.iter().copied());
+            }
+            if let Some(b) = b_hit
+                && let Some(v) = s.backing_pages.get(&b)
+            {
+                keys.extend(v.iter().copied());
+            }
+            let watched = !keys.is_empty() || s.strikes.contains_key(&p) || s.cpu_hot.contains(&p);
+            if !watched {
                 continue;
             }
-            for p in Self::pages(start, len) {
-                let mut keys: Vec<Key> = Vec::new();
-                if let Some(v) = s.page_entries.get(&p) {
-                    keys.extend(v.iter().copied());
-                }
-                if let Some((b, _)) = backing(p)
-                    && let Some(v) = s.backing_pages.get(&b)
-                {
-                    keys.extend(v.iter().copied());
-                }
-                let watched = !keys.is_empty() || s.strikes.contains_key(&p) || s.cpu_hot.contains(&p);
-                if !watched {
-                    continue;
-                }
-                if !bumped {
-                    s.inv_gen = s.inv_gen.wrapping_add(1);
-                    bumped = true;
-                }
-                keys.sort_unstable();
-                keys.dedup();
+            if !bumped {
+                s.inv_gen = s.inv_gen.wrapping_add(1);
+                bumped = true;
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            for key in keys {
+                Self::evict_locked(&mut s, key, true);
+            }
+            let n = s.strikes.entry(p).or_insert(0);
+            *n = n.saturating_add(1);
+            if *n >= 2 && s.cpu_hot.insert(p) {
+                Self::set_perm_bit(&s.perm_excl_bits, &s.high_excl, p);
+                // Permanently hot: evict anything a later miss bound and unguard once.
+                let keys: Vec<Key> = s.page_entries.get(&p).cloned().unwrap_or_default();
                 for key in keys {
                     Self::evict_locked(&mut s, key, true);
-                }
-                let n = s.strikes.entry(p).or_insert(0);
-                *n = n.saturating_add(1);
-                if *n >= 2 && s.cpu_hot.insert(p) {
-                    Self::set_perm_bit(&s.perm_excl_bits, &s.high_excl, p);
-                    // Permanently hot: evict anything a later miss bound and unguard once.
-                    let keys: Vec<Key> = s.page_entries.get(&p).cloned().unwrap_or_default();
-                    for key in keys {
-                        Self::evict_locked(&mut s, key, true);
-                    }
                 }
             }
         }
@@ -1281,7 +1400,7 @@ impl SrvShadowCache {
         let s = self.read();
         let (used, budget) = (s.bytes, s.budget);
         format!(
-            "srv_shadow: entries={} ({:.1} / {:.1} MiB) hits={} misses={} cpu_inv={} gpu_copy_sync={} hot_banned={} retry_slots={} skip=(len:{},kind:{},span:{},excl:{},read:{},alloc:{})",
+            "srv_shadow: entries={} ({:.1} / {:.1} MiB) hits={} misses={} cpu_inv={} gpu_copy_sync={} hot_banned={} retry_slots={} skip=(len:{},kind:{},span:{},excl:{},read:{},alloc:{},paced:{})",
             s.entries.len(),
             used as f64 / (1u64 << 20) as f64,
             budget as f64 / (1u64 << 20) as f64,
@@ -1297,6 +1416,7 @@ impl SrvShadowCache {
             self.stats.skip_excl.load(Relaxed),
             self.stats.skip_read.load(Relaxed),
             self.stats.skip_alloc.load(Relaxed),
+            self.stats.skip_paced.load(Relaxed),
         )
     }
 
@@ -1357,8 +1477,7 @@ mod tests {
     }
 
     fn alloc(c: &SrvShadowCache, len: u64, serial: u64) -> Option<(usize, u64)> {
-        let mut s = c.lock();
-        SrvShadowCache::alloc_locked(&mut s, len, serial)
+        c.alloc_slice(len, serial).map(|(slab, off, _, _)| (slab, off))
     }
 
     fn free(c: &SrvShadowCache, slab: usize, off: u64, len: u64, retire_at: u64) {
@@ -1409,8 +1528,8 @@ mod tests {
     fn eviction_retires_at_serial_plus_64() {
         let c = cache(128);
         c.set_serial(10);
+        let (slab, off, _, _) = c.alloc_slice(4096, 10).unwrap();
         let mut s = c.lock();
-        let (slab, off) = SrvShadowCache::alloc_locked(&mut s, 4096, 10).unwrap();
         let key = (0x1000u64 << 20, 4096u64);
         let id = SrvShadowCache::next_entry_id(&mut s);
         s.entries.insert(
@@ -1436,9 +1555,9 @@ mod tests {
 
     /// Test-only mirror of `mirror`'s page bookkeeping: an entry without a umem source.
     fn insert(c: &SrvShadowCache, addr: u64, len: u64, slot: u32, backing: &[u64]) {
-        let mut s = c.lock();
         let serial = c.serial();
-        let (slab, off) = SrvShadowCache::alloc_locked(&mut s, len, serial).unwrap();
+        let (slab, off, _, _) = c.alloc_slice(len, serial).unwrap();
+        let mut s = c.lock();
         let key = (addr, len);
         let pages: Vec<u64> = SrvShadowCache::pages(addr, len).collect();
         for (i, &p) in pages.iter().enumerate() {
@@ -1710,5 +1829,74 @@ mod tests {
         // High address >= BITSET_LIMIT flips high_excl instead of indexing past BITSET_WORDS.
         SrvShadowCache::set_perm_bit(&perm, &high, BITSET_LIMIT);
         assert!(high.load(Relaxed));
+    }
+
+    #[test]
+    fn cold_miss_pacing_caps_count_and_bytes_per_present_without_starving_large_srvs_231() {
+        let c = cache(128);
+        // Count cap: allows `COLD_COUNT_PER_PRESENT` small entries, then refuses until `begin_present`.
+        for _ in 0..COLD_COUNT_PER_PRESENT {
+            assert!(c.try_take_cold_budget(256));
+        }
+        assert!(!c.try_take_cold_budget(256));
+        c.begin_present();
+        assert!(c.try_take_cold_budget(256));
+
+        // Byte cap: fills up to `COLD_BYTES_PER_PRESENT` across entries, then refuses.
+        c.begin_present();
+        assert!(c.try_take_cold_budget(COLD_BYTES_PER_PRESENT / 2));
+        assert!(c.try_take_cold_budget(COLD_BYTES_PER_PRESENT / 2));
+        assert!(!c.try_take_cold_budget(256));
+
+        // Large single SRV (> `COLD_BYTES_PER_PRESENT`) is always allowed as the first entry of a present.
+        c.begin_present();
+        assert!(c.try_take_cold_budget(COLD_BYTES_PER_PRESENT * 2));
+        assert!(!c.try_take_cold_budget(256));
+    }
+
+    #[test]
+    fn alloc_slice_does_not_hold_inner_write_lock_across_slab_allocation_231() {
+        struct ReaderCheckAlloc {
+            cache: std::sync::OnceLock<Arc<SrvShadowCache>>,
+            saw_read_ok: Arc<AtomicBool>,
+        }
+        impl SlabAllocator for ReaderCheckAlloc {
+            fn alloc(&self, _size: u64) -> Option<Slab> {
+                if let Some(c) = self.cache.get() {
+                    let ok = c.inner.try_read().is_ok();
+                    self.saw_read_ok.store(ok, Ordering::Relaxed);
+                }
+                Some(Slab { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: 0, da: 0x2000_0000 })
+            }
+        }
+        let saw_read_ok = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(ReaderCheckAlloc { cache: std::sync::OnceLock::new(), saw_read_ok: saw_read_ok.clone() });
+        struct Wrap(Arc<ReaderCheckAlloc>);
+        impl SlabAllocator for Wrap {
+            fn alloc(&self, size: u64) -> Option<Slab> {
+                self.0.alloc(size)
+            }
+        }
+        let c = Arc::new(SrvShadowCache::new(Box::new(Wrap(slot.clone())), 128 << 20, Box::new(|| Some(u64::MAX))));
+        let _ = slot.cache.set(c.clone());
+        assert!(c.alloc_slice(4096, 0).is_some());
+        assert!(saw_read_ok.load(Ordering::Relaxed), "SlabAllocator::alloc must run outside inner write lock");
+    }
+
+    #[test]
+    fn title_written_fast_path_skips_write_lock_for_unrelated_ranges_231() {
+        let c = cache(128);
+        let base = 0x7000_0000;
+        insert(&c, base, 0x1000, 7, &[0x9999_0000]);
+        let _ = drain_guards(&[base]);
+
+        // Hold a shared read guard across `title_written` on an unrelated range: if `title_written`
+        // attempted to acquire `self.inner.write()` unconditionally, this would deadlock.
+        let _r = c.read();
+        assert_eq!(c.title_written(&[(base + 0x10_0000, PAGE)], |_| Some((0x8888_0000, PAGE))), 0);
+        drop(_r);
+
+        // Overlapping range still evicts cleanly.
+        assert_eq!(c.title_written(&[(base, 4)], |_| None), 1);
     }
 }
