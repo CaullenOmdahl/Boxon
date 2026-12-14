@@ -3092,7 +3092,10 @@ impl ControllerState {
                 ) {
                     Ok(saved) => {
                         cfg.active_preset_id = saved.id.clone();
-                        let _ = self.core.save_and_sync_overlay(cfg);
+                        if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                            self.show_toast(app, &format!("Could not save config: {e}"), None);
+                            return;
+                        }
                         self.close_sheet(app);
                         self.sync_all(app);
                         self.show_toast(app, &format!("Saved preset {}.", saved.name), None);
@@ -3188,33 +3191,8 @@ impl ControllerState {
                         None,
                     );
                     let probe = MeasuredGpuProbe::default();
-                    let cfg = self.core.config();
-                    let report = gpu::recommend_settings_measured(&cfg, &prof, &probe, goal);
-                    let preset = presets::save_user_preset(
-                        &self.core.config_dir,
-                        "Measured",
-                        &report.config,
-                        PresetOrigin::Measured,
-                    )
-                    .unwrap_or_else(|_| {
-                        PortablePreset::from_config(
-                            "measured",
-                            "Measured",
-                            PresetOrigin::Measured,
-                            &report.config,
-                        )
-                    });
-                    let mut final_cfg = report.config.clone();
-                    presets::apply_preset(&mut final_cfg, &preset);
-                    let _ = self.core.save_and_sync_overlay(final_cfg.clone());
-                    let _ = self.tx.send(UiMsg::AutoTuneDone(Box::new(Ok((
-                        AutoTuneReport {
-                            config: final_cfg,
-                            ..report
-                        },
-                        probe,
-                        preset,
-                    )))));
+                    let res = self.core.finalize_measured_auto_tune(&prof, probe, goal);
+                    let _ = self.tx.send(UiMsg::AutoTuneDone(Box::new(res)));
                     return;
                 }
                 let core = Arc::clone(&self.core);
@@ -3248,7 +3226,10 @@ impl ControllerState {
                     if matches!(cfg.console_profile.as_str(), "series-s" | "series-x") {
                         cfg.console_profile = "custom".to_owned();
                     }
-                    let _ = self.core.save_and_sync_overlay(cfg);
+                    if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                        self.show_toast(app, &format!("Could not save config: {e}"), None);
+                        return;
+                    }
                     self.sync_all(app);
                     self.show_toast(
                         app,
@@ -3509,7 +3490,10 @@ impl ControllerState {
                 Ok(saved) => {
                     let mut cfg = self.core.config();
                     presets::apply_preset(&mut cfg, &saved);
-                    let _ = self.core.save_and_sync_overlay(cfg);
+                    if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                        self.show_toast(app, &format!("Could not save config: {e}"), None);
+                        return;
+                    }
                     self.close_sheet(app);
                     self.sync_all(app);
                     self.show_toast(app, &format!("Imported & applied preset {}.", saved.name), None);
@@ -3759,7 +3743,10 @@ impl ControllerState {
                 if let Some(dir) = picked {
                     let mut cfg = self.core.config();
                     cfg.data_dir = dir.display().to_string();
-                    let _ = self.core.save_and_sync_overlay(cfg);
+                    if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                        self.show_toast(app, &format!("Could not save config: {e}"), None);
+                        return;
+                    }
                     self.sync_system(app);
                     if s.get_sheet() == SheetKind::StoragePaths {
                         self.sync_storage_paths_sheet(app);
@@ -3781,7 +3768,10 @@ impl ControllerState {
                 if let Some(dir) = picked {
                     let mut cfg = self.core.config();
                     cfg.cache_dir = dir.display().to_string();
-                    let _ = self.core.save_and_sync_overlay(cfg);
+                    if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                        self.show_toast(app, &format!("Could not save config: {e}"), None);
+                        return;
+                    }
                     self.sync_all(app);
                     if s.get_sheet() == SheetKind::StoragePaths {
                         self.sync_storage_paths_sheet(app);
@@ -3826,7 +3816,10 @@ impl ControllerState {
                 if let Some(dir) = picked {
                     let mut cfg = self.core.config();
                     cfg.runtime_path = dir.display().to_string();
-                    let _ = self.core.save_and_sync_overlay(cfg);
+                    if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                        self.show_toast(app, &format!("Could not save config: {e}"), None);
+                        return;
+                    }
                     self.sync_system(app);
                     if s.get_sheet() == SheetKind::StoragePaths {
                         self.sync_storage_paths_sheet(app);
@@ -3847,7 +3840,10 @@ impl ControllerState {
                 if let Some(bin) = picked {
                     let mut cfg = self.core.config();
                     cfg.wine_path = bin.display().to_string();
-                    let _ = self.core.save_and_sync_overlay(cfg);
+                    if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                        self.show_toast(app, &format!("Could not save config: {e}"), None);
+                        return;
+                    }
                     self.sync_system(app);
                     if s.get_sheet() == SheetKind::StoragePaths {
                         self.sync_storage_paths_sheet(app);
@@ -3867,7 +3863,10 @@ impl ControllerState {
                 } else {
                     "Added --verbose extra launch argument."
                 };
-                let _ = self.core.save_and_sync_overlay(cfg);
+                if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                    self.show_toast(app, &format!("Could not save config: {e}"), None);
+                    return;
+                }
                 self.sync_system(app);
                 self.show_toast(app, msg, None);
             }
@@ -3994,7 +3993,12 @@ impl ControllerState {
             },
             "ov.reset" => {
                 if let Some(title) = self.core.selected_title() {
-                    let _ = reset_title_override(&self.core.config_dir.join("titles"), &title.title_id);
+                    if let Err(e) =
+                        reset_title_override(&self.core.config_dir.join("titles"), &title.title_id)
+                    {
+                        self.show_toast(&app, &format!("Could not reset title overrides: {e}"), None);
+                        return;
+                    }
                     self.sync_title_overrides_sheet(&app);
                     self.show_toast(&app, "Reset title overrides.", None);
                 }
@@ -4007,7 +4011,10 @@ impl ControllerState {
                     CtrlEditOp::ResetProfile,
                 );
                 cfg.controller = res.settings;
-                let _ = self.core.save_and_sync_overlay(cfg);
+                if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                    self.show_toast(&app, &format!("Could not save config: {e}"), None);
+                    return;
+                }
                 self.sync_controllers_sheet(&app);
                 self.show_toast(&app, "Reset controller profile.", None);
             }
@@ -4020,7 +4027,10 @@ impl ControllerState {
                     KeyEditOp::ResetAll,
                 );
                 cfg.key_bindings = res.overrides;
-                let _ = self.core.save_and_sync_overlay(cfg);
+                if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                    self.show_toast(&app, &format!("Could not save config: {e}"), None);
+                    return;
+                }
                 self.sync_keyboard_sheet(&app);
                 self.show_toast(&app, "Reset all key bindings.", None);
             }
@@ -4029,7 +4039,10 @@ impl ControllerState {
                 cfg.runtime_path.clear();
                 cfg.wine_path.clear();
                 cfg.extra_args.clear();
-                let _ = self.core.save_and_sync_overlay(cfg);
+                if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                    self.show_toast(&app, &format!("Could not save config: {e}"), None);
+                    return;
+                }
                 self.sync_system(&app);
                 self.sync_storage_paths_sheet(&app);
                 self.show_toast(&app, "Cleared custom tool paths and extra args.", None);
@@ -4571,5 +4584,98 @@ mod tests {
         ctrl.inner.borrow_mut().close_sheet(&app);
         assert!(!s.get_report_attach());
         assert!(ctrl.inner.borrow().report_attach_armed_at.is_none());
+    }
+
+    #[test]
+    fn readonly_config_dir_shows_error_toast_and_no_success_toast_380() {
+        boxon_ui::overlay_host::install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let (app, _window) =
+            boxon_ui::overlay_host::headless_window(BoxonApp::new).expect("headless BoxonApp");
+        let ctrl = GuiController::attach_headless_for_test(&app, Arc::clone(&core), None);
+
+        // Force overlay.conf write failure cross-platform by creating a directory at its path.
+        let overlay_path = dir.path().join("overlay.conf");
+        let _ = std::fs::remove_file(&overlay_path);
+        std::fs::create_dir(&overlay_path).unwrap();
+
+        ctrl.inner.borrow_mut().handle_activate("dev.extra-args");
+        let s = app.global::<AppState>();
+        let toast = s.get_toast_message().to_string();
+        assert!(
+            toast.contains("Could not save config"),
+            "overlay.conf write failure must show an error toast, got: {toast}"
+        );
+        assert!(
+            !toast.contains("Added --verbose") && !toast.contains("Cleared extra"),
+            "must not show a success toast when config save fails: {toast}"
+        );
+
+        std::fs::remove_dir(&overlay_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let orig = std::fs::metadata(dir.path()).unwrap().permissions();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+            ctrl.inner.borrow_mut().handle_activate("dev.extra-args");
+            let ro_toast = s.get_toast_message().to_string();
+            std::fs::set_permissions(dir.path(), orig).unwrap();
+            assert!(
+                ro_toast.contains("Could not save config"),
+                "read-only config dir must show an error toast, got: {ro_toast}"
+            );
+            assert!(
+                !ro_toast.contains("Added --verbose") && !ro_toast.contains("Cleared extra"),
+                "must not show a success toast on read-only config dir: {ro_toast}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_config_edit_survives_measured_auto_tune_380() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+
+        // Simulate a user editing System / Paths / Audio settings while Auto-Tune is probing.
+        let mut concurrent = core.config();
+        concurrent.auto_check_updates = false;
+        concurrent.shell_mode = "leanback".to_owned();
+        concurrent.library_root = "/tmp/concurrent-library".to_owned();
+        concurrent.extra_args = vec!["--verbose".to_owned()];
+        core.save_and_sync_overlay(concurrent).unwrap();
+
+        let prof = gpu::probe_system_profile(&core.hardware.lock().unwrap(), None);
+        let probe = MeasuredGpuProbe {
+            measured: true,
+            compute_gflops: 12_000.0,
+            bandwidth_gbps: 420.0,
+            ..MeasuredGpuProbe::default()
+        };
+        let (report, _, preset) = core
+            .finalize_measured_auto_tune(&prof, probe, TuneGoal::Smoothness60)
+            .expect("finalize_measured_auto_tune succeeds");
+
+        let after = core.config();
+        assert_eq!(after.active_preset_id, preset.id);
+        assert_eq!(after.render_scale, report.config.render_scale);
+        assert!(
+            !after.auto_check_updates,
+            "concurrent auto_check_updates edit must survive Auto-Tune"
+        );
+        assert_eq!(
+            after.shell_mode, "leanback",
+            "concurrent shell_mode edit must survive Auto-Tune"
+        );
+        assert_eq!(
+            after.library_root, "/tmp/concurrent-library",
+            "concurrent library_root edit must survive Auto-Tune"
+        );
+        assert_eq!(
+            after.extra_args,
+            vec!["--verbose".to_owned()],
+            "concurrent extra_args edit must survive Auto-Tune"
+        );
     }
 }
