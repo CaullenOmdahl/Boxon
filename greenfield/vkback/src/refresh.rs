@@ -73,9 +73,16 @@ impl VulkanBackend {
         if slots.is_empty() {
             return;
         }
+        // INVARIANT (#231): Avoid O(N^2) Vec::contains when a streaming burst evicts many slots.
+        let mut existing: Option<crate::fx::HashSet<u64>> = (slots.len() > 8 || self.desc.retry_slots.len() > 32)
+            .then(|| self.desc.retry_slots.iter().copied().collect());
         for index in slots {
             let Some(addr) = srvshadow::SrvShadowCache::slot_addr(&self.desc.view_heaps, index) else { continue };
-            if self.desc.retry_slots.contains(&addr) {
+            let dup = match existing.as_mut() {
+                Some(set) => !set.insert(addr),
+                None => self.desc.retry_slots.contains(&addr),
+            };
+            if dup {
                 continue;
             }
             self.desc.uncache.push(addr);

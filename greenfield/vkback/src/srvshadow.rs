@@ -1266,8 +1266,8 @@ impl SrvShadowCache {
         if ranges.is_empty() {
             return 0;
         }
-        // INVARIANT (#231): Fast-path under shared read lock so DirectStorage writes that do not
-        // overlap any mirrored or tracked page return immediately without taking the write lock.
+        // INVARIANT (#231): Fast-path under shared read lock: skip already-`cpu_hot` pages with
+        // no live entries, and advance contiguous `backing` spans without per-page `umem` lookups.
         let mut hits: Vec<(u64, Option<u64>)> = Vec::new();
         {
             let r = self.read();
@@ -1275,21 +1275,19 @@ impl SrvShadowCache {
                 return 0;
             }
             let check_backing = !r.backing_pages.is_empty();
-            for &(start, len) in ranges {
-                if len == 0 {
-                    continue;
-                }
+            for &(start, len) in ranges.iter().filter(|&&(_, l)| l != 0) {
+                let (mut span_end, mut span_p, mut span_b) = (0u64, 0u64, 0u64);
                 for p in Self::pages(start, len) {
-                    let b_hit = if check_backing {
-                        backing(p).map(|(b, _)| b).filter(|b| r.backing_pages.contains_key(b))
-                    } else {
-                        None
-                    };
-                    if b_hit.is_some()
-                        || r.page_entries.contains_key(&p)
-                        || r.strikes.contains_key(&p)
-                        || r.cpu_hot.contains(&p)
-                    {
+                    let b_hit = check_backing.then(|| {
+                        if p >= span_end {
+                            span_end = backing(p).map_or(0, |(b, rem)| {
+                                (span_p, span_b) = (p, b);
+                                p.saturating_add(rem.max(PAGE) & !(PAGE - 1))
+                            });
+                        }
+                        (p < span_end).then(|| span_b.wrapping_add(p - span_p)).filter(|b| r.backing_pages.contains_key(b))
+                    }).flatten();
+                    if b_hit.is_some() || r.page_entries.contains_key(&p) || (!r.cpu_hot.contains(&p) && r.strikes.contains_key(&p)) {
                         hits.push((p, b_hit));
                     }
                 }
@@ -1955,5 +1953,41 @@ mod tests {
 
         // Overlapping range still evicts cleanly.
         assert_eq!(c.title_written(&[(base, 4)], |_| None), 1);
+    }
+
+    #[test]
+    fn title_written_skips_write_lock_for_cpu_hot_and_advances_contiguous_backing_spans_231() {
+        let c = cache(128);
+        let base = 0x7100_0000u64;
+        // Strike 1 evicts the mirror; strike 2 promotes the page to `cpu_hot`.
+        insert(&c, base, 0x1000, 1, &[0xaaa0_0000]);
+        let _ = drain_guards(&[base]);
+        assert_eq!(c.title_written(&[(base, PAGE)], |_| None), 1);
+        assert_eq!(c.title_written(&[(base, PAGE)], |_| None), 0);
+        assert!(c.read().cpu_hot.contains(&base));
+        let gen_after_hot = c.read().inv_gen;
+
+        // Subsequent writes to an already-`cpu_hot` page with no live entries must stay on the
+        // read lock (no write-lock deadlock while `_r` is held, and no `inv_gen` bump).
+        let _r = c.read();
+        assert_eq!(c.title_written(&[(base, PAGE)], |_| None), 0);
+        assert_eq!(c.read().inv_gen, gen_after_hot);
+        drop(_r);
+
+        // Multi-page contiguous backing span: `backing()` is called once for all 4 pages, and
+        // a mirror whose backing lives on the 3rd page of the span is still evicted.
+        let alias_va = 0x7200_0000u64;
+        let mirror_va = 0x7300_0000u64;
+        let backing_base = 0xbbb0_0000u64;
+        insert(&c, mirror_va, 0x1000, 2, &[backing_base + 2 * PAGE]);
+        let _ = drain_guards(&[mirror_va]);
+        let calls = std::cell::Cell::new(0usize);
+        let evicted = c.title_written(&[(alias_va, 4 * PAGE)], |a| {
+            calls.set(calls.get() + 1);
+            assert_eq!(a, alias_va, "contiguous 4-page span must query backing once at span start");
+            Some((backing_base, 4 * PAGE))
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(evicted, 1);
     }
 }
