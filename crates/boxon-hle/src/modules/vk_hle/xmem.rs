@@ -2162,6 +2162,11 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         boxon_gpu_vk::count_page_ops(1, (before - ops.len()) as u64);
         let _ = before;
     }
+    // INVARIANT (#231): collect single-page unmappings and flush `shown_mut()` +
+    // `title_memory_unmapping_batch` once per `change()` batch (before any OS unmap) rather than
+    // acquiring `GUARDS`, `VIEWS`, and `SHOWN` per 64 KiB page while holding `PHYSICAL`.
+    let mut unmapping_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut to_forget: Vec<(usize, usize, Slice)> = Vec::new();
     for op in &mut ops {
         let there = physical
             .views
@@ -2172,10 +2177,10 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         match there {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
-                    shown_mut().forget(op.at, size, &slice);
                     op.pool = slice.section.pool.is_some();
+                    to_forget.push((op.at, size, slice));
                 }
-                boxon_gpu_vk::title_memory_unmapping(op.at, PAGE);
+                unmapping_ranges.push((op.at, PAGE));
                 physical.holes.remove(&op.at);
                 (op.had, op.own) = (true, lean());
             }
@@ -2199,6 +2204,13 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             op.own = true;
         }
     }
+    if !to_forget.is_empty() {
+        let mut shown = shown_mut();
+        for (at, size, slice) in to_forget {
+            shown.forget(at, size, &slice);
+        }
+    }
+    boxon_gpu_vk::title_memory_unmapping_batch(&unmapping_ranges);
     let mut gpu_maps = Vec::new();
     let mut gpu_unmaps = Vec::new();
     let mut cpu_pool_maps = Vec::new();
@@ -2223,6 +2235,8 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     let mut pending_maps: Vec<Vec<Op>> = Vec::new();
     if !gpu_unmaps.is_empty() {
         gpu_unmaps.sort_by_key(|op| op.at);
+        let gpu_unmap_ranges: Vec<(usize, usize)> = gpu_unmaps.iter().map(|op| (op.at, PAGE)).collect();
+        boxon_gpu_vk::title_gpu_only_mapped_batch(&gpu_unmap_ranges, false);
         let mut iter = gpu_unmaps.into_iter().peekable();
         while let Some(first) = iter.next() {
             let run_start = first.at;
@@ -2231,9 +2245,6 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 run.push(iter.next().unwrap());
             }
             let run_len = run.len() * PAGE;
-            for op in &run {
-                boxon_gpu_vk::title_gpu_only_mapped(op.at, PAGE, false);
-            }
             super::viewspace::hidden(run_start, run_len);
             batch_ops.push(super::umem::gpu_only_unmap_op(run_start, run_len));
             for op in run {
@@ -2243,6 +2254,8 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     }
     if !gpu_maps.is_empty() {
         gpu_maps.sort_by_key(|op| op.at);
+        let gpu_had_ranges: Vec<(usize, usize)> = gpu_maps.iter().filter(|op| op.had).map(|op| (op.at, PAGE)).collect();
+        boxon_gpu_vk::title_gpu_only_mapped_batch(&gpu_had_ranges, false);
         let pool_off = |op: &Op| {
             let s = op.slice.as_ref().unwrap();
             s.section.pool.unwrap() + (s.index * PAGE) as u64
@@ -2260,7 +2273,6 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             let run_len = run.len() * PAGE;
             for op in &run {
                 if op.had {
-                    boxon_gpu_vk::title_gpu_only_mapped(op.at, PAGE, false);
                     super::viewspace::hidden(op.at, PAGE);
                 }
             }
@@ -2272,11 +2284,10 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     if !batch_ops.is_empty() {
         let kind = if pending_maps.is_empty() { Call::Unmap } else { Call::Map };
         let ok_batch = counted(kind, || super::umem::pool_gpu_only_batch(&batch_ops));
+        let mut gpu_on_ranges = Vec::new();
         for run in pending_maps {
             if ok_batch {
-                for op in &run {
-                    boxon_gpu_vk::title_gpu_only_mapped(op.at, PAGE, true);
-                }
+                gpu_on_ranges.extend(run.iter().map(|op| (op.at, PAGE)));
             } else if let Some(first) = run.first() {
                 tracing::warn!(address = format_args!("{:#x}", first.at), len = run.len() * PAGE, "pool pages not shown (GPU-only batched view)");
             }
@@ -2284,12 +2295,15 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 done.push((op, ok_batch));
             }
         }
+        boxon_gpu_vk::title_gpu_only_mapped_batch(&gpu_on_ranges, true);
     }
     let mut cpu_batch_ops = Vec::new();
     let mut pending_cpu_unmaps: Vec<Vec<Op>> = Vec::new();
     let mut pending_cpu_maps: Vec<Vec<Op>> = Vec::new();
     if !cpu_pool_unmaps.is_empty() {
         cpu_pool_unmaps.sort_by_key(|op| op.at);
+        let cpu_unmap_ranges: Vec<(usize, usize)> = cpu_pool_unmaps.iter().map(|op| (op.at, PAGE)).collect();
+        boxon_gpu_vk::title_umem_mapped_batch(&cpu_unmap_ranges, false);
         let mut iter = cpu_pool_unmaps.into_iter().peekable();
         while let Some(first) = iter.next() {
             let run_start = first.at;
@@ -2298,9 +2312,6 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 run.push(iter.next().unwrap());
             }
             let run_len = run.len() * PAGE;
-            for op in &run {
-                boxon_gpu_vk::title_umem_mapped(op.at, PAGE, false);
-            }
             super::viewspace::hidden(run_start, run_len);
             cpu_batch_ops.push(super::umem::pool_unmap_op(run_start, run_len));
             pending_cpu_unmaps.push(run);
@@ -2309,6 +2320,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     let in_proc = boxon_gpu_vk::unixgate::use_in_process();
     if !cpu_pool_maps.is_empty() {
         cpu_pool_maps.sort_by_key(|op| op.at);
+        let cpu_had_ranges: Vec<(usize, usize)> =
+            cpu_pool_maps.iter().filter(|op| op.had && op.pool).map(|op| (op.at, PAGE)).collect();
+        boxon_gpu_vk::title_umem_mapped_batch(&cpu_had_ranges, false);
         let mut prepared = Vec::with_capacity(cpu_pool_maps.len());
         for op in cpu_pool_maps {
             if op.had && !op.pool && !counted(Call::Unmap, || hide(op.at, PAGE, false)) {
@@ -2316,7 +2330,6 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 continue;
             }
             if op.had && op.pool {
-                boxon_gpu_vk::title_umem_mapped(op.at, PAGE, false);
                 super::viewspace::hidden(op.at, PAGE);
                 if !in_proc {
                     let mut old = 0;
@@ -2395,6 +2408,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 done.push((op, ok_batch && freed));
             }
         }
+        let mut cpu_on_ranges = Vec::new();
         for run in pending_cpu_maps {
             if !ok_batch {
                 if let Some(first) = run.first() {
@@ -2414,13 +2428,13 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             }
             for op in run {
                 if in_proc {
-                    boxon_gpu_vk::title_umem_mapped(op.at, PAGE, true);
+                    cpu_on_ranges.push((op.at, PAGE));
                     done.push((op, true));
                 } else {
                     let mut old = 0;
                     // SAFETY: the commit is in place and umem mapped the pool pages over it.
                     if unsafe { VirtualProtect(op.at as *const c_void, PAGE, PAGE_READWRITE, &mut old) } != 0 {
-                        boxon_gpu_vk::title_umem_mapped(op.at, PAGE, true);
+                        cpu_on_ranges.push((op.at, PAGE));
                         done.push((op, true));
                     } else {
                         super::umem::pool_hide(op.at, PAGE);
@@ -2431,33 +2445,41 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 }
             }
         }
+        boxon_gpu_vk::title_umem_mapped_batch(&cpu_on_ranges, true);
     }
     if !other.is_empty() {
         done.extend(pool::all(other));
     }
     let mut ok = true;
-    for (op, done) in done {
-        match op.slice {
-            Some(slice) if done => {
-                // As in `map`.
-                shown_mut().note(op.at, PAGE, &slice);
-                boxon_gpu_vk::title_memory_remapped(op.at, PAGE);
-                boxon_gpu_vk::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
-                physical.views.insert(op.at, (PAGE, slice));
-            }
-            None if op.had && done => {
-                physical.holes.insert(op.at, PAGE);
-            }
-            _ => {
-                // A page the host refused to show: its old page may be gone already (`Op::run`
-                // unmaps first), so the address can be left without one.
-                if !done && op.slice.is_some() {
-                    super::umem::remap_failed(op.at, PAGE);
+    let mut remapped_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut view_records: Vec<(usize, usize, usize, u64)> = Vec::new();
+    {
+        let mut shown = shown_mut();
+        for (op, done) in done {
+            match op.slice {
+                Some(slice) if done => {
+                    // As in `map`.
+                    shown.note(op.at, PAGE, &slice);
+                    remapped_ranges.push((op.at, PAGE));
+                    view_records.push((op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64));
+                    physical.views.insert(op.at, (PAGE, slice));
                 }
-                ok &= done;
+                None if op.had && done => {
+                    physical.holes.insert(op.at, PAGE);
+                }
+                _ => {
+                    // A page the host refused to show: its old page may be gone already (`Op::run`
+                    // unmaps first), so the address can be left without one.
+                    if !done && op.slice.is_some() {
+                        super::umem::remap_failed(op.at, PAGE);
+                    }
+                    ok &= done;
+                }
             }
         }
     }
+    boxon_gpu_vk::title_memory_remapped_batch(&remapped_ranges);
+    boxon_gpu_vk::title_memory_views_batch(&view_records);
     ok
 }
 
@@ -2601,15 +2623,22 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
                 super::umem::remap_failed(runs[0].0, fail_end - runs[0].0);
                 return false;
             }
-            for (at, len, slice) in runs {
-                slice.section.mark_committed(slice.index, len);
-                physical.holes.remove(&at);
-                boxon_gpu_vk::title_gpu_only_mapped(at, len, true);
-                shown_mut().note(at, len, &slice);
-                boxon_gpu_vk::title_memory_remapped(at, len);
-                boxon_gpu_vk::title_memory_view(at, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
-                physical.views.insert(at, (len, slice));
+            let mut gpu_ranges = Vec::with_capacity(runs.len());
+            let mut view_records = Vec::with_capacity(runs.len());
+            {
+                let mut shown = shown_mut();
+                for (at, len, slice) in runs {
+                    slice.section.mark_committed(slice.index, len);
+                    physical.holes.remove(&at);
+                    gpu_ranges.push((at, len));
+                    shown.note(at, len, &slice);
+                    view_records.push((at, len, slice.section.handle as usize, (slice.index * PAGE) as u64));
+                    physical.views.insert(at, (len, slice));
+                }
             }
+            boxon_gpu_vk::title_gpu_only_mapped_batch(&gpu_ranges, true);
+            boxon_gpu_vk::title_memory_remapped_batch(&gpu_ranges);
+            boxon_gpu_vk::title_memory_views_batch(&view_records);
             return true;
         }
         if none_gpu {
@@ -2662,6 +2691,8 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
                 super::umem::remap_failed(first_at, fail_end - first_at);
                 return false;
             }
+            let mut mapped_ranges = Vec::with_capacity(prepared.len());
+            let mut view_records = Vec::with_capacity(prepared.len());
             for (idx, (at, len, slice)) in prepared.iter().enumerate() {
                 if !in_proc {
                     let mut old = 0;
@@ -2673,18 +2704,36 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
                             // SAFETY: revert the commit back to a placeholder.
                             unsafe { VirtualFree(rat as *mut c_void, rlen, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
                         }
+                        if !mapped_ranges.is_empty() {
+                            {
+                                let mut shown = shown_mut();
+                                for (pat, plen, pslice) in &prepared[..idx] {
+                                    shown.note(*pat, *plen, pslice);
+                                }
+                            }
+                            boxon_gpu_vk::title_umem_mapped_batch(&mapped_ranges, true);
+                            boxon_gpu_vk::title_memory_remapped_batch(&mapped_ranges);
+                            boxon_gpu_vk::title_memory_views_batch(&view_records);
+                        }
                         super::umem::remap_failed(*at, fail_end - *at);
                         return false;
                     }
                 }
                 let _ = idx;
                 slice.section.mark_committed(slice.index, *len);
-                boxon_gpu_vk::title_umem_mapped(*at, *len, true);
-                shown_mut().note(*at, *len, slice);
-                boxon_gpu_vk::title_memory_remapped(*at, *len);
-                boxon_gpu_vk::title_memory_view(*at, *len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                mapped_ranges.push((*at, *len));
+                view_records.push((*at, *len, slice.section.handle as usize, (slice.index * PAGE) as u64));
                 physical.views.insert(*at, (*len, slice.clone()));
             }
+            {
+                let mut shown = shown_mut();
+                for (at, len, slice) in &prepared {
+                    shown.note(*at, *len, slice);
+                }
+            }
+            boxon_gpu_vk::title_umem_mapped_batch(&mapped_ranges, true);
+            boxon_gpu_vk::title_memory_remapped_batch(&mapped_ranges);
+            boxon_gpu_vk::title_memory_views_batch(&view_records);
             return true;
         }
     }
@@ -3046,17 +3095,20 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     let mut cpu_pool = Vec::new();
     let mut non_pool = Vec::new();
     let mut overhangs = Vec::new();
+    let mut unmapping_ranges = Vec::with_capacity(hit.len());
+    let mut to_forget = Vec::with_capacity(hit.len());
     for at in hit {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
-        shown_mut().forget(at, size, &slice);
         if at < base || at + size > end {
             boxon_gpu_vk::title_memory_splitting(at, size);
             overhangs.push((at, size, slice.clone()));
         }
-        boxon_gpu_vk::title_memory_unmapping(at, size);
-        if slice.section.pool.is_some() {
+        unmapping_ranges.push((at, size));
+        let is_pool = slice.section.pool.is_some();
+        to_forget.push((at, size, slice));
+        if is_pool {
             if gpu_only_space(at, size) {
                 gpu_pool.push((at, size));
             } else {
@@ -3066,6 +3118,13 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             non_pool.push((at, size));
         }
     }
+    {
+        let mut shown = shown_mut();
+        for (at, size, slice) in to_forget {
+            shown.forget(at, size, &slice);
+        }
+    }
+    boxon_gpu_vk::title_memory_unmapping_batch(&unmapping_ranges);
     let push_unmap = |ops: &mut Vec<super::umem::GpuPoolOp>, at: usize, size: usize| {
         let op = super::umem::pool_unmap_op(at, size);
         if let Some(last) = ops.last_mut()
@@ -3077,9 +3136,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         }
     };
     if !gpu_pool.is_empty() {
+        boxon_gpu_vk::title_gpu_only_mapped_batch(&gpu_pool, false);
         let mut ops = Vec::new();
         for &(at, size) in &gpu_pool {
-            boxon_gpu_vk::title_gpu_only_mapped(at, size, false);
             super::viewspace::hidden(at, size);
             push_unmap(&mut ops, at, size);
         }
@@ -3091,10 +3150,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         }
     }
     if !cpu_pool.is_empty() {
+        boxon_gpu_vk::title_umem_mapped_batch(&cpu_pool, false);
         let in_proc = boxon_gpu_vk::unixgate::use_in_process();
         let mut ops = Vec::new();
         for &(at, size) in &cpu_pool {
-            boxon_gpu_vk::title_umem_mapped(at, size, false);
             super::viewspace::hidden(at, size);
             push_unmap(&mut ops, at, size);
         }

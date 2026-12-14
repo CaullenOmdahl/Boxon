@@ -20,7 +20,7 @@
 //! ([`cover`]): a write through any of them faults, opens them all and takes
 //! clean and bit from all of them ([`open`]). A view mapped anew of a page
 //! that is guarded elsewhere has the others looked at again
-//! ([`views_mapped`]). What we write ourselves is told at one address and
+//! ([`views_mapped_pages`]). What we write ourselves is told at one address and
 //! counts at all ([`writing`], [`landed_beside`], [`wrote`]). Not so for a
 //! page shown in more than [`MANY_VIEWS`] places (what the title shows where
 //! it has nothing).
@@ -798,23 +798,27 @@ fn tally(what: usize, n: u64) {
 mod guards;
 pub use guards::{
     kernel_writing, lock_waits, title_memory_freed, title_memory_reading,
-    title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
+    title_memory_remapped, title_memory_remapped_batch, title_memory_remapping,
+    title_memory_splitting, title_memory_unmapping, title_memory_unmapping_batch,
     title_memory_written, writing,
 };
 #[cfg(any(feature = "vklive", test))]
-pub use guards::migrate_begin;
-pub(crate) use guards::{MANY_VIEWS, views_mapped};
+pub use migrate::migrate_begin;
+mod migrate;
+pub(crate) use guards::{MANY_VIEWS, page_is_protected, views_mapped_pages};
 use guards::{
     Guards, PageHash, came_back, guard, guards, lock_waited, open, protect_alias, title_memory_reading_now,
 };
 #[cfg(test)]
 use guards::{Flight, REST_IN_TEST, is_view, protect_unlocked, set_read_only};
 mod umemranges;
-pub use umemranges::{title_gpu_only_mapped, title_umem_mapped};
+pub use umemranges::{
+    title_gpu_only_mapped, title_gpu_only_mapped_batch, title_umem_mapped, title_umem_mapped_batch,
+};
 pub(crate) use umemranges::gpu_only_blocks;
 use umemranges::{umem_has, umem_overlaps};
 mod live;
-use live::{live_note, live_reopen};
+use live::{live_note, live_note_batch, live_reopen};
 #[cfg(feature = "vklive")]
 pub(crate) use live::{live_guard, live_take_written};
 
@@ -2238,5 +2242,55 @@ mod many_askers_tests {
             "migrate_begin/drop must not emit spurious live dirty notifications"
         );
         super::title_memory_unmapping(at, PAGE);
+    }
+
+    #[test]
+    fn batch_unmapping_remapped_and_views_preserve_guard_and_alias_coherence_231() {
+        // SAFETY: allocates two 2-page test sections and maps views for batched watch parity.
+        let (sec_a, sec_b, a1, a2, b1) = unsafe {
+            let sec_a =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (2 * PAGE) as u32, std::ptr::null());
+            let sec_b =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, PAGE as u32, std::ptr::null());
+            assert!(!sec_a.is_null() && !sec_b.is_null());
+            let a1 = MapViewOfFile(sec_a, FILE_MAP_WRITE, 0, 0, 2 * PAGE).Value as usize;
+            let a2 = MapViewOfFile(sec_a, FILE_MAP_WRITE, 0, 0, PAGE).Value as usize;
+            let b1 = MapViewOfFile(sec_b, FILE_MAP_WRITE, 0, 0, PAGE).Value as usize;
+            assert!(a1 != 0 && a2 != 0 && b1 != 0);
+            (sec_a as usize, sec_b as usize, a1, a2, b1)
+        };
+        // Register initial views `a1` (2 pages) and `b1` (1 page) via batch API, then guard them.
+        crate::sections::title_memory_views_batch(&[(a1, 2 * PAGE, sec_a, 0), (b1, PAGE, sec_b, 0)]);
+        assert!(super::guard(a1, a1 + 2 * PAGE).is_some());
+        assert!(super::guard(b1, b1 + PAGE).is_some());
+        assert!(super::guards().protected.contains(a1 / PAGE));
+        assert!(super::guards().protected.contains((a1 + PAGE) / PAGE));
+        assert!(super::guards().protected.contains(b1 / PAGE));
+
+        // Mapping alias `a2` of `sec_a@0` via `title_memory_views_batch` MUST unguard `a1`'s page 0
+        // while leaving `a1`'s page 1 and unrelated `b1` guarded.
+        crate::sections::title_memory_views_batch(&[(a2, PAGE, sec_a, 0)]);
+        assert!(!super::guards().protected.contains(a1 / PAGE), "aliased page 0 must be unguarded");
+        assert!(super::guards().protected.contains((a1 + PAGE) / PAGE), "non-aliased page 1 stays guarded");
+        assert!(super::guards().protected.contains(b1 / PAGE), "unrelated view stays guarded");
+
+        // Re-guard `a1` page 0, then verify `title_memory_remapped_batch` opens both non-contiguous ranges.
+        assert!(super::guard(a1, a1 + PAGE).is_some());
+        assert!(super::guards().protected.contains(a1 / PAGE));
+        super::title_memory_remapped_batch(&[(a1, PAGE), (b1, PAGE)]);
+        assert!(!super::guards().protected.contains(a1 / PAGE));
+        assert!(super::guards().protected.contains((a1 + PAGE) / PAGE));
+        assert!(!super::guards().protected.contains(b1 / PAGE));
+
+        // Verify `title_memory_unmapping_batch` clears remaining guarded blocks and records `changing`.
+        {
+            let _remapping = super::title_memory_remapping();
+            super::title_memory_unmapping_batch(&[(a1 + PAGE, PAGE), (a2, PAGE)]);
+            assert!(!super::guards().protected.contains((a1 + PAGE) / PAGE));
+            assert!(super::guards().left_alone((a1 + PAGE) / PAGE));
+            assert!(super::guards().left_alone(a2 / PAGE));
+        }
+        assert!(!super::guards().left_alone((a1 + PAGE) / PAGE));
+        super::title_memory_unmapping_batch(&[(a1, PAGE), (b1, PAGE)]);
     }
 }

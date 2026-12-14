@@ -78,28 +78,56 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
-    {
-        let mut v = views_mut();
-        v.views.insert(at, (len, section, offset));
-        for k in 0..len.div_ceil(K64) {
-            let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
-            shown.push(at + k * K64);
-            let twice = shown.len() == 2;
-            v.pages_twice += usize::from(twice);
-        }
-    }
-    // This view is writable from now on: a guard over the same bytes at
-    // another view must look at them again, and the pages are noted written
-    // there (`crate::watch`).
-    crate::watch::views_mapped(section, offset, len);
+    title_memory_views_batch(&[(at, len, section, offset)]);
 }
 
-/// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
-/// the views that touch it are forgotten (the runtime tells again those it
-/// maps anew).
-pub(crate) fn views_gone(at: usize, len: usize) {
-    let mut v = views_mut();
-    if v.views.is_empty() {
+/// Batched [`title_memory_view`]: registers every `(at, len, section, offset)` under one
+/// `VIEWS.write()` lock and unguards any aliased protected pages under one `GUARDS` lock (`#231`).
+///
+/// // INVARIANT (#231): `VIEWS.write()` MUST be dropped before acquiring `GUARDS` in
+/// // `watch::views_mapped_pages`, matching the single-view lock order (`VIEWS` -> drop -> `GUARDS`).
+/// // Every page whose alias list (`shown.len() <= MANY_VIEWS`) has at least one `PROTECTED`
+/// // block is collected so no aliased view remains clean while the new view is writable.
+pub fn title_memory_views_batch(views: &[(usize, usize, usize, u64)]) {
+    if views.is_empty() {
+        return;
+    }
+    let mut maybe_protected: Vec<usize> = Vec::new();
+    {
+        let mut v = views_mut();
+        for &(at, len, section, offset) in views {
+            v.views.insert(at, (len, section, offset));
+            for k in 0..len.div_ceil(K64) {
+                let page = at + k * K64;
+                let twice = {
+                    let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
+                    shown.push(page);
+                    if shown.len() <= crate::watch::MANY_VIEWS
+                        && shown.iter().any(|&p| crate::watch::page_is_protected(p))
+                    {
+                        maybe_protected.extend(shown.iter().copied());
+                    }
+                    shown.len() == 2
+                };
+                if twice {
+                    v.pages_twice += 1;
+                }
+            }
+        }
+    }
+    // Any new view is writable from now on: a guard over the same bytes at
+    // another view must look at them again, and the pages are noted written
+    // there (`crate::watch`).
+    if !maybe_protected.is_empty() {
+        maybe_protected.sort_unstable();
+        maybe_protected.dedup();
+        crate::watch::views_mapped_pages(&maybe_protected);
+    }
+}
+
+/// Removes all views touching `[at, at + len)` from `v`.
+fn remove_view_range(v: &mut Views, at: usize, len: usize) {
+    if len == 0 || v.views.is_empty() {
         return;
     }
     let end = at.saturating_add(len);
@@ -122,6 +150,21 @@ pub(crate) fn views_gone(at: usize, len: usize) {
                 v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
             }
         }
+    }
+}
+
+/// Batched [`remove_view_range`]: forgets views touching any `(at, len)` range under one
+/// `VIEWS.write()` lock (`#231`).
+pub(crate) fn views_gone_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut v = views_mut();
+    if v.views.is_empty() {
+        return;
+    }
+    for &(at, len) in ranges {
+        remove_view_range(&mut v, at, len);
     }
 }
 
@@ -163,39 +206,6 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
 }
 
-/// The title views that show any of the physical bytes `[offset, offset +
-/// len)` of `section`, as `(address, bytes)` ranges in address order; not
-/// those of a page shown in very many views (`MANY_VIEWS`).
-pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(usize, usize)> {
-    if len == 0 {
-        return Vec::new();
-    }
-    let v = views();
-    let end = offset.saturating_add(len as u64);
-    let mut pages: Vec<usize> = Vec::new();
-    let mut at = offset - offset % K64 as u64;
-    while at < end {
-        if let Some(shown) = v.pages.get(&(section, at))
-            && shown.len() <= crate::watch::MANY_VIEWS
-        {
-            pages.extend(shown.iter().copied());
-        }
-        match at.checked_add(K64 as u64) {
-            Some(next) => at = next,
-            None => break,
-        }
-    }
-    pages.sort_unstable();
-    pages.dedup();
-    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
-    for page in pages {
-        match runs.last_mut() {
-            Some((first, bytes)) if *first + *bytes == page => *bytes += K64,
-            _ => runs.push((page, K64)),
-        }
-    }
-    runs
-}
 
 
 
