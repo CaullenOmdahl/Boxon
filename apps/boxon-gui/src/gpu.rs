@@ -22,7 +22,93 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(target_os = "linux", test))]
+use crate::runner::check_x11_display;
 use crate::runner::{RuntimePaths, RuntimeProbe, missing_runtime_tools, query_gpu_report};
+
+/// Minimum recommended Linux `vm.max_map_count` for guard-page and sparse-memory workloads (#372).
+#[cfg(any(target_os = "linux", test))]
+pub const MIN_VM_MAX_MAP_COUNT: u64 = 524_288;
+
+/// One-click copyable fix command shown when Linux `vm.max_map_count` is below [`MIN_VM_MAX_MAP_COUNT`].
+pub const VM_MAX_MAP_COUNT_FIX_CMD: &str = "sudo sysctl -w vm.max_map_count=1048576";
+
+/// Parses `/proc/sys/vm/max_map_count` text into a `u64`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_vm_max_map_count(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok()
+}
+
+/// Evaluates a parsed Linux `vm.max_map_count` reading into a [`SetupHealthCheck`] (#372).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn vm_max_map_count_check_from_value(value: Option<u64>) -> Option<SetupHealthCheck> {
+    let v = value?;
+    if v >= MIN_VM_MAX_MAP_COUNT {
+        Some(SetupHealthCheck {
+            id: "vm_max_map_count".to_owned(),
+            label: "Linux virtual memory map limit".to_owned(),
+            ok: true,
+            why: format!("vm.max_map_count is {v} (meets >= {MIN_VM_MAX_MAP_COUNT})."),
+            steps: Vec::new(),
+        })
+    } else {
+        Some(SetupHealthCheck {
+            id: "vm_max_map_count".to_owned(),
+            label: "Linux virtual memory map limit".to_owned(),
+            ok: false,
+            why: format!(
+                "vm.max_map_count is {v} (recommended at least {MIN_VM_MAX_MAP_COUNT}). Titles can crash mid-load when virtual memory mappings run out. Run: {VM_MAX_MAP_COUNT_FIX_CMD}"
+            ),
+            steps: vec![
+                format!("Run `{VM_MAX_MAP_COUNT_FIX_CMD}` in a terminal to raise the limit immediately."),
+                "To make it permanent across reboots, add `vm.max_map_count = 1048576` to `/etc/sysctl.d/99-boxon.conf` and run `sudo sysctl --system`."
+                    .to_owned(),
+            ],
+        })
+    }
+}
+
+/// Evaluates whether an X11/XWayland `DISPLAY` is exported on Linux before launching Wine/Proton (#372).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn x11_display_check_from_env(
+    display: Option<&str>,
+    has_wine_runner: bool,
+) -> Option<SetupHealthCheck> {
+    if !has_wine_runner {
+        return None;
+    }
+    match check_x11_display(display) {
+        Ok(()) => Some(SetupHealthCheck {
+            id: "x11_display".to_owned(),
+            label: "X11 / XWayland display".to_owned(),
+            ok: true,
+            why: format!(
+                "X11 display `{}` is available for Wine/Proton presentation.",
+                display.unwrap_or_default().trim()
+            ),
+            steps: Vec::new(),
+        }),
+        Err(why) => Some(SetupHealthCheck {
+            id: "x11_display".to_owned(),
+            label: "X11 / XWayland display".to_owned(),
+            ok: false,
+            why,
+            steps: vec![
+                "On Wayland, enable XWayland in your compositor and launch Boxon from a session that exports `DISPLAY`."
+                    .to_owned(),
+                "Alternatively, log in to an X11 desktop session or launch inside Gamescope."
+                    .to_owned(),
+            ],
+        }),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_vm_max_map_count() -> Option<u64> {
+    std::fs::read_to_string("/proc/sys/vm/max_map_count")
+        .ok()
+        .and_then(|raw| parse_vm_max_map_count(&raw))
+}
 
 /// One graphics adapter reported to the launcher UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -271,6 +357,25 @@ pub fn detect_hardware(
             ],
         },
     });
+
+    #[cfg(target_os = "linux")]
+    {
+        // INVARIANT (#372): Surface Linux host preflight checks (X11/XWayland DISPLAY and
+        // vm.max_map_count) upfront in `HardwareReport::checks` so the launcher can show a
+        // plain-English banner before the user attempts a launch.
+        let has_wine_runner = runtime_res
+            .as_ref()
+            .ok()
+            .is_some_and(|rt| rt.runner_bin.is_some());
+        if let Some(check) =
+            x11_display_check_from_env(std::env::var("DISPLAY").ok().as_deref(), has_wine_runner)
+        {
+            checks.push(check);
+        }
+        if let Some(check) = vm_max_map_count_check_from_value(read_linux_vm_max_map_count()) {
+            checks.push(check);
+        }
+    }
 
     HardwareReport {
         gpus,
@@ -2731,10 +2836,15 @@ mod tests {
             None,
         );
         assert!(!report.gpus.is_empty());
-        assert_eq!(report.checks.len(), 4);
+        assert!(report.checks.len() >= 4);
+        assert!(report.checks.iter().any(|c| c.id == "graphics"));
         assert!(report.checks.iter().any(|c| c.id == "library" && c.ok));
         assert!(report.checks.iter().any(|c| c.id == "saves" && c.ok));
         assert!(report.checks.iter().any(|c| c.id == "runtime" && !c.ok));
+        #[cfg(target_os = "linux")]
+        if std::path::Path::new("/proc/sys/vm/max_map_count").is_file() {
+            assert!(report.checks.iter().any(|c| c.id == "vm_max_map_count"));
+        }
 
         let parsed = parse_gpu_json_minimal(
             r#"{"devices":[{"name":"AMD Radeon RX 6800","type":"Discrete","pci":"0000:0c:00.0","able":true}]}"#,
@@ -3213,5 +3323,36 @@ mod tests {
             assert_eq!(probe.compute_gflops, 0.0);
             assert_eq!(probe.bandwidth_gbps, 0.0);
         }
+    }
+
+    #[test]
+    fn linux_vm_max_map_count_parsing_and_threshold_372() {
+        assert_eq!(parse_vm_max_map_count("65530\n"), Some(65_530));
+        assert_eq!(parse_vm_max_map_count("  1048576  "), Some(1_048_576));
+        assert_eq!(parse_vm_max_map_count("not-a-number"), None);
+        assert!(vm_max_map_count_check_from_value(None).is_none());
+
+        let low = vm_max_map_count_check_from_value(Some(65_530)).expect("low check");
+        assert!(!low.ok);
+        assert!(low.why.contains("65530"));
+        assert!(low.why.contains(VM_MAX_MAP_COUNT_FIX_CMD));
+
+        let at_floor = vm_max_map_count_check_from_value(Some(MIN_VM_MAX_MAP_COUNT)).expect("floor");
+        assert!(at_floor.ok);
+
+        let high = vm_max_map_count_check_from_value(Some(1_048_576)).expect("high");
+        assert!(high.ok);
+    }
+
+    #[test]
+    fn linux_x11_display_preflight_check_372() {
+        assert!(x11_display_check_from_env(None, false).is_none());
+
+        let missing = x11_display_check_from_env(None, true).expect("missing display");
+        assert!(!missing.ok);
+        assert!(missing.why.contains("XWayland"));
+
+        let present = x11_display_check_from_env(Some(":0"), true).expect("present display");
+        assert!(present.ok);
     }
 }

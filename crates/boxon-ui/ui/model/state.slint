@@ -20,6 +20,15 @@ export global AppState {
     in property <bool> update-reprep: false;
     in property <bool> update-can-restart: true;
 
+    // Host preflight banner (Library, #372): surfaces unsupported GPU/driver, missing XWayland,
+    // or low Linux vm.max_map_count with a plain-English explanation and optional copyable fix.
+    in property <bool> preflight-visible: false;
+    in property <StatusTone> preflight-tone: StatusTone.none;
+    in property <string> preflight-tag;
+    in property <string> preflight-title;
+    in property <string> preflight-detail;
+    in property <string> preflight-copy-label;
+
     // Library hero plate
     in property <string> hero-title;
     in property <string> hero-preset;

@@ -13,6 +13,7 @@ import { FocusAnchor } from "../kit/focus_anchor.slint";
 import { UiRoute, SheetKind, ShaderState, LibraryTitle } from "../model/types.slint";
 import { AppState } from "../model/state.slint";
 import { Scroller } from "scroller.slint";
+import { PreflightBanner } from "preflight_banner.slint";
 import { UpdateBanner } from "update_banner.slint";
 
 component TitleTile inherits Rectangle {
@@ -100,6 +101,10 @@ export component LibraryView inherits Rectangle {
             padding-top: Scale.u * 4;
             padding-bottom: Scale.u * 4;
             spacing: Scale.seam;
+
+            if AppState.preflight-visible: PreflightBanner {
+                active: root.active;
+            }
 
             if AppState.update-visible: UpdateBanner {
                 active: root.active;
