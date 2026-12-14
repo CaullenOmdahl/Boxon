@@ -163,6 +163,16 @@ pub struct GuiController {
     _timer: Timer,
 }
 
+#[derive(Default)]
+struct PendingSync {
+    all: bool,
+    library: bool,
+    warm_progress: bool,
+    tune: bool,
+    system: bool,
+    updates_banner: bool,
+}
+
 struct ControllerState {
     core: Arc<AppCore>,
     app_weak: slint::Weak<BoxonApp>,
@@ -180,6 +190,8 @@ struct ControllerState {
     sysfs_devices: Vec<controllers::DeviceView>,
     headless_test_mode: bool,
     last_check_user_initiated: bool,
+    #[cfg(test)]
+    library_sync_count: std::cell::Cell<usize>,
     tx: Sender<UiMsg>,
     rx: Receiver<UiMsg>,
 }
@@ -268,6 +280,8 @@ impl GuiController {
             sysfs_devices,
             headless_test_mode,
             last_check_user_initiated: false,
+            #[cfg(test)]
+            library_sync_count: std::cell::Cell::new(0),
             tx,
             rx,
         }));
@@ -656,15 +670,40 @@ impl ControllerState {
 
     fn drain_messages(&mut self) {
         let msgs: Vec<UiMsg> = self.rx.try_iter().collect();
-        for msg in msgs {
-            self.handle_ui_msg(msg);
+        if msgs.is_empty() {
+            return;
         }
-    }
-
-    fn handle_ui_msg(&mut self, msg: UiMsg) {
         let Some(app) = self.app_weak.upgrade() else {
             return;
         };
+        // INVARIANT (#377): Collapse all queued background messages into dirty flags so each
+        // `sync_*` runs at most once per UI tick, and `WarmProgressChanged` updates only
+        // `hero-progress` instead of re-walking all library folders.
+        let mut sync = PendingSync::default();
+        for msg in msgs {
+            self.handle_ui_msg(msg, &app, &mut sync);
+        }
+        if sync.all {
+            self.sync_all(&app);
+        } else {
+            if sync.library {
+                self.sync_library(&app);
+            } else if sync.warm_progress {
+                self.sync_warm_progress(&app);
+            }
+            if sync.tune {
+                self.sync_tune(&app);
+            }
+            if sync.system {
+                self.sync_system(&app);
+            }
+            if sync.updates_banner {
+                self.sync_updates_banner(&app);
+            }
+        }
+    }
+
+    fn handle_ui_msg(&mut self, msg: UiMsg, app: &BoxonApp, sync: &mut PendingSync) {
         match msg {
             UiMsg::Session(SessionEvent::LaunchStatusChanged) => {
                 let status = self
@@ -678,11 +717,14 @@ impl ControllerState {
                 } else if !status.is_active() {
                     self.gamepad.set_suspended(false);
                 }
-                self.sync_library(&app);
-                self.sync_tune(&app);
+                if !matches!(status, LaunchStatus::Warming) {
+                    self.core.invalidate_shader_ready_cache();
+                }
+                sync.library = true;
+                sync.tune = true;
             }
             UiMsg::Session(SessionEvent::WarmProgressChanged) => {
-                self.sync_library(&app);
+                sync.warm_progress = true;
             }
             UiMsg::Session(SessionEvent::GameStarted) => {
                 self.gamepad.set_suspended(true);
@@ -700,7 +742,8 @@ impl ControllerState {
                     self.refresh_detected_devices();
                     let _ = app.show();
                 }
-                self.sync_all(&app);
+                self.core.invalidate_shader_ready_cache();
+                sync.all = true;
                 let auto_opened = report.as_ref().is_some_and(|r| r.auto_prompt);
                 if let Some(rep) = report
                     && rep.auto_prompt
@@ -711,7 +754,7 @@ impl ControllerState {
                         rep.kind.to_uppercase(),
                         rep.reason
                     )));
-                    self.open_sheet(&app, SheetKind::ReportProblem);
+                    self.open_sheet(app, SheetKind::ReportProblem);
                 }
                 let failed_err = if !auto_opened {
                     match *self
@@ -727,15 +770,16 @@ impl ControllerState {
                     None
                 };
                 if let Some(err) = failed_err {
-                    self.show_toast(&app, &format!("Launch failed: {err}"), None);
+                    self.show_toast(app, &format!("Launch failed: {err}"), None);
                 }
             }
             UiMsg::Session(SessionEvent::Notice { tone, message }) => {
                 let _ = tone;
-                self.show_toast(&app, &message, None);
+                self.show_toast(app, &message, None);
             }
             UiMsg::Session(SessionEvent::OverlayConfigChanged) => {
-                self.sync_all(&app);
+                self.core.invalidate_shader_ready_cache();
+                sync.all = true;
             }
             UiMsg::AutoTuneDone(res) => {
                 app.global::<AppState>().set_autotune_running(false);
@@ -756,9 +800,9 @@ impl ControllerState {
                         } else {
                             "capability-estimated".to_owned()
                         };
-                        self.sync_all(&app);
+                        sync.all = true;
                         self.show_toast(
-                            &app,
+                            app,
                             &format!(
                                 "Measured Auto-Tune ({measured_str}) saved {}: {:.0}% · {fps_note}.",
                                 preset.name,
@@ -768,7 +812,7 @@ impl ControllerState {
                         );
                     }
                     Err(e) => {
-                        self.show_toast(&app, &format!("Auto-Tune failed: {e}"), None);
+                        self.show_toast(app, &format!("Auto-Tune failed: {e}"), None);
                     }
                 }
             }
@@ -778,13 +822,13 @@ impl ControllerState {
             } => {
                 match result {
                     Ok(dto) => {
-                        self.sync_updates_banner(&app);
-                        self.sync_system(&app);
+                        sync.updates_banner = true;
+                        sync.system = true;
                         if user_initiated {
                             if dto.update_available && !dto.skipped {
                                 if dto.can_self_update {
                                     self.show_toast(
-                                        &app,
+                                        app,
                                         &format!(
                                             "Boxon {} is available — click Check now again or download in background.",
                                             dto.latest_version
@@ -793,7 +837,7 @@ impl ControllerState {
                                     );
                                 } else {
                                     self.show_toast(
-                                        &app,
+                                        app,
                                         dto.disabled_reason.as_deref().unwrap_or(
                                             "Update available; use your package manager.",
                                         ),
@@ -802,7 +846,7 @@ impl ControllerState {
                                 }
                             } else {
                                 self.show_toast(
-                                    &app,
+                                    app,
                                     &format!("Boxon v{CURRENT_VERSION} is up to date."),
                                     None,
                                 );
@@ -810,9 +854,9 @@ impl ControllerState {
                         }
                     }
                     Err(e) => {
-                        self.sync_system(&app);
+                        sync.system = true;
                         if user_initiated || self.last_check_user_initiated {
-                            self.show_toast(&app, &format!("Update check failed: {e}"), None);
+                            self.show_toast(app, &format!("Update check failed: {e}"), None);
                         }
                     }
                 }
@@ -823,14 +867,14 @@ impl ControllerState {
                     .update_status
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = (ev.message, StatusTone::Info);
-                self.sync_system(&app);
+                sync.system = true;
             }
             UiMsg::UpdateInstalled(res) => {
                 match res {
                     Ok(info) => {
-                        self.sync_updates_banner(&app);
-                        self.sync_system(&app);
-                        self.show_toast(&app, &info.message, None);
+                        sync.updates_banner = true;
+                        sync.system = true;
+                        self.show_toast(app, &info.message, None);
                     }
                     Err(e) => {
                         *self
@@ -839,8 +883,8 @@ impl ControllerState {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) =
                             (format!("Update failed: {e}"), StatusTone::Fault);
-                        self.sync_system(&app);
-                        self.show_toast(&app, &format!("Update install failed: {e}"), None);
+                        sync.system = true;
+                        self.show_toast(app, &format!("Update install failed: {e}"), None);
                     }
                 }
             }
@@ -919,7 +963,38 @@ impl ControllerState {
             .set_ui_nits((cfg.ui_nits as f32).clamp(80.0, 400.0));
     }
 
+    fn sync_warm_progress(&self, app: &BoxonApp) {
+        let launch = self
+            .core
+            .launch_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !matches!(launch, LaunchStatus::Warming) {
+            return;
+        }
+        let warm = self
+            .core
+            .warm_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot();
+        let frac = if warm.files_total == 1 && warm.shaders_total > 0 {
+            (warm.shaders_done as f32 / warm.shaders_total as f32).clamp(0.0, 1.0)
+        } else if warm.files_total > 0 {
+            (warm.files_done as f32 / warm.files_total as f32).clamp(0.0, 1.0)
+        } else {
+            0.05
+        };
+        let s = app.global::<AppState>();
+        s.set_hero_progress(frac);
+        s.set_hero_shader(ShaderState::Preparing);
+    }
+
     fn sync_library(&self, app: &BoxonApp) {
+        #[cfg(test)]
+        self.library_sync_count
+            .set(self.library_sync_count.get() + 1);
         let cfg = self.core.config();
         let report = self
             .core
@@ -4262,6 +4337,99 @@ mod tests {
         assert_ne!(
             (core.config().fps_title_native, core.config().fps_limit),
             before_fps
+        );
+    }
+
+    #[test]
+    fn warm_progress_burst_coalesces_and_stays_under_16ms_377() {
+        let _ = install_headless_platform();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        let lib_dir = tmp.path().join("library");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let mut entries = Vec::new();
+        for idx in 0..25 {
+            let root = lib_dir.join(format!("title-{idx:02}"));
+            std::fs::create_dir_all(&root).unwrap();
+            for f in 0..8 {
+                std::fs::write(root.join(format!("asset-{f}.bin")), b"x").unwrap();
+            }
+            entries.push(crate::library::TitleEntry {
+                title_id: format!("title-{idx:02}"),
+                display_name: format!("Sample Title {idx:02}"),
+                root_dir: root,
+                executable: None,
+                version: String::new(),
+                manifest_path: PathBuf::new(),
+                splash_image: None,
+                cover_image: None,
+                warnings: Vec::new(),
+            });
+        }
+
+        let core = Arc::new(AppCore::new_with_dirs(cfg_dir, true));
+        *core.report.lock().unwrap() = crate::library::DiscoveryReport {
+            entries,
+            skipped: Vec::new(),
+        };
+        *core.selected_title_id.lock().unwrap() = Some("title-00".to_owned());
+        *core.launch_state.lock().unwrap() = LaunchStatus::Warming;
+        {
+            let mut wp = core.warm_progress.lock().unwrap();
+            wp.files_total = 1;
+            wp.shaders_total = 1000;
+            wp.shaders_done = 625;
+        }
+
+        let (app, _window) =
+            boxon_ui::overlay_host::headless_window(BoxonApp::new).expect("headless BoxonApp");
+        let ctrl = GuiController::attach_headless_for_test(&app, Arc::clone(&core), None);
+
+        // Reset counter after initial attach sync, then burst 1,000 WarmProgressChanged events.
+        ctrl.inner.borrow().library_sync_count.set(0);
+        {
+            let tx = ctrl.inner.borrow().tx.clone();
+            for _ in 0..1000 {
+                tx.send(UiMsg::Session(SessionEvent::WarmProgressChanged))
+                    .unwrap();
+            }
+        }
+        let t0 = Instant::now();
+        ctrl.inner.borrow_mut().drain_messages();
+        let elapsed = t0.elapsed();
+
+        assert_eq!(
+            ctrl.inner.borrow().library_sync_count.get(),
+            0,
+            "WarmProgressChanged burst must update only hero-progress without calling sync_library"
+        );
+        let s = app.global::<AppState>();
+        assert_eq!(s.get_hero_shader(), ShaderState::Preparing);
+        assert!((s.get_hero_progress() - 0.625).abs() < 1e-4);
+        assert!(
+            elapsed < Duration::from_millis(16),
+            "draining 1,000 WarmProgressChanged messages took {elapsed:?}, expected < 16 ms"
+        );
+
+        // Mixed burst of 1,000 WarmProgressChanged + 10 LaunchStatusChanged causes at most 1 sync_library.
+        ctrl.inner.borrow().library_sync_count.set(0);
+        {
+            let tx = ctrl.inner.borrow().tx.clone();
+            for _ in 0..10 {
+                tx.send(UiMsg::Session(SessionEvent::LaunchStatusChanged))
+                    .unwrap();
+            }
+            for _ in 0..1000 {
+                tx.send(UiMsg::Session(SessionEvent::WarmProgressChanged))
+                    .unwrap();
+            }
+        }
+        ctrl.inner.borrow_mut().drain_messages();
+        assert_eq!(
+            ctrl.inner.borrow().library_sync_count.get(),
+            1,
+            "coalesced drain must run sync_library at most once per tick"
         );
     }
 }

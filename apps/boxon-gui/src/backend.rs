@@ -14,6 +14,7 @@
 //! Mutexes are held strictly across short in-memory updates — never across filesystem walks, Vulkan
 //! probes, HTTP I/O, or subprocess waits.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,6 +79,22 @@ pub fn block_on_http<F: Future>(fut: F) -> Result<F::Output, String> {
     Ok(rt.block_on(fut))
 }
 
+/// Cache key for [`AppCore::is_title_shader_ready`] preserving Rule 10 `WarmStamp` parity (#377).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShaderReadyCacheKey {
+    root_dir: PathBuf,
+    runtime_path: String,
+    wine_path: String,
+    launch_mode: String,
+    backend: String,
+    aniso: String,
+    rt_enabled: bool,
+    gpu_selector: String,
+    cache_dir: String,
+    stamp_mtime_secs: Option<u64>,
+    stamp_len: Option<u64>,
+}
+
 /// Shared application core owned by the Slint launcher controller (`ui_controller.rs`).
 pub struct AppCore {
     pub config_dir: PathBuf,
@@ -100,6 +117,8 @@ pub struct AppCore {
     /// `warm_title` cannot race with runtime binary replacement (`#326`).
     pub updating: Arc<AtomicBool>,
     pub selected_title_id: Mutex<Option<String>>,
+    /// Per-title shader readiness cache keyed by Rule 10 `WarmStamp` inputs + stamp metadata (#377).
+    shader_ready_cache: Mutex<HashMap<String, (ShaderReadyCacheKey, bool)>>,
 }
 
 impl AppCore {
@@ -159,6 +178,7 @@ impl AppCore {
             session_logs: Arc::new(Mutex::new(Vec::new())),
             updating: Arc::new(AtomicBool::new(false)),
             selected_title_id: Mutex::new(first_id),
+            shader_ready_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -186,7 +206,16 @@ impl AppCore {
         save_global_config(&config_path, &cfg).map_err(|e| e.to_string())?;
         let _ = write_overlay_conf(&self.config_dir, &cfg);
         *self.global_cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
+        self.invalidate_shader_ready_cache();
         Ok(cfg)
+    }
+
+    /// Clears cached per-title shader readiness results so the next query recomputes `WarmStamp`.
+    pub fn invalidate_shader_ready_cache(&self) {
+        self.shader_ready_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn find_title(&self, title_id: &str) -> Option<TitleEntry> {
@@ -217,6 +246,37 @@ impl AppCore {
         let cfg = self.config();
         let ov = load_title_override(&self.config_dir.join("titles"), &title.title_id).ok();
         let eff = EffectiveConfig::resolve(&cfg, ov.as_ref());
+        let overlay_cfg = effective_overlay_config(&cfg, &eff);
+        let stamp_path = warm_stamp_path(&self.config_dir, &title.title_id, overlay_cfg.rt_enabled);
+        let stamp_meta = std::fs::metadata(&stamp_path).ok();
+        let key = ShaderReadyCacheKey {
+            root_dir: title.root_dir.clone(),
+            runtime_path: cfg.runtime_path.clone(),
+            wine_path: cfg.wine_path.clone(),
+            launch_mode: eff.launch_mode.clone(),
+            backend: eff.backend.clone(),
+            aniso: overlay_cfg.aniso.clone(),
+            rt_enabled: overlay_cfg.rt_enabled,
+            gpu_selector: cfg.gpu_selector.clone(),
+            cache_dir: eff.cache_dir.clone(),
+            stamp_mtime_secs: stamp_meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()),
+            stamp_len: stamp_meta.as_ref().map(std::fs::Metadata::len),
+        };
+        // INVARIANT (#377): Reuse cached shader readiness when all Rule 10 WarmStamp inputs
+        // and the stamp file's metadata are unchanged, avoiding depth-4 directory walks on the UI thread.
+        if let Some((cached_key, ready)) = self
+            .shader_ready_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&title.title_id)
+            && *cached_key == key
+        {
+            return *ready;
+        }
         let rt_override =
             (!cfg.runtime_path.is_empty()).then(|| Path::new(cfg.runtime_path.as_str()));
         let wine_override = (!cfg.wine_path.is_empty()).then(|| Path::new(cfg.wine_path.as_str()));
@@ -227,7 +287,6 @@ impl AppCore {
         )
         .ok()
         .and_then(|r| r.vk_store_bin);
-        let overlay_cfg = effective_overlay_config(&cfg, &eff);
         let scan_dir = resolve_shader_scan_dir(&title.root_dir);
         let stamp = compute_warm_stamp(
             &scan_dir,
@@ -240,7 +299,12 @@ impl AppCore {
             &eff.cache_dir,
             &[],
         );
-        is_warm_stamp_current(&self.config_dir, &title.title_id, &stamp)
+        let ready = is_warm_stamp_current(&self.config_dir, &title.title_id, &stamp);
+        self.shader_ready_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(title.title_id.clone(), (key, ready));
+        ready
     }
 
     pub fn snapshot_for_telemetry(&self) -> CaptureSnapshot {
@@ -287,6 +351,7 @@ impl AppCore {
             }
         }
         *self.report.lock().unwrap_or_else(|e| e.into_inner()) = report.clone();
+        self.invalidate_shader_ready_cache();
         Ok(report)
     }
 
@@ -369,6 +434,7 @@ impl AppCore {
         let path_str = resolved.display().to_string();
         let (files, bytes) = clear_shader_cache_dir(&resolved)?;
         clear_all_warm_stamps(&self.config_dir);
+        self.invalidate_shader_ready_cache();
         Ok((files, bytes, path_str))
     }
 
@@ -1939,5 +2005,62 @@ mod tests {
             "{}",
             default.display()
         );
+    }
+
+    #[test]
+    fn shader_ready_cache_respects_rule10_inputs_and_invalidation_377() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        let title_dir = tmp.path().join("title-a");
+        std::fs::create_dir_all(&title_dir).unwrap();
+        std::fs::write(title_dir.join("data.bin"), b"payload").unwrap();
+
+        let core = AppCore::new_with_dirs(cfg_dir.clone(), true);
+        let title = TitleEntry {
+            title_id: "title-a".to_owned(),
+            display_name: "Sample Title A".to_owned(),
+            root_dir: title_dir,
+            executable: None,
+            version: String::new(),
+            manifest_path: PathBuf::new(),
+            splash_image: None,
+            cover_image: None,
+            warnings: Vec::new(),
+        };
+
+        // Initially not ready, and cached under title_id.
+        assert!(!core.is_title_shader_ready(&title));
+        assert_eq!(core.shader_ready_cache.lock().unwrap().len(), 1);
+
+        // Save a matching stamp; stamp file metadata change must invalidate the cached `false`.
+        let cfg = core.config();
+        let eff = EffectiveConfig::resolve(&cfg, None);
+        let overlay_cfg = effective_overlay_config(&cfg, &eff);
+        let vk_store = RuntimeProbe::find_runtime_for_mode(None, None, false)
+            .ok()
+            .and_then(|r| r.vk_store_bin);
+        let stamp = compute_warm_stamp(
+            &resolve_shader_scan_dir(&title.root_dir),
+            vk_store.as_deref(),
+            &eff.backend,
+            &overlay_cfg.aniso,
+            overlay_cfg.rt_enabled,
+            false,
+            &cfg.gpu_selector,
+            &eff.cache_dir,
+            &[],
+        );
+        save_warm_stamp(&cfg_dir, &title.title_id, &stamp).unwrap();
+        assert!(core.is_title_shader_ready(&title));
+
+        // Changing a Rule 10 input (aniso) invalidates the cached `true`.
+        let mut next_cfg = cfg;
+        next_cfg.aniso = if next_cfg.aniso == "off" {
+            "16x".to_owned()
+        } else {
+            "off".to_owned()
+        };
+        core.save_and_sync_overlay(next_cfg).unwrap();
+        assert!(!core.is_title_shader_ready(&title));
     }
 }
