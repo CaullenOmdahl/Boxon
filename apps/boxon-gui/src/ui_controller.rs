@@ -1692,15 +1692,7 @@ impl ControllerState {
         for g in &hw.gpus {
             gpu_labels.push(g.name.clone());
         }
-        let gpu_idx = if cfg.gpu_selector.trim().is_empty() {
-            0
-        } else {
-            hw.gpus
-                .iter()
-                .position(|g| g.selector == cfg.gpu_selector || g.name == cfg.gpu_selector)
-                .map(|i| i + 1)
-                .unwrap_or(0)
-        };
+        let gpu_idx = gpu_selector_choice_index(&hw.gpus, &cfg.gpu_selector);
 
         for sec in &mut sections {
             let mut updated: Vec<SettingItem> = sec.items.iter().collect();
@@ -1900,15 +1892,6 @@ impl ControllerState {
                         set_sel(item, &["0 (Native)", "1", "2"], idx);
                     }
                     "dev.lod-dither" => item.checked = cfg.quad_sample_fades,
-                    "dev.raw-gpu" => {
-                        let idx = match cfg.gpu_selector.trim() {
-                            "0" => 1,
-                            "1" => 2,
-                            "2" => 3,
-                            _ => 0,
-                        };
-                        set_sel(item, &["Auto", "0", "1", "2"], idx);
-                    }
                     "dev.binary-path" => {
                         item.consequence = SharedString::from(if cfg.runtime_path.is_empty() {
                             "Using installed Boxon runtime".to_owned()
@@ -2600,15 +2583,17 @@ impl ControllerState {
         }
     }
 
+    // INVARIANT (#385): Use `rsplit_once('.')` when stripping the trailing action segment so
+    // save IDs and preset IDs containing dots (e.g. `slot.1.bak`) are never truncated.
     fn handle_secondary_x(&mut self, node_id: &str) {
         if let Some(rest) = node_id.strip_prefix("preset.")
-            && let Some((pid, _)) = rest.split_once('.')
+            && let Some((pid, _)) = rest.rsplit_once('.')
         {
             self.handle_activate(&format!("preset.{pid}.export"));
             return;
         }
         if let Some(rest) = node_id.strip_prefix("saves.save.")
-            && let Some((sid, _)) = rest.split_once('.')
+            && let Some((sid, _)) = rest.rsplit_once('.')
         {
             self.handle_activate(&format!("saves.save.{sid}.secondary"));
         }
@@ -2619,7 +2604,7 @@ impl ControllerState {
             return;
         };
         if let Some(rest) = node_id.strip_prefix("preset.")
-            && let Some((pid, _)) = rest.split_once('.')
+            && let Some((pid, _)) = rest.rsplit_once('.')
             && pid != "modified"
         {
             let target = format!("preset.{pid}.delete");
@@ -2814,10 +2799,7 @@ impl ControllerState {
                     .clone();
                 let mut choices = vec![String::new()];
                 choices.extend(hw.gpus.iter().map(|g| g.selector.clone()));
-                let cur = choices
-                    .iter()
-                    .position(|c| *c == cfg.gpu_selector)
-                    .unwrap_or(0);
+                let cur = gpu_selector_choice_index(&hw.gpus, &cfg.gpu_selector);
                 let next = wrap_step(cur, choices.len(), delta);
                 cfg.gpu_selector = choices[next].clone();
                 refresh_hw = true;
@@ -2904,16 +2886,6 @@ impl ControllerState {
             "dev.lod-dither" => {
                 cfg.quad_sample_fades = !cfg.quad_sample_fades;
                 customizes_locked = true;
-            }
-            "dev.raw-gpu" => {
-                let choices = ["", "0", "1", "2"];
-                let cur = choices
-                    .iter()
-                    .position(|c| *c == cfg.gpu_selector.trim())
-                    .unwrap_or(0);
-                let next = wrap_step(cur, choices.len(), delta);
-                cfg.gpu_selector = choices[next].to_owned();
-                refresh_hw = true;
             }
             _ => return false,
         }
@@ -3506,13 +3478,13 @@ impl ControllerState {
                 }
                 let core = Arc::clone(&self.core);
                 let tx = self.tx.clone();
-                std::thread::Builder::new()
+                let spawn_res = std::thread::Builder::new()
                     .name("boxon-autotune".to_owned())
                     .spawn(move || {
                         let res = core.run_measured_auto_tune(goal, None);
                         let _ = tx.send(UiMsg::AutoTuneDone(Box::new(res)));
-                    })
-                    .ok();
+                    });
+                self.finish_autotune_spawn(app, spawn_res);
             }
             "apply" => {
                 let sug = self
@@ -4530,11 +4502,40 @@ impl ControllerState {
         }
     }
 
+    // INVARIANT (#385): Never drop thread-spawn errors with `.ok()`; reset running flags and
+    // surface a toast so Auto-Tune and update actions cannot get stuck in an in-progress state.
+    fn finish_autotune_spawn<T>(&mut self, app: &BoxonApp, res: std::io::Result<T>) {
+        if let Err(e) = res {
+            app.global::<AppState>().set_autotune_running(false);
+            self.show_toast(app, &format!("Could not start Auto-Tune: {e}"), None);
+        }
+    }
+
+    fn finish_update_check_spawn<T>(
+        &mut self,
+        user_initiated: bool,
+        res: std::io::Result<T>,
+    ) {
+        if let Err(e) = res
+            && user_initiated
+            && let Some(app) = self.app_weak.upgrade()
+        {
+            self.show_toast(&app, &format!("Could not start update check: {e}"), None);
+        }
+    }
+
+    fn finish_update_install_spawn<T>(&mut self, app: &BoxonApp, res: std::io::Result<T>) {
+        match res {
+            Ok(_) => self.show_toast(app, "Downloading verified release…", None),
+            Err(e) => self.show_toast(app, &format!("Could not start update download: {e}"), None),
+        }
+    }
+
     fn spawn_update_check(&mut self, force: bool, user_initiated: bool) {
         self.last_check_user_initiated = user_initiated;
         let core = Arc::clone(&self.core);
         let tx = self.tx.clone();
-        std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("boxon-update-check".to_owned())
             .spawn(move || {
                 let result = core.check_updates_sync(force);
@@ -4542,8 +4543,8 @@ impl ControllerState {
                     result,
                     user_initiated,
                 });
-            })
-            .ok();
+            });
+        self.finish_update_check_spawn(user_initiated, spawn_res);
     }
 
     fn spawn_update_install(&mut self, app: &BoxonApp) {
@@ -4553,8 +4554,7 @@ impl ControllerState {
         }
         let core = Arc::clone(&self.core);
         let tx = self.tx.clone();
-        self.show_toast(app, "Downloading verified release…", None);
-        std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("boxon-update-install".to_owned())
             .spawn(move || {
                 let progress_tx = tx.clone();
@@ -4562,8 +4562,8 @@ impl ControllerState {
                     let _ = progress_tx.send(UiMsg::UpdateProgress(ev));
                 });
                 let _ = tx.send(UiMsg::UpdateInstalled(result));
-            })
-            .ok();
+            });
+        self.finish_update_install_spawn(app, spawn_res);
     }
 }
 
@@ -4633,6 +4633,29 @@ fn copy_with_persistent_clipboard<C, E>(
     set_text(&mut cb, text)?;
     *slot = Some(cb);
     Ok(())
+}
+
+/// Maps `cfg.gpu_selector` to the 0-based choice index for `system.graphics-card`
+/// (`0` = Automatic, `1..=gpus.len()` = detected adapter), accepting adapter selector,
+/// adapter name, or a legacy numeric index (`"0"`, `"1"`, ...) from the removed `dev.raw-gpu`
+/// control (#385).
+fn gpu_selector_choice_index(gpus: &[crate::gpu::DetectedGpu], selector: &str) -> usize {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    if let Some(pos) = gpus
+        .iter()
+        .position(|g| g.selector.eq_ignore_ascii_case(trimmed) || g.name.eq_ignore_ascii_case(trimmed))
+    {
+        return pos + 1;
+    }
+    if let Ok(idx) = trimmed.parse::<usize>()
+        && idx < gpus.len()
+    {
+        return idx + 1;
+    }
+    0
 }
 
 #[cfg(test)]
@@ -5277,7 +5300,7 @@ mod tests {
         let prev_gen = ctrl.inner.borrow().hw_refresh_gen;
         ctrl.inner
             .borrow_mut()
-            .step_system_or_dev(&app, "dev.raw-gpu", 1);
+            .step_system_or_dev(&app, "system.graphics-card", 1);
         assert_eq!(ctrl.inner.borrow().hw_refresh_gen, prev_gen);
     }
 
@@ -5430,5 +5453,140 @@ mod tests {
         .unwrap();
         assert_eq!(created, 2);
         assert_eq!(slot.as_ref().map(|c| (c.id, c.last_text.as_str())), Some((2, "diag-3")));
+    }
+
+    #[test]
+    fn secondary_x_exports_save_id_containing_dots_385() {
+        boxon_ui::overlay_host::install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        boxon_hle::modules::xgamesave::import_container_blob(
+            &data_dir,
+            "title.v1.slot",
+            "Slot 1",
+            "data",
+            b"save-payload",
+        )
+        .unwrap();
+
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let mut cfg = core.config();
+        cfg.data_dir = data_dir.display().to_string();
+        core.save_and_sync_overlay(cfg).unwrap();
+
+        let app = BoxonApp::new().unwrap();
+        let ctrl = GuiController::attach_headless_for_test(
+            &app,
+            Arc::clone(&core),
+            Some(Shell::Desktop),
+        );
+
+        // X shortcut on a save card whose ID contains dots must not truncate at the first dot.
+        ctrl.inner
+            .borrow_mut()
+            .handle_secondary_x("saves.save.slot:title.v1.slot.primary");
+        // Wait briefly for the async export worker to deliver its completion toast.
+        let mut exported = false;
+        for _ in 0..200 {
+            ctrl.inner.borrow_mut().drain_messages();
+            let msg = app.global::<AppState>().get_toast_message().to_string();
+            if msg.contains("Exported") {
+                exported = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            exported,
+            "X shortcut on dotted save id must export the full save id, got toast: {}",
+            app.global::<AppState>().get_toast_message()
+        );
+    }
+
+    #[test]
+    fn gpu_selector_single_control_resolves_legacy_numeric_index_385() {
+        let gpus = vec![
+            crate::gpu::DetectedGpu {
+                selector: "0000:01:00.0".to_owned(),
+                name: "Integrated GPU".to_owned(),
+                kind: "Integrated".to_owned(),
+                usable: true,
+                detail: String::new(),
+                vrs: None,
+                vram_mb: Some(2048),
+            },
+            crate::gpu::DetectedGpu {
+                selector: "0000:0c:00.0".to_owned(),
+                name: "Discrete GPU".to_owned(),
+                kind: "Discrete".to_owned(),
+                usable: true,
+                detail: String::new(),
+                vrs: None,
+                vram_mb: Some(16384),
+            },
+        ];
+        assert_eq!(gpu_selector_choice_index(&gpus, ""), 0);
+        assert_eq!(gpu_selector_choice_index(&gpus, "0000:0c:00.0"), 2);
+        assert_eq!(gpu_selector_choice_index(&gpus, "1"), 2);
+        assert_eq!(
+            crate::gpu::resolve_selected_gpu(&gpus, Some("1")).as_deref(),
+            Some("0000:0c:00.0")
+        );
+    }
+
+    #[test]
+    fn failed_background_spawns_reset_running_flag_and_show_toast_385() {
+        boxon_ui::overlay_host::install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().unwrap();
+        let ctrl = GuiController::attach_headless_for_test(
+            &app,
+            Arc::clone(&core),
+            Some(Shell::Desktop),
+        );
+
+        let s = app.global::<AppState>();
+        s.set_autotune_running(true);
+        let err = std::io::Error::new(std::io::ErrorKind::WouldBlock, "thread limit reached");
+        ctrl.inner
+            .borrow_mut()
+            .finish_autotune_spawn::<()>(&app, Err(err));
+        assert!(
+            !s.get_autotune_running(),
+            "failed Auto-Tune thread spawn must reset autotune_running"
+        );
+        assert!(
+            s.get_toast_message()
+                .as_str()
+                .contains("Could not start Auto-Tune"),
+            "failed Auto-Tune spawn must show an error toast, got: {}",
+            s.get_toast_message()
+        );
+
+        let err2 = std::io::Error::new(std::io::ErrorKind::WouldBlock, "thread limit reached");
+        ctrl.inner
+            .borrow_mut()
+            .finish_update_check_spawn::<()>(true, Err(err2));
+        assert!(
+            s.get_toast_message()
+                .as_str()
+                .contains("Could not start update check"),
+            "failed update-check spawn must show an error toast, got: {}",
+            s.get_toast_message()
+        );
+
+        let err3 = std::io::Error::new(std::io::ErrorKind::WouldBlock, "thread limit reached");
+        ctrl.inner
+            .borrow_mut()
+            .finish_update_install_spawn::<()>(&app, Err(err3));
+        assert!(
+            s.get_toast_message()
+                .as_str()
+                .contains("Could not start update download"),
+            "failed update-install spawn must show an error toast, got: {}",
+            s.get_toast_message()
+        );
     }
 }

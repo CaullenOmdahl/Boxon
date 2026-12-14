@@ -135,6 +135,9 @@ export component SettingRow inherits Rectangle {
                 }
 
                 if root.kind == SettingKind.hold: HoldButton {
+                    // INVARIANT (#385): Forward `root.node-id` with `active: false` so the row
+                    // stays the sole FocusAnchor while `HoldButton` mirrors `Focus.hold-progress`.
+                    node-id: root.node-id;
                     label: root.action-label;
                     disabled: root.disabled;
                     active: false;

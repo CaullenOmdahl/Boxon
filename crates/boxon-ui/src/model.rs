@@ -603,13 +603,8 @@ fn developer_items() -> Vec<SettingItem> {
             "Cross-fades between levels of detail.",
             true,
         ),
-        selector(
-            "dev.raw-gpu",
-            "Raw GPU",
-            "Index of the Vulkan device passed straight through.",
-            &["Auto", "0", "1", "2"],
-            0,
-        ),
+        // INVARIANT (#385): `system.graphics-card` is the sole GPU selector control (Rule 14);
+        // do not re-add a duplicate `dev.raw-gpu` row writing a conflicting format to `gpu_selector`.
         button(
             "dev.binary-path",
             "Custom binary",

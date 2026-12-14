@@ -747,7 +747,6 @@ mod tests {
             "dev.frame-trace",
             "dev.copy-diagnostics",
             "dev.streaming-pool",
-            "dev.raw-gpu",
             "dev.extra-args",
         ] {
             assert!(dev_ids.iter().any(|i| i == id), "developer row {id}");
@@ -1204,6 +1203,36 @@ mod tests {
             state.get_sheet(),
             SheetKind::Saves,
             "clicking Toast Undo must not hit the sheet scrim and close the sheet"
+        );
+    }
+
+    #[test]
+    fn setting_row_hold_forwards_node_id_and_selector_arrows_meet_hit_min_385() {
+        let setting_row = include_str!("../ui/kit/setting_row.slint");
+        assert!(
+            setting_row.contains("if root.kind == SettingKind.hold: HoldButton")
+                && setting_row.contains("node-id: root.node-id;"),
+            "SettingRow HoldButton must forward root.node-id so hold fill mirrors Focus.hold-progress"
+        );
+        let selector = include_str!("../ui/kit/selector.slint");
+        assert!(
+            !selector.contains("width: Scale.u * 6"),
+            "Selector arrow TouchAreas must not be narrower than Scale.hit-min"
+        );
+        assert!(
+            selector.matches("width: Scale.hit-min;").count() >= 2,
+            "Both Selector arrow TouchAreas must use Scale.hit-min"
+        );
+        let dev_ids: Vec<String> = model::system_sections(model::SystemOptions {
+            developer: true,
+            ..Default::default()
+        })
+        .into_iter()
+        .flat_map(|s| s.items.iter().map(|i| i.id.to_string()).collect::<Vec<_>>())
+        .collect();
+        assert!(
+            !dev_ids.iter().any(|id| id == "dev.raw-gpu"),
+            "duplicate dev.raw-gpu control must stay removed (#385)"
         );
     }
 }

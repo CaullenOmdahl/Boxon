@@ -18,8 +18,9 @@ export component Selector inherits Rectangle {
         alignment: space-between;
         spacing: Scale.u * 2;
 
+        // INVARIANT (#385): Arrow hit targets must meet or exceed `Scale.hit-min` (28 px Desktop).
         TouchArea {
-            width: Scale.u * 6;
+            width: Scale.hit-min;
             enabled: !root.disabled;
             clicked => { root.step(-1); }
             Text {
@@ -65,7 +66,7 @@ export component Selector inherits Rectangle {
         }
 
         TouchArea {
-            width: Scale.u * 6;
+            width: Scale.hit-min;
             enabled: !root.disabled;
             clicked => { root.step(1); }
             Text {
