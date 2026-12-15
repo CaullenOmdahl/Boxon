@@ -49,6 +49,30 @@ pub struct BindReport {
     pub missing: Vec<MissingImport>,
 }
 
+/// Returns the sorted, deduplicated list of missing Microsoft Visual C++ 2015–2022
+/// Redistributable DLLs among `missing` (`#527`).
+fn missing_vc_redist_dlls(missing: &[MissingImport]) -> Vec<String> {
+    let mut found: Vec<String> = missing
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.dll.to_ascii_lowercase().as_str(),
+                "vcruntime140.dll"
+                    | "vcruntime140_1.dll"
+                    | "msvcp140.dll"
+                    | "msvcp140_1.dll"
+                    | "msvcp140_2.dll"
+                    | "msvcp140_atomic_wait.dll"
+                    | "msvcp140_codecvt_ids.dll"
+            )
+        })
+        .map(|m| m.dll.to_ascii_lowercase())
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// Writes the prepared copy into `dir` and maps it with the Windows loader.
 ///
 /// `dir` receives derived target-binary data, so it must be outside the repository.
@@ -281,6 +305,19 @@ impl LoadedImage {
             missing = report.missing.len(),
             "imports bound"
         );
+        // INVARIANT (#527): Fail cleanly before entering title code when a title's VC++ 2015-2022
+        // Redistributable imports could not be resolved from System32 or the application directory,
+        // rather than letting the first `VCRUNTIME140.dll!memset` thunk abort with 0xC0000409.
+        let vc_missing = missing_vc_redist_dlls(&report.missing);
+        if !vc_missing.is_empty() {
+            let list = vc_missing.join(", ");
+            let msg = format!(
+                "missing Microsoft Visual C++ 2015-2022 Redistributable (x64) DLLs ({list}) — install via `winget install Microsoft.VCRedist.2015+.x64` or https://aka.ms/vs/17/release/vc_redist.x64.exe"
+            );
+            tracing::error!(dlls = %list, "{msg}");
+            eprintln!("Boxon: {msg}");
+            bail!("{msg}");
+        }
         Ok(report)
     }
 
