@@ -118,6 +118,10 @@ struct OverlayState {
     /// fallback of `hdr::Settings` when the launcher's `BOXON_HDR*` variables are not set (a CLI run),
     /// kept verbatim through F10 saves. Not F10 rows: the title's HDR answer is latched for the run.
     hdr: [Option<String>; 2],
+    /// KB+M mouse/sprint keys (`mouse_camera`, `mouse_sensitivity`, `mouse_ads_scale`,
+    /// `mouse_deadzone`, `mouse_curve`, `mouse_smoothing_ms`, `mouse_invert_y`, `sprint_mode`)
+    /// preserved verbatim across `vkback` F10 saves (`#515`).
+    kbm: [Option<String>; 8],
 }
 
 impl Default for OverlayState {
@@ -141,6 +145,7 @@ impl Default for OverlayState {
             status: None,
             conf_path_override: None,
             hdr: [None, None],
+            kbm: std::array::from_fn(|_| None),
         }
     }
 }
@@ -240,6 +245,9 @@ fn ensure_init(s: &mut OverlayState) {
     if let Ok(v) = std::env::var("BOXON_FPS_LIMIT") {
         apply_env_fps_limit(&v);
     }
+    if let Ok(v) = std::env::var("BOXON_CONTROL_LEGEND") {
+        apply_control_legend(v.trim());
+    }
     if let Ok(v) = std::env::var("BOXON_CONSOLE") {
         match v.trim().to_ascii_lowercase().as_str() {
             "series-s" | "s" | "seriess" => s.console_profile = 1,
@@ -319,6 +327,14 @@ fn apply_conf_text(s: &mut OverlayState, text: &str) {
             },
             "mini_hud" => if let Some(m) = MiniHudMode::parse(v) { MINI_HUD.store(m as u8, Ordering::Relaxed); },
             "control_legend" => apply_control_legend(v),
+            "mouse_camera" => s.kbm[0] = Some(v.to_owned()),
+            "mouse_sensitivity" => s.kbm[1] = Some(v.to_owned()),
+            "mouse_ads_scale" => s.kbm[2] = Some(v.to_owned()),
+            "mouse_deadzone" => s.kbm[3] = Some(v.to_owned()),
+            "mouse_curve" => s.kbm[4] = Some(v.to_owned()),
+            "mouse_smoothing_ms" => s.kbm[5] = Some(v.to_owned()),
+            "mouse_invert_y" => s.kbm[6] = Some(v.to_owned()),
+            "sprint_mode" => s.kbm[7] = Some(v.to_owned()),
             "render_scale" => if v.eq_ignore_ascii_case("auto") {
                 RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
             } else if let Ok(sc) = v.parse::<f32>() && (0.5..=1.0).contains(&sc) {
@@ -424,6 +440,23 @@ fn format_conf(s: &OverlayState) -> String {
         ));
     }
     for (key, v) in ["hdr_mode", "hdr_peak_nits"].iter().zip(&s.hdr)
+    {
+        if let Some(v) = v {
+            out.push_str(&format!("{key} = {v}\n"));
+        }
+    }
+    for (key, v) in [
+        "mouse_camera",
+        "mouse_sensitivity",
+        "mouse_ads_scale",
+        "mouse_deadzone",
+        "mouse_curve",
+        "mouse_smoothing_ms",
+        "mouse_invert_y",
+        "sprint_mode",
+    ]
+    .iter()
+    .zip(&s.kbm)
     {
         if let Some(v) = v {
             out.push_str(&format!("{key} = {v}\n"));

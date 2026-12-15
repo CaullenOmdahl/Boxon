@@ -198,13 +198,17 @@ fn note_text(note: &Note) -> String {
     }
 }
 
-/// Builds the page's view of `overrides` for the layout `setting` and the
-/// page's host probe.
-pub fn view(overrides: &Overrides, setting: &str, host: &HostLabels) -> KeysView {
+/// Builds the page's view of `overrides` for the layout `setting`, `preset`, and host probe.
+pub fn view_with_preset(
+    overrides: &Overrides,
+    setting: &str,
+    preset: boxon_core::key_bindings::BindingPreset,
+    host: &HostLabels,
+) -> KeysView {
     let (setting, layout) = effective(setting, host);
-    let resolved = Bindings::resolve(overrides, layout);
+    let resolved = Bindings::resolve_with_preset(overrides, layout, preset);
     let bindings = &resolved.bindings;
-    let defaults = Bindings::defaults(layout);
+    let defaults = Bindings::defaults_with_preset(layout, preset);
     let actions: Vec<ActionView> = Action::ALL
         .into_iter()
         .map(|a| ActionView {
@@ -262,10 +266,27 @@ pub fn view(overrides: &Overrides, setting: &str, host: &HostLabels) -> KeysView
     }
 }
 
-/// Applies `op` to `overrides` for the layout `setting`.
-pub fn edit(overrides: &Overrides, setting: &str, host: &HostLabels, op: &EditOp) -> EditResult {
+/// Builds the page's view of `overrides` for the layout `setting` (Universal preset) and host probe.
+#[cfg(test)]
+pub fn view(overrides: &Overrides, setting: &str, host: &HostLabels) -> KeysView {
+    view_with_preset(
+        overrides,
+        setting,
+        boxon_core::key_bindings::BindingPreset::Universal,
+        host,
+    )
+}
+
+/// Applies `op` to `overrides` for the layout `setting` and `preset`.
+pub fn edit_with_preset(
+    overrides: &Overrides,
+    setting: &str,
+    preset: boxon_core::key_bindings::BindingPreset,
+    host: &HostLabels,
+    op: &EditOp,
+) -> EditResult {
     let (setting_id, layout) = effective(setting, host);
-    let mut bindings = Bindings::resolve(overrides, layout).bindings;
+    let mut bindings = Bindings::resolve_with_preset(overrides, layout, preset).bindings;
     let mut conflict = None;
     let mut displaced = None;
     let parse = |id: &str| Action::from_id(id).ok_or(Status::UnknownAction);
@@ -305,31 +326,23 @@ pub fn edit(overrides: &Overrides, setting: &str, host: &HostLabels, op: &EditOp
     };
     EditResult {
         status,
-        view: view(&overrides, setting_id.as_str(), host),
+        view: view_with_preset(&overrides, setting_id.as_str(), preset, host),
         overrides,
         conflict,
         displaced,
     }
 }
 
-/// The Settings page's key table for the saved bindings. `host` is the host's
-/// layout probe (`KeyboardEvent.code` -> typed character), empty if it has none.
-pub fn key_bindings_view(
-    overrides: Overrides,
-    layout: String,
-    host: Option<HostLabels>,
-) -> KeysView {
-    view(&overrides, &layout, &host.unwrap_or_default())
-}
-
-/// One rebinding edit; the caller saves `overrides` when `status` is `ok`.
-pub fn key_bindings_edit(
-    overrides: Overrides,
-    layout: String,
-    host: Option<HostLabels>,
-    op: EditOp,
-) -> EditResult {
-    edit(&overrides, &layout, &host.unwrap_or_default(), &op)
+/// Applies `op` to `overrides` for the layout `setting` (Universal preset).
+#[cfg(test)]
+pub fn edit(overrides: &Overrides, setting: &str, host: &HostLabels, op: &EditOp) -> EditResult {
+    edit_with_preset(
+        overrides,
+        setting,
+        boxon_core::key_bindings::BindingPreset::Universal,
+        host,
+        op,
+    )
 }
 
 #[cfg(test)]

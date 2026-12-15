@@ -756,7 +756,7 @@ mod tests {
         ] {
             assert!(dev_ids.iter().any(|i| i == id), "developer row {id}");
         }
-        assert_eq!(model::overlay_items().len(), 5);
+        assert_eq!(model::overlay_items().len(), 11);
         // Row ids double as focus node ids, so each model must not repeat one.
         for (name, mut list) in [("tune", tune_ids), ("developer", dev_ids)] {
             let before = list.len();

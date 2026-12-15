@@ -330,6 +330,8 @@ struct ControllerState {
     /// Salvaged local report ID (from a previous launcher crash or auto-prompted session crash)
     /// currently loaded in `SheetKind::ReportProblem` (#474).
     pending_local_report_id: Option<String>,
+    /// Action id currently awaiting interactive key or mouse-button capture (`#515 Phase 4`).
+    capturing_bind_action: Option<String>,
     hw_refresh_gen: u64,
     report_sending: bool,
     picker_busy: bool,
@@ -438,6 +440,7 @@ impl GuiController {
             last_check_user_initiated: false,
             report_attach_armed_at: None,
             pending_local_report_id: None,
+            capturing_bind_action: None,
             hw_refresh_gen: 0,
             report_sending: false,
             picker_busy: false,
@@ -663,6 +666,96 @@ fn install_callbacks(app: &BoxonApp, state: Rc<RefCell<ControllerState>>) {
                 st.handle_toast_undo();
             }
         });
+    }
+
+    {
+        let state = Rc::clone(&state);
+        app_state.on_bind_captured(move |token| {
+            if let Ok(mut st) = state.try_borrow_mut() {
+                st.handle_bind_captured(token.as_str());
+            }
+        });
+    }
+}
+
+const KEY_PRESET_VALUES: [&str; 2] = ["universal", "legacy"];
+const KEY_PRESET_LABELS: [&str; 2] = ["Universal KB+M", "Legacy"];
+const GUI_MOUSE_SENS_VALUES: [f32; 9] = [0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00];
+const GUI_MOUSE_SENS_LABELS: [&str; 9] = [
+    "0.25x", "0.50x", "0.75x", "1.00x", "1.25x", "1.50x", "2.00x", "2.50x", "3.00x",
+];
+const GUI_MOUSE_ADS_VALUES: [f32; 7] = [0.25, 0.40, 0.50, 0.65, 0.80, 1.00, 1.25];
+const GUI_MOUSE_ADS_LABELS: [&str; 7] = [
+    "0.25x", "0.40x", "0.50x", "0.65x", "0.80x", "1.00x", "1.25x",
+];
+const GUI_MOUSE_DEADZONE_VALUES: [f32; 7] = [0.00, 0.08, 0.12, 0.18, 0.25, 0.32, 0.40];
+const GUI_MOUSE_DEADZONE_LABELS: [&str; 7] = ["0%", "8%", "12%", "18%", "25%", "32%", "40%"];
+const GUI_MOUSE_CURVE_VALUES: [f32; 6] = [0.50, 0.70, 0.85, 1.00, 1.25, 1.50];
+const GUI_MOUSE_CURVE_LABELS: [&str; 6] = ["0.50", "0.70", "0.85", "1.00", "1.25", "1.50"];
+const GUI_SPRINT_MODE_VALUES: [&str; 2] = ["hold", "toggle"];
+const GUI_SPRINT_MODE_LABELS: [&str; 2] = ["Hold", "Toggle"];
+
+fn nearest_step_f32(values: &[f32], cur: f32) -> usize {
+    values
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (*a - cur)
+                .abs()
+                .partial_cmp(&(*b - cur).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map_or(0, |(i, _)| i)
+}
+
+/// Maps a Slint captured key/mouse token to a DOM code accepted by `key_bindings::from_dom_code`
+/// (`#515 Phase 4`). Returns `None` for unrecognized keys; `"Escape"` is handled by the caller.
+pub(crate) fn slint_token_to_dom_code(token: &str) -> Option<String> {
+    if matches!(
+        token,
+        "Mouse1"
+            | "Mouse2"
+            | "Mouse3"
+            | "Mouse4"
+            | "Mouse5"
+            | "WheelUp"
+            | "WheelDown"
+            | "ShiftLeft"
+            | "ControlLeft"
+            | "AltLeft"
+            | "ArrowUp"
+            | "ArrowDown"
+            | "ArrowLeft"
+            | "ArrowRight"
+            | "Tab"
+            | "Enter"
+            | "Backspace"
+    ) {
+        return Some(token.to_owned());
+    }
+    if token == " " {
+        return Some("Space".to_owned());
+    }
+    let mut chars = token.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    match ch {
+        'a'..='z' | 'A'..='Z' => Some(format!("Key{}", ch.to_ascii_uppercase())),
+        '0'..='9' => Some(format!("Digit{ch}")),
+        '-' | '_' => Some("Minus".to_owned()),
+        '=' | '+' => Some("Equal".to_owned()),
+        '[' | '{' => Some("BracketLeft".to_owned()),
+        ']' | '}' => Some("BracketRight".to_owned()),
+        ';' | ':' => Some("Semicolon".to_owned()),
+        '\'' | '"' => Some("Quote".to_owned()),
+        ',' | '<' => Some("Comma".to_owned()),
+        '.' | '>' => Some("Period".to_owned()),
+        '/' | '?' => Some("Slash".to_owned()),
+        '`' | '~' => Some("Backquote".to_owned()),
+        '\\' | '|' => Some("Backslash".to_owned()),
+        _ => None,
     }
 }
 
@@ -2904,12 +2997,21 @@ impl ControllerState {
 
     fn sync_keyboard_sheet(&self, app: &BoxonApp) {
         let cfg = self.core.config();
-        let view = keys::key_bindings_view(cfg.key_bindings.clone(), cfg.key_layout.clone(), None);
+        let preset = boxon_core::key_bindings::BindingPreset::parse(&cfg.key_preset);
+        let view = keys::view_with_preset(&cfg.key_bindings, &cfg.key_layout, preset, &Default::default());
+        let preset_idx = usize::from(crate::config::normalize_key_preset(&cfg.key_preset) == "legacy");
         let layout_idx = KEY_LAYOUT_VALUES
             .iter()
             .position(|l| *l == cfg.key_layout)
             .unwrap_or(0);
-        let mut rows = vec![
+        let kbm_rows = vec![
+            selector(
+                "keys.preset",
+                "Binding preset",
+                "Universal PC KB+M (WASD + Mouse look + Space/Shift/R/F) or Legacy stand-in.",
+                &KEY_PRESET_LABELS,
+                preset_idx,
+            ),
             selector(
                 "keys.layout",
                 "Keyboard layout",
@@ -2923,40 +3025,150 @@ impl ControllerState {
                 &["Auto", "QWERTY", "AZERTY", "QWERTZ"],
                 layout_idx,
             ),
+            toggle(
+                "keys.mouse-camera",
+                "Mouse camera look",
+                "Capture raw mouse movement to steer the camera (F6 toggles cursor unlock).",
+                cfg.mouse_camera,
+            ),
+            selector(
+                "keys.mouse-sens",
+                "Mouse sensitivity",
+                "Camera look speed multiplier (also adjustable live via [ / ] or Quick Menu).",
+                &GUI_MOUSE_SENS_LABELS,
+                nearest_step_f32(&GUI_MOUSE_SENS_VALUES, cfg.mouse_sensitivity),
+            ),
+            selector(
+                "keys.mouse-ads-scale",
+                "Mouse ADS scale",
+                "Sensitivity multiplier while holding Left Trigger / RMB.",
+                &GUI_MOUSE_ADS_LABELS,
+                nearest_step_f32(&GUI_MOUSE_ADS_VALUES, cfg.mouse_ads_scale),
+            ),
+            selector(
+                "keys.mouse-deadzone",
+                "Deadzone compensation",
+                "Minimum virtual right-stick deflection to overcome console inner deadzones.",
+                &GUI_MOUSE_DEADZONE_LABELS,
+                nearest_step_f32(&GUI_MOUSE_DEADZONE_VALUES, cfg.mouse_deadzone),
+            ),
+            selector(
+                "keys.mouse-curve",
+                "Response curve",
+                "Exponent shaping fine aim vs fast flick response (< 1.0 favors fine aim).",
+                &GUI_MOUSE_CURVE_LABELS,
+                nearest_step_f32(&GUI_MOUSE_CURVE_VALUES, cfg.mouse_curve),
+            ),
+            toggle(
+                "keys.mouse-invert-y",
+                "Invert mouse Y",
+                "Flips vertical mouse camera movement.",
+                cfg.mouse_invert_y,
+            ),
+            selector(
+                "keys.sprint-mode",
+                "Sprint mode",
+                "Hold or toggle Left Stick Click (Shift) for sprint.",
+                &GUI_SPRINT_MODE_LABELS,
+                usize::from(crate::config::normalize_sprint_mode(&cfg.sprint_mode) == "toggle"),
+            ),
+            toggle(
+                "keys.control-legend",
+                "On-screen control legend (F8)",
+                "Shows a compact bottom-left KB+M binding reference in-game.",
+                cfg.control_legend,
+            ),
             hold(
                 "keys.reset-all",
                 "Reset all key bindings",
-                "Restores every stand-in action key to layout defaults.",
+                "Restores every stand-in action key to preset defaults.",
                 "Reset all",
             ),
         ];
-        for act in view.actions.into_iter().take(12) {
+        let mut binding_rows = Vec::with_capacity(view.actions.len());
+        for act in view.actions {
             let bound = act
                 .keys
                 .iter()
                 .map(|k| k.label.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            rows.push(readout(
+            binding_rows.push(button(
                 &format!("keys.action.{}", act.id),
                 act.label,
-                &format!("Group: {} ({})", act.group, act.kind),
+                &format!("Group: {} ({}) · Activate to rebind key or mouse button", act.group, act.kind),
+                "Rebind",
                 if bound.is_empty() { "Unbound" } else { &bound },
-                if act.is_default {
-                    StatusTone::None
-                } else {
-                    StatusTone::Info
-                },
             ));
         }
         app.global::<AppState>()
-            .set_sheet_sections(ModelRc::new(VecModel::from(vec![section(
-                "keyboard",
-                "KEYBOARD STAND-IN BINDINGS",
-                false,
-                true,
-                rows,
-            )])));
+            .set_sheet_sections(ModelRc::new(VecModel::from(vec![
+                section(
+                    "keyboard-mouse",
+                    "KEYBOARD & MOUSE",
+                    false,
+                    true,
+                    kbm_rows,
+                ),
+                section(
+                    "keyboard-bindings",
+                    "ACTION BINDINGS",
+                    false,
+                    true,
+                    binding_rows,
+                ),
+            ])));
+    }
+
+    fn handle_bind_captured(&mut self, token: &str) {
+        let Some(app) = self.app_weak.upgrade() else {
+            return;
+        };
+        app.global::<AppState>().set_capture_bind_active(false);
+        let Some(action_id) = self.capturing_bind_action.take() else {
+            return;
+        };
+        if token == "Escape" || token == "\u{001b}" {
+            self.show_toast(&app, "Rebinding cancelled.", None);
+            return;
+        }
+        let Some(dom_code) = slint_token_to_dom_code(token) else {
+            self.show_toast(&app, "Unsupported key for rebinding.", None);
+            return;
+        };
+        let mut cfg = self.core.config();
+        let preset = boxon_core::key_bindings::BindingPreset::parse(&cfg.key_preset);
+        let res = keys::edit_with_preset(
+            &cfg.key_bindings,
+            &cfg.key_layout,
+            preset,
+            &Default::default(),
+            &KeyEditOp::Bind {
+                action: action_id.clone(),
+                slot: 0,
+                dom_code: dom_code.clone(),
+                replace: true,
+            },
+        );
+        if res.status != keys::Status::Ok {
+            let reason = match res.status {
+                keys::Status::Reserved => "That key is reserved for Boxon hotkeys (F1-F12).",
+                keys::Status::UnknownKey => "Key is not supported for stand-in bindings.",
+                _ => "Could not update binding.",
+            };
+            self.show_toast(&app, reason, None);
+            return;
+        }
+        cfg.key_bindings = res.overrides;
+        if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+            self.show_toast(&app, &format!("Could not save key binding: {e}"), None);
+            return;
+        }
+        self.sync_keyboard_sheet(&app);
+        let label: &str = boxon_core::key_bindings::Action::from_id(&action_id)
+            .map(|a| a.label())
+            .unwrap_or(&action_id);
+        self.show_toast(&app, &format!("Bound {label} to {dom_code}."), None);
     }
 
     fn sync_storage_paths_sheet(&self, app: &BoxonApp) {
@@ -3589,16 +3801,72 @@ impl ControllerState {
             return true;
         }
 
-        if id == "keys.layout" {
+        if matches!(
+            id,
+            "keys.preset"
+                | "keys.layout"
+                | "keys.mouse-camera"
+                | "keys.mouse-sens"
+                | "keys.mouse-ads-scale"
+                | "keys.mouse-deadzone"
+                | "keys.mouse-curve"
+                | "keys.mouse-invert-y"
+                | "keys.sprint-mode"
+                | "keys.control-legend"
+        ) {
             let mut cfg = self.core.config();
-            let cur = KEY_LAYOUT_VALUES
-                .iter()
-                .position(|l| *l == cfg.key_layout)
-                .unwrap_or(0);
-            let next = wrap_step(cur, KEY_LAYOUT_VALUES.len(), delta);
-            cfg.key_layout = KEY_LAYOUT_VALUES[next].to_owned();
+            match id {
+                "keys.preset" => {
+                    let cur = usize::from(crate::config::normalize_key_preset(&cfg.key_preset) == "legacy");
+                    let next = wrap_step(cur, KEY_PRESET_VALUES.len(), delta);
+                    cfg.key_preset = KEY_PRESET_VALUES[next].to_owned();
+                }
+                "keys.layout" => {
+                    let cur = KEY_LAYOUT_VALUES
+                        .iter()
+                        .position(|l| *l == cfg.key_layout)
+                        .unwrap_or(0);
+                    let next = wrap_step(cur, KEY_LAYOUT_VALUES.len(), delta);
+                    cfg.key_layout = KEY_LAYOUT_VALUES[next].to_owned();
+                }
+                "keys.mouse-camera" => {
+                    cfg.mouse_camera = !cfg.mouse_camera;
+                }
+                "keys.mouse-sens" => {
+                    let cur = nearest_step_f32(&GUI_MOUSE_SENS_VALUES, cfg.mouse_sensitivity);
+                    let next = wrap_step(cur, GUI_MOUSE_SENS_VALUES.len(), delta);
+                    cfg.mouse_sensitivity = GUI_MOUSE_SENS_VALUES[next];
+                }
+                "keys.mouse-ads-scale" => {
+                    let cur = nearest_step_f32(&GUI_MOUSE_ADS_VALUES, cfg.mouse_ads_scale);
+                    let next = wrap_step(cur, GUI_MOUSE_ADS_VALUES.len(), delta);
+                    cfg.mouse_ads_scale = GUI_MOUSE_ADS_VALUES[next];
+                }
+                "keys.mouse-deadzone" => {
+                    let cur = nearest_step_f32(&GUI_MOUSE_DEADZONE_VALUES, cfg.mouse_deadzone);
+                    let next = wrap_step(cur, GUI_MOUSE_DEADZONE_VALUES.len(), delta);
+                    cfg.mouse_deadzone = GUI_MOUSE_DEADZONE_VALUES[next];
+                }
+                "keys.mouse-curve" => {
+                    let cur = nearest_step_f32(&GUI_MOUSE_CURVE_VALUES, cfg.mouse_curve);
+                    let next = wrap_step(cur, GUI_MOUSE_CURVE_VALUES.len(), delta);
+                    cfg.mouse_curve = GUI_MOUSE_CURVE_VALUES[next];
+                }
+                "keys.mouse-invert-y" => {
+                    cfg.mouse_invert_y = !cfg.mouse_invert_y;
+                }
+                "keys.sprint-mode" => {
+                    let cur = usize::from(crate::config::normalize_sprint_mode(&cfg.sprint_mode) == "toggle");
+                    let next = wrap_step(cur, GUI_SPRINT_MODE_VALUES.len(), delta);
+                    cfg.sprint_mode = GUI_SPRINT_MODE_VALUES[next].to_owned();
+                }
+                "keys.control-legend" => {
+                    cfg.control_legend = !cfg.control_legend;
+                }
+                _ => unreachable!(),
+            }
             if let Err(e) = self.core.save_and_sync_overlay(cfg) {
-                self.show_toast(app, &format!("Could not save keyboard layout: {e}"), None);
+                self.show_toast(app, &format!("Could not save keyboard/mouse setting: {e}"), None);
                 return true;
             }
             self.sync_keyboard_sheet(app);
@@ -3614,6 +3882,16 @@ impl ControllerState {
 
         // Forward any toggle or selector activation to `handle_step(..., 1)`.
         if self.handle_step(id, 1) {
+            return;
+        }
+
+        if let Some(action_id) = id.strip_prefix("keys.action.") {
+            if let Some(act) = boxon_core::key_bindings::Action::from_id(action_id) {
+                self.capturing_bind_action = Some(action_id.to_owned());
+                let s = app.global::<AppState>();
+                s.set_capture_bind_label(SharedString::from(act.label()));
+                s.set_capture_bind_active(true);
+            }
             return;
         }
 
@@ -5055,11 +5333,13 @@ impl ControllerState {
             }
             "keys.reset-all" => {
                 let mut cfg = self.core.config();
-                let res = keys::key_bindings_edit(
-                    cfg.key_bindings.clone(),
-                    cfg.key_layout.clone(),
-                    None,
-                    KeyEditOp::ResetAll,
+                let preset = boxon_core::key_bindings::BindingPreset::parse(&cfg.key_preset);
+                let res = keys::edit_with_preset(
+                    &cfg.key_bindings,
+                    &cfg.key_layout,
+                    preset,
+                    &Default::default(),
+                    &KeyEditOp::ResetAll,
                 );
                 cfg.key_bindings = res.overrides;
                 if let Err(e) = self.core.save_and_sync_overlay(cfg) {
@@ -5404,6 +5684,12 @@ mod tests {
             "overlay.dynamic-governor",
             "overlay.menu-brightness",
             "overlay.vibration",
+            "overlay.mouse-camera",
+            "overlay.mouse-sens",
+            "overlay.mouse-ads-scale",
+            "overlay.mouse-invert-y",
+            "overlay.sprint-mode",
+            "overlay.control-legend",
         ]
         .into_iter()
         .collect();
@@ -7096,5 +7382,56 @@ mod tests {
         assert!(body.contains("shadow_scale = quarter\n"), "overlay.conf:\n{body}");
         assert!(body.contains("mip_drop = 3\n"), "overlay.conf:\n{body}");
         assert!(body.contains("max_tex_dim = 512\n"), "overlay.conf:\n{body}");
+    }
+
+    #[test]
+    fn kbm_phase4_settings_capture_and_mouse_token_binding_515() {
+        assert_eq!(slint_token_to_dom_code("Mouse1").as_deref(), Some("Mouse1"));
+        assert_eq!(slint_token_to_dom_code("Mouse2").as_deref(), Some("Mouse2"));
+        assert_eq!(slint_token_to_dom_code("WheelUp").as_deref(), Some("WheelUp"));
+        assert_eq!(slint_token_to_dom_code(" ").as_deref(), Some("Space"));
+        assert_eq!(slint_token_to_dom_code("f").as_deref(), Some("KeyF"));
+        assert_eq!(slint_token_to_dom_code("5").as_deref(), Some("Digit5"));
+        assert_eq!(slint_token_to_dom_code("ShiftLeft").as_deref(), Some("ShiftLeft"));
+
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().unwrap();
+        let ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+        let s = app.global::<AppState>();
+
+        s.invoke_activate(SharedString::from("system.keyboard"));
+        assert_eq!(s.get_sheet(), SheetKind::Keyboard);
+
+        s.invoke_step(SharedString::from("keys.preset"), 1);
+        s.invoke_step(SharedString::from("keys.mouse-sens"), 1);
+        s.invoke_step(SharedString::from("keys.mouse-invert-y"), 1);
+        s.invoke_step(SharedString::from("keys.sprint-mode"), 1);
+        s.invoke_step(SharedString::from("keys.control-legend"), 1);
+        ctrl.drive_pending();
+
+        let cfg = core.config();
+        assert_eq!(cfg.key_preset, "legacy");
+        assert!((cfg.mouse_sensitivity - 1.25).abs() < 1e-4);
+        assert!(cfg.mouse_invert_y);
+        assert_eq!(cfg.sprint_mode, "toggle");
+        assert!(cfg.control_legend);
+
+        // Activate an action row -> capture modal opens -> capture Mouse3 -> binding persists.
+        s.invoke_activate(SharedString::from("keys.action.a"));
+        assert!(s.get_capture_bind_active());
+        s.invoke_bind_captured(SharedString::from("Mouse3"));
+        assert!(!s.get_capture_bind_active());
+        let cfg = core.config();
+        let view = keys::view_with_preset(
+            &cfg.key_bindings,
+            &cfg.key_layout,
+            boxon_core::key_bindings::BindingPreset::parse(&cfg.key_preset),
+            &Default::default(),
+        );
+        let a_row = view.actions.iter().find(|a| a.id == "a").unwrap();
+        assert_eq!(a_row.keys.first().map(|k| k.label.as_str()), Some("MMB"));
     }
 }

@@ -58,12 +58,43 @@ export component BoxonApp inherits Window {
         height: 100%;
 
         key-pressed(e) => {
+            if (AppState.capture-bind-active) {
+                if (e.text == Key.Escape) {
+                    AppState.bind-captured("Escape");
+                } else if (e.text == Key.Shift) {
+                    AppState.bind-captured("ShiftLeft");
+                } else if (e.text == Key.Control) {
+                    AppState.bind-captured("ControlLeft");
+                } else if (e.text == Key.Alt) {
+                    AppState.bind-captured("AltLeft");
+                } else if (e.text == Key.UpArrow) {
+                    AppState.bind-captured("ArrowUp");
+                } else if (e.text == Key.DownArrow) {
+                    AppState.bind-captured("ArrowDown");
+                } else if (e.text == Key.LeftArrow) {
+                    AppState.bind-captured("ArrowLeft");
+                } else if (e.text == Key.RightArrow) {
+                    AppState.bind-captured("ArrowRight");
+                } else if (e.text == Key.Tab) {
+                    AppState.bind-captured("Tab");
+                } else if (e.text == Key.Return) {
+                    AppState.bind-captured("Enter");
+                } else if (e.text == Key.Backspace) {
+                    AppState.bind-captured("Backspace");
+                } else {
+                    AppState.bind-captured(e.text);
+                }
+                return accept;
+            }
             if (AppState.key-pressed(e.text, e.modifiers.shift)) {
                 return accept;
             }
             return reject;
         }
         key-released(e) => {
+            if (AppState.capture-bind-active) {
+                return accept;
+            }
             AppState.key-released(e.text);
             return accept;
         }
@@ -96,6 +127,78 @@ export component BoxonApp inherits Window {
         AppSheetHost {
             width: 100%;
             height: 100%;
+        }
+
+        // Interactive keyboard & mouse-button capture overlay (#515 Phase 4).
+        if AppState.capture-bind-active: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Surface.scrim;
+
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.down) {
+                        if (e.button == PointerEventButton.left) {
+                            AppState.bind-captured("Mouse1");
+                        } else if (e.button == PointerEventButton.right) {
+                            AppState.bind-captured("Mouse2");
+                        } else if (e.button == PointerEventButton.middle) {
+                            AppState.bind-captured("Mouse3");
+                        } else if (e.button == PointerEventButton.other) {
+                            AppState.bind-captured("Mouse4");
+                        }
+                    }
+                }
+                scroll-event(e) => {
+                    if (e.delta-y > 0px) {
+                        AppState.bind-captured("WheelUp");
+                        return accept;
+                    } else if (e.delta-y < 0px) {
+                        AppState.bind-captured("WheelDown");
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+
+            Rectangle {
+                width: min(460px, parent.width - Scale.u * 8);
+                height: capture-col.preferred-height + Scale.u * 6;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: Surface.plate;
+                border-width: Scale.focus-w;
+                border-color: Surface.line-control;
+
+                capture-col := VerticalLayout {
+                    padding: Scale.u * 3;
+                    spacing: Scale.u * 1.5;
+                    alignment: center;
+
+                    Text {
+                        text: "REBIND: " + AppState.capture-bind-label;
+                        color: Surface.ink;
+                        font-size: Scale.t-title;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "Press any key, click a mouse button (LMB/RMB/MMB), or scroll the wheel.";
+                        color: Surface.ink;
+                        font-size: Scale.t-body;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "Press Esc to cancel.";
+                        color: Surface.muted;
+                        font-size: Scale.t-caption;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
         }
 
         // INVARIANT (#383): Toast renders above AppSheetHost so Undo stays visible and clickable

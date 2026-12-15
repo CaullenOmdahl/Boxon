@@ -5,7 +5,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use boxon_core::controller::ControllerSettings;
 use boxon_core::controller::calibrate::{ALL_DEVICES, PadCal};
-use boxon_core::key_bindings::{Bindings, Layout, Overrides};
+use boxon_core::key_bindings::{BindingPreset, Bindings, Layout, Overrides};
+use boxon_core::mouse_stick::MouseStickConfig;
 use serde::{Deserialize, Serialize};
 
 /// Default runtime configuration shared across all discovered titles.
@@ -146,6 +147,26 @@ pub struct GlobalConfig {
     /// trigger) use; the positional defaults (WASD, IJKL, ...) and everything
     /// the user rebound never move. `auto` is the host's layout.
     pub key_layout: String,
+    /// Keyboard & mouse default binding preset (`universal` | `legacy`, #515).
+    pub key_preset: String,
+    /// Enable virtual right-stick mouse camera look & raw mouse capture (`#515`).
+    pub mouse_camera: bool,
+    /// Mouse camera sensitivity multiplier (`0.10..=5.00`, default `1.0`, `#515`).
+    pub mouse_sensitivity: f32,
+    /// Mouse camera ADS sensitivity multiplier (`0.10..=2.00`, default `0.65`, `#515`).
+    pub mouse_ads_scale: f32,
+    /// Inner deadzone compensation (`0.00..=0.45`, default `0.18`, `#515`).
+    pub mouse_deadzone: f32,
+    /// Mouse stick response curve exponent (`0.40..=2.00`, default `0.85`, `#515`).
+    pub mouse_curve: f32,
+    /// Mouse stick EMA smoothing window in ms (`0.0..=50.0`, default `12.0`, `#515`).
+    pub mouse_smoothing_ms: f32,
+    /// Invert vertical mouse look (`#515`).
+    pub mouse_invert_y: bool,
+    /// Sprint mode (`hold` | `toggle`, `#515`).
+    pub sprint_mode: String,
+    /// Show the compact on-screen KB+M Control Legend HUD (`F8`, `#515`).
+    pub control_legend: bool,
     /// Stand-in gamepad key bindings the user chose, by physical scancode
     /// (#274). Absent actions follow the layout's default keys. A table: TOML
     /// writes tables after plain values, so these stay last. Read leniently: see
@@ -239,6 +260,16 @@ impl Default for GlobalConfig {
             legacy_upscaler: None,
             legacy_present_filter: None,
             key_layout: "auto".to_owned(),
+            key_preset: "universal".to_owned(),
+            mouse_camera: true,
+            mouse_sensitivity: MouseStickConfig::default().sensitivity,
+            mouse_ads_scale: MouseStickConfig::default().ads_sensitivity_scale,
+            mouse_deadzone: MouseStickConfig::default().deadzone_comp,
+            mouse_curve: MouseStickConfig::default().exponent,
+            mouse_smoothing_ms: MouseStickConfig::default().smoothing_ms,
+            mouse_invert_y: false,
+            sprint_mode: "hold".to_owned(),
+            control_legend: false,
             key_bindings: Overrides::new(),
             controller: ControllerSettings::default(),
         }
@@ -256,9 +287,25 @@ impl GlobalConfig {
     /// like a CLI run without the variable; an explicit layout is forwarded.
     pub fn key_bindings_env(&self) -> String {
         let setting = Layout::parse(&self.key_layout);
-        Bindings::resolve(&self.key_bindings, setting)
+        let preset = BindingPreset::parse(&self.key_preset);
+        Bindings::resolve_with_preset(&self.key_bindings, setting, preset)
             .bindings
             .to_env_spec(setting)
+    }
+
+    /// Returns the clamped [`MouseStickConfig`] represented by this config (`#515`).
+    pub fn mouse_stick_config(&self) -> MouseStickConfig {
+        MouseStickConfig {
+            enabled: self.mouse_camera,
+            sensitivity: self.mouse_sensitivity,
+            ads_sensitivity_scale: self.mouse_ads_scale,
+            deadzone_comp: self.mouse_deadzone,
+            exponent: self.mouse_curve,
+            smoothing_ms: self.mouse_smoothing_ms,
+            invert_y: self.mouse_invert_y,
+            sprint_toggle: normalize_sprint_mode(&self.sprint_mode) == "toggle",
+        }
+        .sanitized()
     }
 
     /// Every load/save normalization: key bindings as scancodes (#274), controller settings in
@@ -489,8 +536,12 @@ pub struct EffectiveConfig {
     pub controller_lightbar: String,
     /// Global-only (no per-title override): the audio DSP's convolution reverb (#219).
     pub xdsp_reverb: bool,
-    /// Global-only: `BOXON_KEY_BINDINGS` for the run (#274), empty for the defaults.
+    /// Global-only: `BOXON_KEY_BINDINGS` for the run (#274, #515), empty for the defaults.
     pub key_bindings_env: String,
+    /// Global-only: mouse camera look & sprint tuning (`#515`).
+    pub mouse_stick: MouseStickConfig,
+    /// Global-only: on-screen KB+M Control Legend HUD (`F8`, `#515`).
+    pub control_legend: bool,
     /// Global-only: the controller variables for the run (#284, `ControllerSettings::to_env`).
     pub controller_env: Vec<(&'static str, String)>,
     /// Global-only: rumble gain in dB (#284), exported as `BOXON_HAPTICS_GAIN_DB`.
@@ -560,6 +611,8 @@ impl EffectiveConfig {
                 .to_owned(),
             xdsp_reverb: global.xdsp_reverb,
             key_bindings_env: global.key_bindings_env(),
+            mouse_stick: global.mouse_stick_config(),
+            control_legend: global.control_legend,
             controller_env: global.controller.to_env(),
             rumble_gain_db: normalize_rumble_gain(global.rumble_gain_db),
             prompt_style_file: String::new(),
@@ -1397,6 +1450,11 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
     };
     let hdr_mode = normalize_hdr_mode(&cfg.hdr_mode);
     let hdr_peak_nits = normalize_hdr_peak_nits(cfg.hdr_peak_nits);
+    let mouse = cfg.mouse_stick_config();
+    let mouse_camera = if mouse.enabled { "true" } else { "false" };
+    let mouse_invert_y = if mouse.invert_y { "true" } else { "false" };
+    let sprint_mode = if mouse.sprint_toggle { "toggle" } else { "hold" };
+    let control_legend = if cfg.control_legend { "true" } else { "false" };
     let dyn_norm = if profile_mode != "custom" {
         "off"
     } else {
@@ -1414,6 +1472,15 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
          sharpen = {sharpen}\n\
          refresh_mb = {refresh_mb}\n\
          mini_hud = {mini_hud}\n\
+         control_legend = {control_legend}\n\
+         mouse_camera = {mouse_camera}\n\
+         mouse_sensitivity = {:.2}\n\
+         mouse_ads_scale = {:.2}\n\
+         mouse_deadzone = {:.2}\n\
+         mouse_curve = {:.2}\n\
+         mouse_smoothing_ms = {:.1}\n\
+         mouse_invert_y = {mouse_invert_y}\n\
+         sprint_mode = {sprint_mode}\n\
          render_scale = {scale}\n\
          output_resolution = {output_res}\n\
          console_profile = {console}\n\
@@ -1430,9 +1497,32 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
          dynamic_profile = {dynamic_profile}\n\
          {dynamic_target_line}\
          hdr_mode = {hdr_mode}\n\
-         hdr_peak_nits = {hdr_peak_nits}\n"
+         hdr_peak_nits = {hdr_peak_nits}\n",
+        mouse.sensitivity,
+        mouse.ads_sensitivity_scale,
+        mouse.deadzone_comp,
+        mouse.exponent,
+        mouse.smoothing_ms,
     );
     write_text_atomic(&config_dir.join("overlay.conf"), &body)
+}
+
+/// Normalizes keyboard binding preset to `"universal"` or `"legacy"` (`#515`).
+pub fn normalize_key_preset(s: &str) -> &'static str {
+    if s.trim().eq_ignore_ascii_case("legacy") {
+        "legacy"
+    } else {
+        "universal"
+    }
+}
+
+/// Normalizes sprint mode to `"hold"` or `"toggle"` (`#515`).
+pub fn normalize_sprint_mode(s: &str) -> &'static str {
+    if s.trim().eq_ignore_ascii_case("toggle") {
+        "toggle"
+    } else {
+        "hold"
+    }
 }
 
 #[cfg(test)]
@@ -2539,5 +2629,49 @@ mod tests {
             locked.max_tex_dim = 1024;
             assert_eq!(locked.locked_profile(), None, "{id} with max_tex_dim must be Custom");
         }
+    }
+
+    #[test]
+    fn kbm_phase4_config_overlay_conf_and_preset_env_parity_515() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = GlobalConfig::default();
+        assert_eq!(cfg.key_preset, "universal");
+        assert!(cfg.mouse_camera);
+        assert!(!cfg.control_legend);
+        assert_eq!(cfg.key_bindings_env(), "");
+
+        cfg.key_preset = "legacy".to_owned();
+        cfg.mouse_camera = false;
+        cfg.mouse_sensitivity = 1.50;
+        cfg.mouse_ads_scale = 0.50;
+        cfg.mouse_deadzone = 0.25;
+        cfg.mouse_curve = 1.25;
+        cfg.mouse_invert_y = true;
+        cfg.sprint_mode = "toggle".to_owned();
+        cfg.control_legend = true;
+
+        assert!(
+            cfg.key_bindings_env().contains("preset=legacy"),
+            "legacy preset must serialize into BOXON_KEY_BINDINGS"
+        );
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        for needle in [
+            "control_legend = true",
+            "mouse_camera = false",
+            "mouse_sensitivity = 1.50",
+            "mouse_ads_scale = 0.50",
+            "mouse_deadzone = 0.25",
+            "mouse_curve = 1.25",
+            "mouse_invert_y = true",
+            "sprint_mode = toggle",
+        ] {
+            assert!(text.contains(needle), "overlay.conf missing `{needle}`:\n{text}");
+        }
+        let parsed = boxon_core::live_config::parse_mouse_overlay_conf(
+            &text,
+            boxon_core::mouse_stick::MouseStickConfig::default(),
+        );
+        assert_eq!(parsed, cfg.mouse_stick_config());
     }
 }
