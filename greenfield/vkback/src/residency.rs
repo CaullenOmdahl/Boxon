@@ -20,6 +20,147 @@
 use crate::{img_bytes, residency, VulkanBackend};
 use ash::vk;
 
+/// Idle-frame threshold for the `#503` Phase 0 stale GPU-written target census (`~10–20 s`).
+pub(crate) const IDLE_TARGET_FRAMES: u64 = 600;
+
+/// Read-only per-60f window counters for `vram_high_pressure` toggles and `arena_streamed_cap`
+/// transitions (`#503` Phase 0). Persists `last_*` across window resets so boundary flips count.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct PressureWindowStats {
+    pub(crate) last_high_pressure: Option<bool>,
+    pub(crate) hp_toggles: u32,
+    pub(crate) hp_frames: u32,
+    pub(crate) last_streamed_cap: Option<u64>,
+    pub(crate) cap_transitions: u32,
+    pub(crate) cap_min: u64,
+    pub(crate) cap_max: u64,
+    pub(crate) samples: u32,
+}
+
+impl PressureWindowStats {
+    /// Records one present's `vram_high_pressure` state and resolved `arena_streamed_cap` (bytes).
+    pub(crate) fn record(&mut self, high_pressure: bool, streamed_cap: u64) {
+        if let Some(prev) = self.last_high_pressure
+            && prev != high_pressure
+        {
+            self.hp_toggles = self.hp_toggles.saturating_add(1);
+        }
+        self.last_high_pressure = Some(high_pressure);
+        if high_pressure {
+            self.hp_frames = self.hp_frames.saturating_add(1);
+        }
+        if let Some(prev) = self.last_streamed_cap
+            && prev != streamed_cap
+        {
+            self.cap_transitions = self.cap_transitions.saturating_add(1);
+        }
+        self.last_streamed_cap = Some(streamed_cap);
+        if self.samples == 0 {
+            self.cap_min = streamed_cap;
+            self.cap_max = streamed_cap;
+        } else {
+            self.cap_min = self.cap_min.min(streamed_cap);
+            self.cap_max = self.cap_max.max(streamed_cap);
+        }
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    /// Snapshots this window's counters and resets per-window tallies while keeping `last_*`.
+    pub(crate) fn take_window(&mut self) -> Self {
+        let snap = *self;
+        self.hp_toggles = 0;
+        self.hp_frames = 0;
+        self.cap_transitions = 0;
+        self.cap_min = 0;
+        self.cap_max = 0;
+        self.samples = 0;
+        snap
+    }
+}
+
+/// Summary of guest-VA interval overlaps among live `flags & 7 != 0` targets (`#503` Phase 0).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct TargetOverlapCensus {
+    pub(crate) total_count: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) overlap_count: u64,
+    pub(crate) overlap_bytes: u64,
+    /// Upper bound on VRAM reclaimable by aliasing each overlapping cluster to its largest member.
+    pub(crate) aliasable_bytes: u64,
+}
+
+/// Sweeps `(start_va, end_va, resource_id, img_bytes)` tuples for live `flags & 7 != 0` targets
+/// and counts overlapping guest-VA clusters (`#503` Phase 0).
+pub(crate) fn census_placed_target_overlaps(mut intervals: Vec<(u64, u64, u64, u64)>) -> TargetOverlapCensus {
+    intervals.retain(|&(start, end, _, _)| start != 0 && end > start);
+    intervals.sort_unstable_by_key(|&(start, end, id, _)| (start, end, id));
+    let mut out = TargetOverlapCensus::default();
+    let mut cluster_end = 0u64;
+    let mut c_count = 0u64;
+    let mut c_bytes = 0u64;
+    let mut c_max = 0u64;
+    let flush = |out: &mut TargetOverlapCensus, cnt: u64, bytes: u64, max_b: u64| {
+        if cnt > 1 {
+            out.overlap_count += cnt;
+            out.overlap_bytes += bytes;
+            out.aliasable_bytes += bytes.saturating_sub(max_b);
+        }
+    };
+    for (start, end, _, bytes) in intervals {
+        out.total_count += 1;
+        out.total_bytes += bytes;
+        if c_count == 0 {
+            cluster_end = end;
+            c_count = 1;
+            c_bytes = bytes;
+            c_max = bytes;
+        } else if start < cluster_end {
+            cluster_end = cluster_end.max(end);
+            c_count += 1;
+            c_bytes += bytes;
+            c_max = c_max.max(bytes);
+        } else {
+            flush(&mut out, c_count, c_bytes, c_max);
+            cluster_end = end;
+            c_count = 1;
+            c_bytes = bytes;
+            c_max = bytes;
+        }
+    }
+    flush(&mut out, c_count, c_bytes, c_max);
+    out
+}
+
+/// Summary of live `flags & 7 != 0` targets untouched for `>= IDLE_TARGET_FRAMES` (`#503` Phase 0).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct TargetIdleCensus {
+    pub(crate) idle_count: u64,
+    pub(crate) idle_bytes: u64,
+    pub(crate) idle_unnamed_count: u64,
+    pub(crate) idle_unnamed_bytes: u64,
+}
+
+/// Counts live `flags & 7 != 0` targets untouched for at least `min_idle_frames` presents.
+/// Each item is `(img_bytes, last_used_present, is_named_in_descriptor_slot)`.
+pub(crate) fn census_idle_targets(
+    present_no: u64,
+    min_idle_frames: u64,
+    targets: impl Iterator<Item = (u64, u64, bool)>,
+) -> TargetIdleCensus {
+    let mut out = TargetIdleCensus::default();
+    for (bytes, last_used, named) in targets {
+        if present_no.saturating_sub(last_used) >= min_idle_frames {
+            out.idle_count += 1;
+            out.idle_bytes += bytes;
+            if !named {
+                out.idle_unnamed_count += 1;
+                out.idle_unnamed_bytes += bytes;
+            }
+        }
+    }
+    out
+}
+
 /// How `ensure_image_or` ended: a slot refused for want of room waits for room
 /// (`refused_slots`), one whose image could not be made is tried again (`slotwrite::Exit::Retry`).
 #[derive(Debug, PartialEq, Eq)]
@@ -390,6 +531,15 @@ impl VulkanBackend {
             return self.res.room_at.1;
         }
         let high_pressure = self.device_local_pressure();
+        if let Some(v) = self.cached_line_budget()
+            && v.heap_budget > 0
+        {
+            let pool_floor = self.streaming_policy().0.pool_floor_bytes;
+            let cap = arena_streamed_cap_bytes_for(v.heap_budget, high_pressure, pool_floor);
+            let mut pw = self.res.pressure_win.get();
+            pw.record(high_pressure, cap);
+            self.res.pressure_win.set(pw);
+        }
         let completed = self.completed_serial();
         self.reclaim_arena_with_pool(completed, high_pressure);
         self.res.life.gtt_room_at = None;
@@ -426,6 +576,15 @@ impl VulkanBackend {
             .is_none_or(|v| has_safety_floor(v.heap_usage, v.heap_budget))
     }
 
+    /// Marks a live `flags & 7 != 0` target as used on the current present (`#503` Phase 0).
+    /// O(1) lookup-only fast path: non-target IDs never allocate or insert into `target_last_used`.
+    #[inline]
+    pub(crate) fn touch_target(&mut self, id: u64) {
+        if let Some(last) = self.res.target_last_used.get_mut(&id) {
+            *last = self.present_no;
+        }
+    }
+
     /// The D3D12 path's `let_go_idle` with its keep rule (`vram_keep`), at each present. Only
     /// images of textures filled from title memory that no slot names, idle 4 frames and:
     /// - under the line less 2 % of the budget: none go;
@@ -437,6 +596,15 @@ impl VulkanBackend {
     pub(crate) fn let_go_idle(&mut self) {
         let t0 = crate::tick::Tick::now();
         let high_pressure = self.device_local_pressure();
+        if let Some(v) = self.cached_line_budget()
+            && v.heap_budget > 0
+        {
+            let pool_floor = self.streaming_policy().0.pool_floor_bytes;
+            let cap = arena_streamed_cap_bytes_for(v.heap_budget, high_pressure, pool_floor);
+            let mut pw = self.res.pressure_win.get();
+            pw.record(high_pressure, cap);
+            self.res.pressure_win.set(pw);
+        }
         let completed = self.completed_serial();
         self.compact_sparse_arena_block(completed);
         let reclaimed = self.reclaim_arena_with_pool(completed, high_pressure);
@@ -616,7 +784,58 @@ impl VulkanBackend {
         };
         let (pool_hits, pool_misses, pool_evicted, pool_expired) = self.res.img_pool.stats();
         let (pre_hits, pre_made, pre_ready) = self.res.img_pool.precreator_stats();
-        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); img_pool {} (~{} MB, hits {pool_hits} misses {pool_misses} evicted {pool_evicted} expired {pool_expired}; precreated {pre_ready} ready, hits {pre_hits} made {pre_made}); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free; VRAM {v_blk} blks {} MB free, GTT {g_blk} blks {} MB free; {empty} empty, largest free range {} MB){heaps}{pad}; CPU uploads {} ({} MB; host_image_copy {} / {} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.res.img_pool.len(), self.res.img_pool.total_bytes() >> 20, self.res.kept_shown.len(), kept_b >> 20, self.desc.twins.len(), temps >> 20, free >> 20, v_free >> 20, g_free >> 20, largest >> 20, self.res.cpu_uploads.0, self.res.cpu_uploads.1 >> 20, self.res.host_image_copies.0, self.res.host_image_copies.1 >> 20, self.desc.exact.usage().0, self.desc.exact.usage().1 >> 10, self.desc.exact_copies, self.desc.exact_backs)
+        // #503 Phase 0 read-only census: overlapping guest-VA targets, stale >=600f targets,
+        // and per-60f `vram_high_pressure` / `arena_streamed_cap` transition counts.
+        let mut target_intervals: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(self.res.target_va.len());
+        let mut seen_target_ids: crate::fx::HashSet<u64> = crate::fx::HashSet::default();
+        for (&id, &(start, end)) in &self.res.target_va {
+            if let Some(i) = self.res.images.get(&id)
+                && i.desc.flags & 7 != 0
+            {
+                seen_target_ids.insert(id);
+                target_intervals.push((start, end, id, approx(i)));
+            }
+        }
+        for (&(at, id), &end) in &self.res.placed_at {
+            if !seen_target_ids.contains(&id)
+                && let Some(i) = self.res.images.get(&id)
+                && i.desc.flags & 7 != 0
+            {
+                seen_target_ids.insert(id);
+                target_intervals.push((at, end, id, approx(i)));
+            }
+        }
+        let ov_census = census_placed_target_overlaps(target_intervals);
+        let idle_census = census_idle_targets(
+            self.present_no,
+            IDLE_TARGET_FRAMES,
+            self.res.images.iter().filter(|(_, i)| i.desc.flags & 7 != 0).map(|(&id, i)| {
+                let last = self.res.target_last_used.get(&id).copied().unwrap_or(self.present_no);
+                (approx(i), last, self.res.naming.contains_key(&id))
+            }),
+        );
+        let mut pw = self.res.pressure_win.get();
+        let pw_snap = pw.take_window();
+        self.res.pressure_win.set(pw);
+        let census = format!(
+            "; target census: va_overlap {}/{} (~{} MB, aliasable ~{} MB), idle>={}f {} (~{} MB; unnamed {} ~{} MB); pressure_win: hp_toggles {} hp_frames {}/{} cap_transitions {} cap_mb {}..{}",
+            ov_census.overlap_count,
+            ov_census.total_count,
+            ov_census.overlap_bytes >> 20,
+            ov_census.aliasable_bytes >> 20,
+            IDLE_TARGET_FRAMES,
+            idle_census.idle_count,
+            idle_census.idle_bytes >> 20,
+            idle_census.idle_unnamed_count,
+            idle_census.idle_unnamed_bytes >> 20,
+            pw_snap.hp_toggles,
+            pw_snap.hp_frames,
+            pw_snap.samples,
+            pw_snap.cap_transitions,
+            pw_snap.cap_min >> 20,
+            pw_snap.cap_max >> 20,
+        );
+        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); img_pool {} (~{} MB, hits {pool_hits} misses {pool_misses} evicted {pool_evicted} expired {pool_expired}; precreated {pre_ready} ready, hits {pre_hits} made {pre_made}); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free; VRAM {v_blk} blks {} MB free, GTT {g_blk} blks {} MB free; {empty} empty, largest free range {} MB){heaps}{pad}; CPU uploads {} ({} MB; host_image_copy {} / {} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{census}{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.res.img_pool.len(), self.res.img_pool.total_bytes() >> 20, self.res.kept_shown.len(), kept_b >> 20, self.desc.twins.len(), temps >> 20, free >> 20, v_free >> 20, g_free >> 20, largest >> 20, self.res.cpu_uploads.0, self.res.cpu_uploads.1 >> 20, self.res.host_image_copies.0, self.res.host_image_copies.1 >> 20, self.desc.exact.usage().0, self.desc.exact.usage().1 >> 10, self.desc.exact_copies, self.desc.exact_backs)
     }
 
     /// Gives the command pool's free list back once a second (`retire`).
@@ -824,5 +1043,67 @@ mod tests {
         // Explicit setting: floor stays at today's 512 MiB, so the cap is exactly the legacy one.
         let r = resolve(Setting::Mb(1024), VramInfo { heap_size: 4_096 * MIB, heap_budget: 4_096 * MIB, budget_ext: true });
         assert_eq!(super::arena_streamed_cap_bytes_for(4_096 * MIB, false, r.pool_floor_bytes), super::arena_streamed_cap_bytes(4_096 * MIB));
+    }
+
+    #[test]
+    fn placed_target_overlap_census_detects_clusters_and_aliasable_bytes_503() {
+        let c = super::census_placed_target_overlaps(vec![
+            // Cluster 1: two overlapping targets at same base VA (64 MiB + 32 MiB -> 32 MiB aliasable).
+            (0x8000_0000, 0x8400_0000, 1, 64 * MIB),
+            (0x8000_0000, 0x8200_0000, 2, 32 * MIB),
+            // Disjoint adjacent target [0x8400_0000, 0x8600_0000) -> NOT overlapping.
+            (0x8400_0000, 0x8600_0000, 3, 32 * MIB),
+            // Cluster 2: staggered chain (16 + 24 + 16 = 56 MiB -> 32 MiB aliasable).
+            (0x9000_0000, 0x9100_0000, 4, 16 * MIB),
+            (0x9080_0000, 0x9200_0000, 5, 24 * MIB),
+            (0x9180_0000, 0x9280_0000, 6, 16 * MIB),
+            // Zero/empty intervals ignored.
+            (0, 16 * MIB, 7, 16 * MIB),
+            (0xA000_0000, 0xA000_0000, 8, 8 * MIB),
+        ]);
+        assert_eq!(c.total_count, 6);
+        assert_eq!(c.total_bytes, 184 * MIB);
+        assert_eq!(c.overlap_count, 5);
+        assert_eq!(c.overlap_bytes, 152 * MIB);
+        assert_eq!(c.aliasable_bytes, 64 * MIB);
+    }
+
+    #[test]
+    fn idle_target_census_distinguishes_active_named_and_unnamed_stale_targets_503() {
+        let items = [
+            (32 * MIB, 950, false), // active (idle 50 < 600)
+            (16 * MIB, 400, true),  // idle 600, still named in a descriptor slot
+            (48 * MIB, 100, false), // idle 900, unnamed (stale)
+            (8 * MIB, 1100, false), // future/saturating safe
+        ];
+        let c = super::census_idle_targets(1000, super::IDLE_TARGET_FRAMES, items.into_iter());
+        assert_eq!(c.idle_count, 2);
+        assert_eq!(c.idle_bytes, 64 * MIB);
+        assert_eq!(c.idle_unnamed_count, 1);
+        assert_eq!(c.idle_unnamed_bytes, 48 * MIB);
+    }
+
+    #[test]
+    fn pressure_window_tracks_high_pressure_toggles_and_cap_transitions_503() {
+        let mut pw = super::PressureWindowStats::default();
+        pw.record(false, 1_800 * MIB);
+        pw.record(true, 768 * MIB);
+        pw.record(true, 768 * MIB);
+        pw.record(false, 1_800 * MIB);
+        let w1 = pw.take_window();
+        assert_eq!(w1.hp_toggles, 2);
+        assert_eq!(w1.hp_frames, 2);
+        assert_eq!(w1.samples, 4);
+        assert_eq!(w1.cap_transitions, 2);
+        assert_eq!(w1.cap_min, 768 * MIB);
+        assert_eq!(w1.cap_max, 1_800 * MIB);
+        // Boundary flip across windows still counts because `last_*` is preserved.
+        pw.record(true, 768 * MIB);
+        let w2 = pw.take_window();
+        assert_eq!(w2.hp_toggles, 1);
+        assert_eq!(w2.hp_frames, 1);
+        assert_eq!(w2.cap_transitions, 1);
+        assert_eq!(w2.cap_min, 768 * MIB);
+        assert_eq!(w2.cap_max, 768 * MIB);
     }
 }

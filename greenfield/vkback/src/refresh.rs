@@ -22,6 +22,7 @@ impl VulkanBackend {
 
     /// Live: the GPU wrote `id` (a copy into it): its host image is the contents from now on.
     pub(crate) fn gpu_wrote(&mut self, id: u64) {
+        self.touch_target(id);
         if self.res.texw.watched(id) {
             self.res.texw.remove(id);
             self.res.texw.publish();
@@ -94,6 +95,7 @@ impl VulkanBackend {
     /// as forced (`is_forced = true`) if it was deferred or dirty, without draining unrelated IDs
     /// from `texw.dirty`.
     pub(crate) fn used_now(&mut self, id: u64) {
+        self.touch_target(id);
         self.res.life.partial_copied += u64::from(self.res.texw.is_partial(id));
         if let Some(u) = self.res.unnamed.get_mut(&id) {
             *u = (std::time::Instant::now(), self.res.frame_no);

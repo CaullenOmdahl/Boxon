@@ -192,6 +192,12 @@ pub struct ResidencyState {
     pub(crate) held_from: HashMap<u64, u32>,
     pub(crate) targets_at: BTreeMap<u64, u64>,
     pub(crate) target_ids: HashMap<u64, u32>,
+    /// Guest VA `[start, end)` of live `flags & 7 != 0` targets for Phase 0 aliasing census (`#503`).
+    pub(crate) target_va: HashMap<u64, (u64, u64)>,
+    /// Last `present_no` at which each live `flags & 7 != 0` target was created or bound/copied (`#503`).
+    pub(crate) target_last_used: HashMap<u64, u64>,
+    /// Per-60f `vram_high_pressure` toggle and `arena_streamed_cap` transition telemetry (`#503`).
+    pub(crate) pressure_win: std::cell::Cell<crate::residency::PressureWindowStats>,
     pub(crate) shown: (Vec<u64>, HashMap<u64, u32>),
     pub(crate) kept_shown: HashMap<u64, (Vec<vk::ImageView>, Img)>,
     pub(crate) slot_img: Vec<u64>,

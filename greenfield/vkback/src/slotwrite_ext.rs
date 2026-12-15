@@ -307,6 +307,9 @@ impl VulkanBackend {
 
     /// Slot `index` shows `new` now (None: no evictable image).
     pub(crate) fn slot_set(&mut self, index: u32, new: Option<u64>) {
+        if let Some(id) = new {
+            self.touch_target(id);
+        }
         if let Some(id) = new
             && self.res.slot_img.get(index as usize).copied().unwrap_or(0) == id
         {
