@@ -48,6 +48,11 @@ const MAX_PRESET_FILE_BYTES: u64 = 256 * 1024;
 /// Ids of the built-in presets; a user preset can never take one.
 const BUILT_IN_IDS: [&str; 2] = ["series-s", "series-x"];
 
+/// Returns whether `id` identifies a built-in read-only preset.
+pub fn is_built_in_id(id: &str) -> bool {
+    BUILT_IN_IDS.contains(&id)
+}
+
 /// Keys of a `GlobalConfig` that never travel in a preset; spotted in an imported file only to
 /// tell the user they were ignored.
 const HOST_LOCAL_KEYS: [&str; 9] = [

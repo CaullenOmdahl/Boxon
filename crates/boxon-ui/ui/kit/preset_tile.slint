@@ -92,7 +92,9 @@ export component PresetTile inherits Rectangle {
                 active: root.active;
                 clicked => { root.export-preset(); }
             }
-            if root.origin == PresetOrigin.yours: HoldButton {
+            // INVARIANT (#445): Both user-saved (`yours`) and auto-tune (`measured`) presets are
+            // deletable via `presets::delete_user_preset`; only `built-in` presets are read-only.
+            if root.origin != PresetOrigin.built-in: HoldButton {
                 label: "Delete";
                 a11y-label: "Hold to Delete " + root.name;
                 // Keeps its natural width: "Hold to Delete" must never clip.
