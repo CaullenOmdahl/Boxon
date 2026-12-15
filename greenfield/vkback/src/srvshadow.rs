@@ -90,6 +90,8 @@ pub(crate) struct VkAllocator {
     mem: vk::PhysicalDeviceMemoryProperties,
     /// Distinct queue families for `VK_SHARING_MODE_CONCURRENT` slab buffers (`#264`).
     sharing_families: ([u32; 2], usize),
+    /// `VK_EXT_memory_priority` enabled on the device (#453).
+    memory_priority: bool,
 }
 
 impl VkAllocator {
@@ -98,7 +100,7 @@ impl VkAllocator {
     pub(crate) fn new(dev: &crate::Dev) -> Option<Self> {
         let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let any = (0..dev.mem.memory_type_count).any(|i| dev.mem.memory_types[i as usize].property_flags.contains(want));
-        any.then(|| Self { dev: dev.dev.clone(), mem: dev.mem, sharing_families: dev.async_families_buf() })
+        any.then(|| Self { dev: dev.dev.clone(), mem: dev.mem, sharing_families: dev.async_families_buf(), memory_priority: dev.memory_priority })
     }
 }
 
@@ -127,10 +129,9 @@ impl SlabAllocator for VkAllocator {
                 return None;
             };
             let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            let ai = vk::MemoryAllocateInfo::default()
-                .allocation_size(req.size)
-                .memory_type_index(ty)
-                .push_next(&mut flags);
+            let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(0.4);
+            let mut ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut flags);
+            if self.memory_priority { ai = ai.push_next(&mut prio); }
             let mem = match self.dev.allocate_memory(&ai, None) {
                 Ok(m) => m,
                 Err(_) => {

@@ -137,7 +137,7 @@ impl Memory {
                 && swapchain_colorspace
                 && has(ash::khr::swapchain::NAME)
                 && has(ash::ext::hdr_metadata::NAME);
-            let (device, gpl_ok, present_wait, ray_query, hic_ok, fsr_ok, prob_ok) = if cfg.full_features {
+            let (device, gpl_ok, present_wait, ray_query, hic_ok, fsr_ok, prob_ok, mprio_ok) = if cfg.full_features {
                 let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
                 let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
                 let mut g13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -239,6 +239,14 @@ impl Memory {
                     exts.push(ash::ext::pipeline_robustness::NAME.as_ptr());
                     g2 = g2.push_next(&mut prob_feat);
                 }
+                // Kernel/TTM VRAM residency priority hints (#453): lets umem and vkback tag hot
+                // render targets / RTAS / descriptor buffers above cold streamed textures.
+                let want_mprio = has(ash::ext::memory_priority::NAME);
+                let mut mprio_feat = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+                if want_mprio {
+                    exts.push(ash::ext::memory_priority::NAME.as_ptr());
+                    g2 = g2.push_next(&mut mprio_feat);
+                }
                 // INVARIANT (#266): dxil-probe emits SPV_KHR_compute_shader_derivatives (mesh shaders' quad
                 // operations), so the renderer's device enables the extension wherever it is offered; where it is
                 // not, translation is told so (vkback `shader::derivative_args`) from this same query.
@@ -274,12 +282,13 @@ impl Memory {
                         || fsr_feat.primitive_fragment_shading_rate == vk::TRUE
                         || fsr_feat.attachment_fragment_shading_rate == vk::TRUE);
                 let prob_ok = want_prob && prob_feat.pipeline_robustness == vk::TRUE;
-                (dev, gpl_ok, pwait_ok, rt_ok, hic_ok, fsr_ok, prob_ok)
+                let mprio_ok = want_mprio && mprio_feat.memory_priority == vk::TRUE;
+                (dev, gpl_ok, pwait_ok, rt_ok, hic_ok, fsr_ok, prob_ok, mprio_ok)
             } else {
                 let mut dci = vk::DeviceCreateInfo::default()
                     .enabled_features(&feats).queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut f12);
                 if va_report { dci = dci.push_next(&mut vaf); }
-                (instance.create_device(pdev, &dci, None)?, false, false, false, false, false, false)
+                (instance.create_device(pdev, &dci, None)?, false, false, false, false, false, false, false)
             };
             let mut ext = os::create_ext_dev(&instance, &device);
 
@@ -343,7 +352,7 @@ impl Memory {
             let mut cfg = cfg;
             gpusel::clamp_vram_limit_for_device(&mp, gpu_type, &mut cfg);
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, gpu_type, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, swapchain_colorspace, hdr_metadata, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, compute_derivatives, sparse_queue, present_queue, compute_queue, title_compute_queue, title_compute_queue_dedicated, transfer_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, gpu_type, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, swapchain_colorspace, hdr_metadata, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, memory_priority: mprio_ok, compute_derivatives, sparse_queue, present_queue, compute_queue, title_compute_queue, title_compute_queue_dedicated, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
                 map_gen: 1.into(), migrate_dma: Mutex::new(None), migrate_submits: 0.into(),
@@ -404,6 +413,9 @@ impl Memory {
     /// `VK_EXT_pipeline_robustness` enabled with its `pipelineRobustness` feature (full_features, #263):
     /// only then may a pipeline on this device chain `VkPipelineRobustnessCreateInfoEXT`.
     pub fn has_pipeline_robustness(&self) -> bool { self.pipeline_robustness }
+    /// `VK_EXT_memory_priority` enabled with its `memoryPriority` feature (full_features, #453):
+    /// only then may `vkAllocateMemory` chain `VkMemoryPriorityAllocateInfoEXT`.
+    pub fn has_memory_priority(&self) -> bool { self.memory_priority }
     /// What of `VK_KHR_compute_shader_derivatives` this device was made with (all off without
     /// `full_features`): translation for it takes this (#266).
     pub fn compute_derivatives(&self) -> ComputeDerivatives { self.compute_derivatives }

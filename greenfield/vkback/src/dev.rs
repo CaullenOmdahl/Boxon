@@ -75,6 +75,8 @@ pub struct Dev {
     pub debug_utils: Option<ash::ext::debug_utils::Device>,
     /// `VK_EXT_host_image_copy` handle and layout/memory safety capabilities (#224).
     pub host_image_copy: Option<HostImageCopy>,
+    /// `VK_EXT_memory_priority` enabled with `memoryPriority` feature active (#453).
+    pub memory_priority: bool,
     /// PCI vendor ID of the physical device (e.g. `0x1002` for AMD).
     pub vendor_id: u32,
     /// What of `VK_KHR_compute_shader_derivatives` the device was made with (#266).
@@ -246,6 +248,9 @@ impl Dev {
             // Per-pipeline buffer robustness (#263, `dev/robust.rs`): enabled when offered, used only on request.
             let has_prob = has_ext(&instance, phys, ash::ext::pipeline_robustness::NAME);
             let mut prob_f = vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default();
+            // Kernel/TTM VRAM residency priority hints (#453).
+            let has_mprio = has_ext(&instance, phys, ash::ext::memory_priority::NAME);
+            let mut mprio_f = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2).push_next(&mut mesh);
             if has_m5 {
                 f2 = f2.push_next(&mut m5f);
@@ -264,6 +269,9 @@ impl Dev {
             }
             if has_prob {
                 f2 = f2.push_next(&mut prob_f);
+            }
+            if has_mprio {
+                f2 = f2.push_next(&mut mprio_f);
             }
             // INVARIANT (#266): as umem's device (`Memory::new`): the tools build pipelines from the same
             // translations, which use SPV_KHR_compute_shader_derivatives.
@@ -297,6 +305,9 @@ impl Dev {
             if has_prob {
                 exts.push(ash::ext::pipeline_robustness::NAME.as_ptr());
             }
+            if has_mprio {
+                exts.push(ash::ext::memory_priority::NAME.as_ptr());
+            }
             if compute_derivatives.enabled() {
                 exts.push(umem::derivatives::NAME.as_ptr());
             }
@@ -328,8 +339,9 @@ impl Dev {
                 &mem,
                 has_hic && hic_f.host_image_copy == vk::TRUE,
             );
+            let memory_priority = has_mprio && mprio_f.memory_priority == vk::TRUE;
             let (async_timeline, async_pool) = init_async_queue(&dev, None);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, title_compute_queue: None, title_compute_pool: None, title_compute_dedicated: false, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, fsr, gpl_fast: false, present_wait: false, swapchain_colorspace: false, hdr_metadata: None, debug_utils, host_image_copy, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: None })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, title_compute_queue: None, title_compute_pool: None, title_compute_dedicated: false, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, fsr, gpl_fast: false, present_wait: false, swapchain_colorspace: false, hdr_metadata: None, debug_utils, host_image_copy, memory_priority, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: None })
         }
     }
 
@@ -383,9 +395,10 @@ impl Dev {
             let debug_utils = (crate::envc!("VKB_DEBUG_LABELS").is_ok_and(|v| v == "1") && m.has_debug_utils())
                 .then(|| ash::ext::debug_utils::Device::new(&instance, &dev));
             let host_image_copy = probe_host_image_copy(&instance, phys, &dev, &mem, m.has_host_image_copy());
+            let memory_priority = m.has_memory_priority();
             let (async_timeline, async_pool) = init_async_queue(&dev, compute_queue);
             let compute_derivatives = m.compute_derivatives();
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, title_compute_queue, title_compute_pool, title_compute_dedicated, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, fsr, gpl_fast, present_wait, swapchain_colorspace, hdr_metadata, debug_utils, host_image_copy, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: Some(m) })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, title_compute_queue, title_compute_pool, title_compute_dedicated, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, fsr, gpl_fast, present_wait, swapchain_colorspace, hdr_metadata, debug_utils, host_image_copy, memory_priority, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: Some(m) })
         }
     }
 
@@ -426,9 +439,18 @@ impl Dev {
     pub fn alloc(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags, bda: bool) -> Result<vk::DeviceMemory, String> {
         let ty = self.find_mem(req.memory_type_bits, want).ok_or("no memory type")?;
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        // INVARIANT (#453): Tag dedicated device-local buffers/images (descriptors, RTAS, targets)
+        // at priority 0.9 when VK_EXT_memory_priority is active so kernel/TTM keeps them resident
+        // ahead of cold streamed texture blocks (0.3).
+        let is_pure_vram = want.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            && !want.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+        let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(0.9);
         let mut ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
         if bda {
             ai = ai.push_next(&mut fl);
+        }
+        if self.memory_priority && is_pure_vram {
+            ai = ai.push_next(&mut prio);
         }
         unsafe { self.dev.allocate_memory(&ai, None).map_err(|e| format!("allocate_memory {} B: {e}", req.size)) }
     }

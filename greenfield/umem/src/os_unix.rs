@@ -333,8 +333,18 @@ pub(crate) unsafe fn make_chunk(mem: &Memory, kind: Kind, size: u64) -> Result<R
     let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
     let mut exp = vk::ExportMemoryAllocateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    let memory = mem.device.allocate_memory(&vk::MemoryAllocateInfo::default()
-        .allocation_size(size).memory_type_index(ty).push_next(&mut exp).push_next(&mut flags), None)
+    // INVARIANT (#453): Tag VRAM title-memory chunks at priority 0.7 (above cold streamed
+    // textures at 0.3, below persistent targets/RTAS/descriptors at 0.9) when VK_EXT_memory_priority is active.
+    let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(0.7);
+    let mut ai = vk::MemoryAllocateInfo::default()
+        .allocation_size(size)
+        .memory_type_index(ty)
+        .push_next(&mut exp)
+        .push_next(&mut flags);
+    if mem.has_memory_priority() && kind == Kind::Vram {
+        ai = ai.push_next(&mut prio);
+    }
+    let memory = mem.device.allocate_memory(&ai, None)
         .map_err(|e| if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY || e == vk::Result::ERROR_OUT_OF_HOST_MEMORY
             { Error::OutOfMemory(kind) } else { e.into() })?;
     let mut ext = vk::ExternalMemoryBufferCreateInfo::default()

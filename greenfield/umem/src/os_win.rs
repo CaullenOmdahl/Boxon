@@ -859,14 +859,17 @@ unsafe fn import_host_pointer_chunk(
     let mut imp = vk::ImportMemoryHostPointerInfoEXT::default()
         .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
         .host_pointer(host_ptr);
-    let memory = match mem.device.allocate_memory(
-        &vk::MemoryAllocateInfo::default()
-            .allocation_size(alloc_size)
-            .memory_type_index(ty)
-            .push_next(&mut imp)
-            .push_next(&mut flags),
-        None,
-    ) {
+    // INVARIANT (#453): Tag VRAM title-memory chunks at priority 0.7 when VK_EXT_memory_priority is active.
+    let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(0.7);
+    let mut ai = vk::MemoryAllocateInfo::default()
+        .allocation_size(alloc_size)
+        .memory_type_index(ty)
+        .push_next(&mut imp)
+        .push_next(&mut flags);
+    if mem.has_memory_priority() && kind == Kind::Vram {
+        ai = ai.push_next(&mut prio);
+    }
+    let memory = match mem.device.allocate_memory(&ai, None) {
         Ok(m) => m,
         Err(e) => {
             mem.device.destroy_buffer(buffer, None);
