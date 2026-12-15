@@ -187,6 +187,53 @@ pub fn read_panel(dst: &mut Vec<u32>) -> Option<OverlayPanel> {
     read_panel_from(shm()?, dst)
 }
 
+/// Grace window before `present.rs` falls back to the built-in F10 menu when the external
+/// Slint overlay worker is alive yet SHM remains `OverlayRead::Empty` after open (#514).
+pub const EMPTY_FALLBACK_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Tracks how long an active external overlay has stayed `Empty` so `present.rs` can fall back
+/// to the built-in menu without flickering during the normal ~8 ms first-frame render (#514).
+#[derive(Debug, Default)]
+pub struct EmptyFallbackGrace {
+    empty_since: Option<std::time::Instant>,
+    warned: bool,
+}
+
+impl EmptyFallbackGrace {
+    pub const fn new() -> Self {
+        Self { empty_since: None, warned: false }
+    }
+
+    /// Resets the grace timer when the overlay closes or external SHM becomes inactive.
+    pub fn reset(&mut self) {
+        self.empty_since = None;
+        self.warned = false;
+    }
+
+    /// Updates the grace tracker for one present frame.
+    ///
+    /// Returns `(use_builtin_fallback, emit_warning_once)`.
+    pub fn update(
+        &mut self,
+        ext_active: bool,
+        has_frame: bool,
+        now: std::time::Instant,
+    ) -> (bool, bool) {
+        if !ext_active || has_frame {
+            self.reset();
+            return (false, false);
+        }
+        let since = *self.empty_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= EMPTY_FALLBACK_GRACE {
+            let emit_warning = !self.warned;
+            self.warned = true;
+            (true, emit_warning)
+        } else {
+            (false, false)
+        }
+    }
+}
+
 /// Presenter-owned cache of the last consistent external overlay panel (#395).
 ///
 /// Retains the last consistent frame across `OverlayRead::Busy` (in-progress SHM writes during
@@ -601,5 +648,35 @@ mod tests {
         // Normal 1:1 screens remain exact.
         assert_eq!(destination_rect(768, 0, 512, 800, 1280, 800), (768, 0, 512, 800));
         assert_eq!(destination_rect(2304, 0, 1536, 2160, 3840, 2160), (2304, 0, 1536, 2160));
+    }
+
+    #[test]
+    fn empty_fallback_grace_triggers_builtin_menu_after_250ms_and_resets_514() {
+        let mut grace = EmptyFallbackGrace::new();
+        let t0 = std::time::Instant::now();
+
+        // While within the 250 ms grace window, stay silent and do not flicker to built-in.
+        assert_eq!(grace.update(true, false, t0), (false, false));
+        assert_eq!(
+            grace.update(true, false, t0 + std::time::Duration::from_millis(249)),
+            (false, false)
+        );
+        // Once >= 250 ms elapses with SHM still Empty, fall back and warn exactly once.
+        assert_eq!(grace.update(true, false, t0 + EMPTY_FALLBACK_GRACE), (true, true));
+        assert_eq!(
+            grace.update(true, false, t0 + EMPTY_FALLBACK_GRACE + std::time::Duration::from_millis(50)),
+            (true, false)
+        );
+        // Receiving a valid SHM frame clears fallback and resets the grace timer.
+        assert_eq!(
+            grace.update(true, true, t0 + EMPTY_FALLBACK_GRACE + std::time::Duration::from_millis(60)),
+            (false, false)
+        );
+        // Subsequent Empty starts a fresh 250 ms window.
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        assert_eq!(grace.update(true, false, t1), (false, false));
+        assert_eq!(grace.update(true, false, t1 + EMPTY_FALLBACK_GRACE), (true, true));
+        // Closing the overlay resets cleanly.
+        assert_eq!(grace.update(false, false, t1 + std::time::Duration::from_secs(1)), (false, false));
     }
 }

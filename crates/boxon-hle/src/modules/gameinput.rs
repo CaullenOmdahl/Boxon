@@ -637,7 +637,16 @@ impl Hub {
         let new = held & !HOTKEYS_HELD.swap(held, Ordering::Relaxed);
         for i in 0..12u8 {
             if new & (1 << i) != 0 {
-                boxon_gpu_vk::hotkey(0x70 + i);
+                let vk = 0x70 + i;
+                // INVARIANT (#514): Skip duplicate VK_F10 (0x79) dispatch when window_proc
+                // already handled the press within the dedup window so F10 never double-toggles.
+                if !crate::should_dispatch_poll_hotkey(
+                    vk,
+                    boxon_core::live_config::f10_handled_by_wndproc_recently(),
+                ) {
+                    continue;
+                }
+                boxon_gpu_vk::hotkey(vk);
             }
         }
         let was_open = boxon_core::live_config::is_overlay_open();

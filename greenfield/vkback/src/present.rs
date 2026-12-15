@@ -367,6 +367,7 @@ struct Presenter {
     hud_cached_rect: Option<(u32, u32, u32, u32)>,
     menu_scratch: Vec<u32>,
     ext_panel_cache: ext_overlay::PanelCache,
+    ext_fallback: ext_overlay::EmptyFallbackGrace,
     ext_config_epoch: u32,
     pacer: FramePacer,
     present_wait_fn: Option<ash::khr::present_wait::Device>,
@@ -670,9 +671,27 @@ impl Presenter {
                     .then_some(panel.ui_nits / crate::hdr::PQ_MAX_NITS);
                 (panel, seq, pq)
             });
-            (ext, None)
+            // INVARIANT (#514): If external Slint SHM stays Empty past the grace window after
+            // open, fall back to the built-in menu and warn once so inputs are never masked by an
+            // invisible overlay.
+            let (use_builtin, warn_once) =
+                self.ext_fallback.update(true, ext.is_some(), std::time::Instant::now());
+            if warn_once {
+                eprintln!(
+                    "vkback present: external overlay SHM stayed empty for >={}ms after open; falling back to built-in menu",
+                    ext_overlay::EMPTY_FALLBACK_GRACE.as_millis()
+                );
+            }
+            let builtin = if use_builtin {
+                let snap = crate::config_overlay::snapshot();
+                menu::render_menu(&snap, ew, eh, &mut self.menu_scratch)
+            } else {
+                None
+            };
+            (ext, builtin)
         } else {
             self.ext_panel_cache.reset();
+            self.ext_fallback.reset();
             let builtin = if menu_open {
                 let snap = crate::config_overlay::snapshot();
                 menu::render_menu(&snap, ew, eh, &mut self.menu_scratch)
