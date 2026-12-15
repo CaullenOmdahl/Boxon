@@ -287,14 +287,19 @@ where
             }
         }
 
-        let out_path = dest_dir.join(&rel);
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed creating parent directory for {}: {e}", rel.display()))?;
-        }
-        entry
-            .unpack(&out_path)
+        // INVARIANT (#466): Use `entry.unpack_in(dest_dir)` (not `entry.unpack(&out_path)`)
+        // so archive hardlinks resolve relative to `dest_dir` rather than the process CWD
+        // and `tar` enforces canonical `validate_inside_dst` containment across intermediate
+        // directories.
+        let unpacked = entry
+            .unpack_in(dest_dir)
             .map_err(|e| format!("Failed extracting {}: {e}", rel.display()))?;
+        if !unpacked {
+            return Err(format!(
+                "Refusing unsafe path outside destination in runtime archive: `{}`.",
+                rel.display()
+            ));
+        }
 
         extracted_count += 1;
         if extracted_count.is_multiple_of(250) {
@@ -817,6 +822,47 @@ mod tests {
         assert_eq!(
             validate_archive_rel_path(Path::new("./proton-custom/proton")).unwrap(),
             PathBuf::from("proton-custom/proton")
+        );
+    }
+
+    #[test]
+    fn extract_tar_gz_safe_handles_hardlinks_inside_dest_dir_466() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tarball_path = tmp.path().join(RUNTIME_ASSET_NAME);
+        {
+            let file = std::fs::File::create(&tarball_path).expect("create tar.gz");
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+
+            let body = b"#!/bin/sh\necho hardlink-ok\n";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(body.len() as u64);
+            hdr.set_mode(0o755);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, "proton-custom/proton", &body[..])
+                .expect("append proton");
+
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Link);
+            link_hdr.set_size(0);
+            link_hdr.set_mode(0o755);
+            builder
+                .append_link(&mut link_hdr, "proton-custom/proton-link", "proton-custom/proton")
+                .expect("append hardlink");
+
+            let enc = builder.into_inner().expect("finish tar");
+            enc.finish().expect("finish gz");
+        }
+
+        let staging = tmp.path().join("staging");
+        let cancel = AtomicBool::new(false);
+        let root = extract_tar_gz_safe(&tarball_path, &staging, &cancel, &mut |_| {})
+            .expect("hardlink archive must extract cleanly via unpack_in");
+        assert!(root.join("proton").is_file());
+        assert_eq!(
+            std::fs::read_to_string(root.join("proton-link")).expect("read hardlinked file"),
+            "#!/bin/sh\necho hardlink-ok\n"
         );
     }
 }
