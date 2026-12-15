@@ -110,6 +110,8 @@ pub struct PortablePreset {
     pub sharpen: f32,
     pub aniso: String,
     pub mip_drop: u8,
+    #[serde(default, deserialize_with = "crate::config::deserialize_max_tex_dim")]
+    pub max_tex_dim: u32,
     #[serde(deserialize_with = "crate::config::deserialize_streaming_budget_mb")]
     pub streaming_budget_mb: u32,
     pub shadow_scale: String,
@@ -160,6 +162,7 @@ impl PortablePreset {
             sharpen: cfg.sharpen,
             aniso: cfg.aniso.clone(),
             mip_drop: cfg.mip_drop,
+            max_tex_dim: cfg.max_tex_dim,
             streaming_budget_mb: cfg.streaming_budget_mb,
             shadow_scale: cfg.shadow_scale.clone(),
             rt_enabled: cfg.rt_enabled,
@@ -219,14 +222,10 @@ impl PortablePreset {
             _ => "off",
         }
         .to_owned();
-        self.mip_drop = self.mip_drop.min(2);
+        self.mip_drop = self.mip_drop.min(3);
+        self.max_tex_dim = crate::config::normalize_max_tex_dim(self.max_tex_dim);
         self.streaming_budget_mb = self.streaming_budget_mb.min(16384);
-        self.shadow_scale = if self.shadow_scale.trim().eq_ignore_ascii_case("half") {
-            "half"
-        } else {
-            "native"
-        }
-        .to_owned();
+        self.shadow_scale = crate::config::normalize_shadow_scale(&self.shadow_scale).to_owned();
         self.vrs_mode = normalize_vrs_mode(&self.vrs_mode).to_owned();
         self.dynamic_profile = normalize_dynamic_profile(&self.dynamic_profile).to_owned();
         self.hdr_mode = normalize_hdr_mode(&self.hdr_mode).to_owned();
@@ -305,6 +304,14 @@ impl PortablePreset {
                 match self.mip_drop {
                     0 => "Native".to_owned(),
                     n => format!("Drop {n} mip level{}", if n == 1 { "" } else { "s" }),
+                },
+            ),
+            (
+                "max_tex_dim",
+                "Max texture size",
+                match self.max_tex_dim {
+                    0 => "Off (Native)".to_owned(),
+                    dim => format!("{dim} px"),
                 },
             ),
             (
@@ -667,6 +674,7 @@ pub fn apply_preset(cfg: &mut GlobalConfig, preset: &PortablePreset) {
     cfg.sharpen = p.sharpen;
     cfg.aniso = p.aniso;
     cfg.mip_drop = p.mip_drop;
+    cfg.max_tex_dim = p.max_tex_dim;
     cfg.streaming_budget_mb = p.streaming_budget_mb;
     cfg.shadow_scale = p.shadow_scale;
     cfg.rt_enabled = p.rt_enabled;
@@ -697,6 +705,7 @@ fn same_tuning(a: &PortablePreset, b: &PortablePreset) -> bool {
         && close(a.sharpen, b.sharpen)
         && a.aniso == b.aniso
         && a.mip_drop == b.mip_drop
+        && a.max_tex_dim == b.max_tex_dim
         && a.streaming_budget_mb == b.streaming_budget_mb
         && a.shadow_scale == b.shadow_scale
         && a.rt_enabled == b.rt_enabled
@@ -1396,8 +1405,8 @@ mod tests {
             ("1920x1080", "blit", 1.0, "off")
         );
         assert_eq!(
-            (p.mip_drop, p.streaming_budget_mb, p.shadow_scale.as_str()),
-            (2, 16384, "native")
+            (p.mip_drop, p.max_tex_dim, p.streaming_budget_mb, p.shadow_scale.as_str()),
+            (3, 0, 16384, "native")
         );
         assert_eq!(
             (

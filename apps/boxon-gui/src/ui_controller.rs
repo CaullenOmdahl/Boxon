@@ -87,7 +87,8 @@ const SCALING_FILTER_VALUES: [&str; 3] = ["scale", "spatial", "blit"];
 const VSYNC_VALUES: [&str; 3] = ["fifo", "mailbox", "immediate"];
 const ANISO_VALUES: [&str; 4] = ["off", "4x", "8x", "16x"];
 const SHARPEN_VALUES: [f32; 4] = [0.0, 0.25, 0.50, 0.75];
-const SHADOW_VALUES: [&str; 2] = ["half", "native"];
+const SHADOW_VALUES: [&str; 3] = ["quarter", "half", "native"];
+const MAX_TEX_DIM_VALUES: [u32; 5] = [0, 2048, 1024, 512, 256];
 const TRIGGER_VALUES: [&str; 4] = ["off", "weak", "medium", "strong"];
 const LIGHTBAR_VALUES: [&str; 7] = ["dynamic", "off", "blue", "red", "green", "white", "purple"];
 const RUMBLE_GAIN_VALUES: [f32; 5] = [-12.0, -6.0, -3.0, 0.0, 3.0];
@@ -2028,8 +2029,13 @@ impl ControllerState {
                         set_sel(item, &["Off", "Low", "Medium", "High"], idx);
                     }
                     "tune.shadow-quality" => {
-                        let idx = usize::from(cfg.shadow_scale != "half");
-                        set_sel(item, &["Half (faster)", "Native (100%)"], idx);
+                        let norm = crate::config::normalize_shadow_scale(&cfg.shadow_scale);
+                        let idx = SHADOW_VALUES.iter().position(|v| *v == norm).unwrap_or(2);
+                        set_sel(
+                            item,
+                            &["Quarter (fastest)", "Half (faster)", "Native (100%)"],
+                            idx,
+                        );
                     }
                     "tune.vrs" => {
                         item.checked = !cfg.vrs_mode.eq_ignore_ascii_case("off");
@@ -2347,8 +2353,20 @@ impl ControllerState {
                         set_sel(item, &["32 MB", "64 MB", "128 MB", "256 MB"], idx);
                     }
                     "dev.mip-drop" => {
-                        let idx = usize::from(cfg.mip_drop.min(2));
-                        set_sel(item, &["0 (Native)", "1", "2"], idx);
+                        let idx = usize::from(cfg.mip_drop.min(3));
+                        set_sel(item, &["0 (Native)", "1", "2", "3 (Lowest)"], idx);
+                    }
+                    "dev.max-tex-dim" => {
+                        let norm = crate::config::normalize_max_tex_dim(cfg.max_tex_dim);
+                        let idx = MAX_TEX_DIM_VALUES
+                            .iter()
+                            .position(|v| *v == norm)
+                            .unwrap_or(0);
+                        set_sel(
+                            item,
+                            &["Off (Native)", "2048 px", "1024 px", "512 px", "256 px"],
+                            idx,
+                        );
                     }
                     "dev.lod-dither" => item.checked = cfg.quad_sample_fades,
                     "dev.binary-path" => {
@@ -3229,7 +3247,8 @@ impl ControllerState {
                 cfg.sharpen = SHARPEN_VALUES[next];
             }
             "tune.shadow-quality" => {
-                let cur = usize::from(cfg.shadow_scale != "half");
+                let norm = crate::config::normalize_shadow_scale(&cfg.shadow_scale);
+                let cur = SHADOW_VALUES.iter().position(|v| *v == norm).unwrap_or(2);
                 let next = wrap_step(cur, SHADOW_VALUES.len(), delta);
                 cfg.shadow_scale = SHADOW_VALUES[next].to_owned();
             }
@@ -3361,8 +3380,17 @@ impl ControllerState {
                 cfg.refresh_mb = DETILE_BUDGET_VALUES[next];
             }
             "dev.mip-drop" => {
-                let next = wrap_step(usize::from(cfg.mip_drop.min(2)), 3, delta);
+                let next = wrap_step(usize::from(cfg.mip_drop.min(3)), 4, delta);
                 cfg.mip_drop = next as u8;
+            }
+            "dev.max-tex-dim" => {
+                let norm = crate::config::normalize_max_tex_dim(cfg.max_tex_dim);
+                let cur = MAX_TEX_DIM_VALUES
+                    .iter()
+                    .position(|v| *v == norm)
+                    .unwrap_or(0);
+                let next = wrap_step(cur, MAX_TEX_DIM_VALUES.len(), delta);
+                cfg.max_tex_dim = MAX_TEX_DIM_VALUES[next];
             }
             "dev.lod-dither" => {
                 cfg.quad_sample_fades = !cfg.quad_sample_fades;
@@ -7037,5 +7065,36 @@ mod tests {
         assert_eq!(s.get_sheet(), SheetKind::None);
         assert!(ctrl.inner.borrow().pending_local_report_id.is_none());
         assert!(s.get_report_text().is_empty());
+    }
+
+    #[test]
+    fn low_vram_controls_step_end_to_end_into_overlay_conf_503() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().unwrap();
+        let ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+        let s = app.global::<AppState>();
+
+        // Step shadow quality from native (idx 2) -> quarter (idx 0) via +1 wrap.
+        s.invoke_step(SharedString::from("tune.shadow-quality"), 1);
+        // Step mip drop from 0 -> 3 via -1 wrap.
+        s.invoke_step(SharedString::from("dev.mip-drop"), -1);
+        // Step max_tex_dim from 0 (idx 0) -> 512 (idx 3) via +3 steps.
+        for _ in 0..3 {
+            s.invoke_step(SharedString::from("dev.max-tex-dim"), 1);
+        }
+        ctrl.drive_pending();
+
+        let cfg = core.config();
+        assert_eq!(cfg.shadow_scale, "quarter");
+        assert_eq!(cfg.mip_drop, 3);
+        assert_eq!(cfg.max_tex_dim, 512);
+
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body.contains("shadow_scale = quarter\n"), "overlay.conf:\n{body}");
+        assert!(body.contains("mip_drop = 3\n"), "overlay.conf:\n{body}");
+        assert!(body.contains("max_tex_dim = 512\n"), "overlay.conf:\n{body}");
     }
 }

@@ -860,68 +860,87 @@ pub fn recommend_settings(
 }
 
 /// Monotonic quality ladder step (`0..=5`) shared by [`recommend_settings_measured`].
+///
+/// INVARIANT (#503): Steps 0–2 target low-VRAM playability (`<= 8 GiB` physical / `<= 6 GiB`
+/// usable) with RT off and texture/shadow headroom (`max_tex_dim`, `mip_drop`, `shadow_scale`),
+/// while Steps 3–5 (`>= 10–16 GiB`) preserve full fidelity (`rt_enabled = true`, `max_tex_dim = 0`,
+/// `mip_drop = 0`, `shadow_scale = "native"`).
 #[derive(Debug, Clone, Copy)]
 struct QualityStepSpec {
     console_profile: &'static str,
+    rt_enabled: bool,
     render_scale: f32,
     shadow_scale: &'static str,
     mip_drop: u8,
+    max_tex_dim: u32,
     aniso_discrete: &'static str,
     aniso_integrated: &'static str,
 }
 
 const QUALITY_LADDER: [QualityStepSpec; 6] = [
-    // Step 0: iGPU / < 6 GB VRAM / very low measured throughput
+    // Step 0: iGPU / < 6 GB VRAM / very low measured throughput — low-VRAM playability tier (#503)
     QualityStepSpec {
         console_profile: "series-s",
-        render_scale: 0.67,
-        shadow_scale: "half",
-        mip_drop: 1,
+        rt_enabled: false,
+        render_scale: 0.50,
+        shadow_scale: "quarter",
+        mip_drop: 2,
+        max_tex_dim: 512,
         aniso_discrete: "4x",
         aniso_integrated: "4x",
     },
-    // Step 1: 6 GB discrete / 8 GB or unknown VRAM conservative / entry throughput
+    // Step 1: 6 GB discrete / 8 GB or unknown VRAM conservative / entry throughput — playability tier (#503)
     QualityStepSpec {
         console_profile: "series-s",
+        rt_enabled: false,
         render_scale: 0.67,
-        shadow_scale: "native",
-        mip_drop: 0,
+        shadow_scale: "half",
+        mip_drop: 1,
+        max_tex_dim: 1024,
         aniso_discrete: "8x",
         aniso_integrated: "4x",
     },
     // Step 2: 8 GB discrete with strong measured throughput or Visuals30
     QualityStepSpec {
         console_profile: "series-s",
+        rt_enabled: false,
         render_scale: 0.75,
         shadow_scale: "native",
         mip_drop: 0,
+        max_tex_dim: 0,
         aniso_discrete: "16x",
         aniso_integrated: "8x",
     },
     // Step 3: >= 10 GB discrete at midrange throughput (or unmeasured 10–12 GB)
     QualityStepSpec {
         console_profile: "series-x",
+        rt_enabled: true,
         render_scale: 0.75,
         shadow_scale: "native",
         mip_drop: 0,
+        max_tex_dim: 0,
         aniso_discrete: "16x",
         aniso_integrated: "8x",
     },
     // Step 4: >= 10 GB discrete at high throughput (or unmeasured 16+ GB)
     QualityStepSpec {
         console_profile: "series-x",
+        rt_enabled: true,
         render_scale: 0.90,
         shadow_scale: "native",
         mip_drop: 0,
+        max_tex_dim: 0,
         aniso_discrete: "16x",
         aniso_integrated: "8x",
     },
     // Step 5: >= 12 GB discrete with flagship measured throughput (or high + Visuals30)
     QualityStepSpec {
         console_profile: "series-x",
+        rt_enabled: true,
         render_scale: 1.00,
         shadow_scale: "native",
         mip_drop: 0,
+        max_tex_dim: 0,
         aniso_discrete: "16x",
         aniso_integrated: "8x",
     },
@@ -1039,9 +1058,11 @@ pub fn recommend_settings_measured(
     let spec = QUALITY_LADDER[step_idx];
 
     cfg.console_profile = spec.console_profile.to_owned();
+    cfg.rt_enabled = spec.rt_enabled;
     cfg.render_scale = spec.render_scale;
     cfg.shadow_scale = spec.shadow_scale.to_owned();
     cfg.mip_drop = spec.mip_drop;
+    cfg.max_tex_dim = spec.max_tex_dim;
 
     let goal_label = match goal {
         TuneGoal::Smoothness60 => "Smoothness (60 FPS)",
@@ -1072,15 +1093,24 @@ pub fn recommend_settings_measured(
         "Console & scale: {profile_pretty} @ {:.2}x for {goal_label} ({vram_label}, {probe_label}).",
         cfg.render_scale
     ));
-    if cfg.shadow_scale != "native" || cfg.mip_drop > 0 {
+    if !cfg.rt_enabled || cfg.shadow_scale != "native" || cfg.mip_drop > 0 || cfg.max_tex_dim > 0 {
+        let rt_str = if cfg.rt_enabled { "on" } else { "off" };
+        let tex_str = if cfg.max_tex_dim > 0 {
+            format!("{} px", cfg.max_tex_dim)
+        } else {
+            "native".to_owned()
+        };
         notes.push(format!(
-            "Memory & shader headroom: shadows {}, mip drop {} to keep frame times steady.",
+            "Low-VRAM playability headroom: RT {rt_str}, shadows {}, mip drop {}, max texture {tex_str}.",
             cfg.shadow_scale, cfg.mip_drop
         ));
     }
 
+    let capped_720p = step_idx == 0;
     let capped_1080p = step_idx < 3;
-    let preset = if capped_1080p {
+    let preset = if capped_720p {
+        "1280x720"
+    } else if capped_1080p {
         if p.display_height >= 1080 {
             "1920x1080"
         } else if p.display_height >= 900 {
@@ -1105,7 +1135,9 @@ pub fn recommend_settings_measured(
         p.display_width,
         p.display_height,
         p.display_hz,
-        if capped_1080p && p.display_height > 1080 {
+        if capped_720p && p.display_height > 720 {
+            " (capped at 720p for low-VRAM playability)"
+        } else if capped_1080p && p.display_height > 1080 {
             " (capped at 1080p for GPU/VRAM budget)"
         } else {
             ""
@@ -1700,15 +1732,18 @@ mod tests {
         };
         let low = recommend_settings(&base, &laptop);
         assert_eq!(low.config.console_profile, "series-s");
-        // Fixed VRAM tier inversion (#339): iGPU / < 6 GB stays at safe 0.67x, never above 8 GB dGPU.
-        assert!((low.config.render_scale - 0.67).abs() < 0.001);
-        assert_eq!(low.config.shadow_scale, "half");
-        assert_eq!(low.config.mip_drop, 1);
+        // Low-VRAM playability tier (#339, #503): iGPU / < 6 GB uses 0.50x, RT off, quarter
+        // shadows, mip_drop 2, max_tex_dim 512, and 720p output — never above 8 GB dGPU.
+        assert!(!low.config.rt_enabled);
+        assert!((low.config.render_scale - 0.50).abs() < 0.001);
+        assert_eq!(low.config.shadow_scale, "quarter");
+        assert_eq!(low.config.mip_drop, 2);
+        assert_eq!(low.config.max_tex_dim, 512);
         assert!((low.config.sharpen - 0.2).abs() < 0.001);
         assert_eq!(low.config.aniso, "4x");
         assert_eq!(low.config.refresh_mb, 32);
         assert_eq!(low.config.present_mode, "fifo");
-        assert_eq!(low.config.output_resolution, "1920x1080");
+        assert_eq!(low.config.output_resolution, "1280x720");
         assert_eq!(low.config.fps_limit, 60);
     }
 
@@ -1931,13 +1966,24 @@ mod tests {
             },
         ];
 
-        let quality_rank = |cfg: &crate::config::GlobalConfig| -> (u8, i32, u8, i8, u32) {
-            let prof = if cfg.console_profile == "series-x" { 1 } else { 0 };
-            let scale_bp = (cfg.render_scale * 1000.0).round() as i32;
-            let shadow = if cfg.shadow_scale == "native" { 1 } else { 0 };
-            let mip = -(cfg.mip_drop as i8);
-            (prof, scale_bp, shadow, mip, cfg.refresh_mb)
-        };
+        let quality_rank =
+            |cfg: &crate::config::GlobalConfig| -> (u8, u8, i32, u8, i8, u32, u32) {
+                let prof = if cfg.console_profile == "series-x" { 1 } else { 0 };
+                let rt = u8::from(cfg.rt_enabled);
+                let scale_bp = (cfg.render_scale * 1000.0).round() as i32;
+                let shadow = match cfg.shadow_scale.as_str() {
+                    "quarter" => 0,
+                    "half" => 1,
+                    _ => 2,
+                };
+                let mip = -(cfg.mip_drop as i8);
+                let max_tex = if cfg.max_tex_dim == 0 {
+                    u32::MAX
+                } else {
+                    cfg.max_tex_dim
+                };
+                (prof, rt, scale_bp, shadow, mip, max_tex, cfg.refresh_mb)
+            };
 
         for goal in [TuneGoal::Smoothness60, TuneGoal::Visuals30] {
             // Monotonic across VRAM tiers for every fixed probe.
@@ -2151,5 +2197,55 @@ mod tests {
 
         let present = x11_display_check_from_env(Some(":0"), true).expect("present display");
         assert!(present.ok);
+    }
+
+    #[test]
+    fn low_vram_auto_tune_tiers_preserve_16gb_and_scale_6gb_8gb_503() {
+        let base = crate::config::GlobalConfig::default();
+        let make = |discrete: bool, vram_mb: u64| SystemProfile {
+            gpu_name: format!("GPU {vram_mb} MiB"),
+            gpu_discrete: discrete,
+            vram_mb: Some(vram_mb),
+            cpu_threads: 12,
+            ram_mb: Some(16384),
+            display_width: 3840,
+            display_height: 2160,
+            display_hz: 60,
+            vrr_capable: false,
+            mailbox_supported: true,
+            gamescope_available: false,
+        };
+
+        // < 6 GiB discrete / iGPU -> Step 0 low-VRAM playability tier.
+        let low = recommend_settings(&base, &make(true, 4096));
+        assert_eq!(low.config.console_profile, "series-s");
+        assert!(!low.config.rt_enabled);
+        assert!((low.config.render_scale - 0.50).abs() < 0.001);
+        assert_eq!(low.config.shadow_scale, "quarter");
+        assert_eq!(low.config.mip_drop, 2);
+        assert_eq!(low.config.max_tex_dim, 512);
+        assert_eq!(low.config.output_resolution, "1280x720");
+
+        // 6–8 GiB discrete (conservative unmeasured) -> Step 1 playability tier.
+        for vram in [6144, 8192] {
+            let mid = recommend_settings(&base, &make(true, vram));
+            assert_eq!(mid.config.console_profile, "series-s", "vram {vram}");
+            assert!(!mid.config.rt_enabled, "vram {vram}");
+            assert!((mid.config.render_scale - 0.67).abs() < 0.001, "vram {vram}");
+            assert_eq!(mid.config.shadow_scale, "half", "vram {vram}");
+            assert_eq!(mid.config.mip_drop, 1, "vram {vram}");
+            assert_eq!(mid.config.max_tex_dim, 1024, "vram {vram}");
+            assert_eq!(mid.config.output_resolution, "1920x1080", "vram {vram}");
+        }
+
+        // 16 GiB discrete stays strictly untouched (full Series X + RT on + native textures/shadows).
+        let big = recommend_settings(&base, &make(true, 16384));
+        assert_eq!(big.config.console_profile, "series-x");
+        assert!(big.config.rt_enabled);
+        assert!((big.config.render_scale - 0.90).abs() < 0.001);
+        assert_eq!(big.config.shadow_scale, "native");
+        assert_eq!(big.config.mip_drop, 0);
+        assert_eq!(big.config.max_tex_dim, 0);
+        assert_eq!(big.config.output_resolution, "3840x2160");
     }
 }

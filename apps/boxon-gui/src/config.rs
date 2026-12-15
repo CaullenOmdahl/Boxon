@@ -52,11 +52,18 @@ pub struct GlobalConfig {
     /// `scale`. Legacy `upscaler` / `present_filter` keys are migrated by [`GlobalConfig::migrate`].
     #[serde(deserialize_with = "deserialize_scaling_filter")]
     pub scaling_filter: String,
+    /// Number of top texture mip levels to skip (`0..=3`, #129, #503). `0` is native.
     pub mip_drop: u8,
+    /// Optional cap on the longest texture dimension in pixels (`0` = off/native, or `256..=8192`,
+    /// #129, #503). Preserves small UI/HUD textures (`<= max_tex_dim`) at full resolution while
+    /// capping large streamed textures. `"off"` / `"auto"` are accepted in TOML as well as `0`.
+    #[serde(default, deserialize_with = "deserialize_max_tex_dim")]
+    pub max_tex_dim: u32,
     /// Texture streaming budget in MiB; `0` is `auto` (sized from the card's VRAM tier by
     /// `vkback`, #272). `auto` is accepted in the TOML as well as `0`.
     #[serde(deserialize_with = "deserialize_streaming_budget_mb")]
     pub streaming_budget_mb: u32,
+    /// Shadow map resolution scale (`"quarter"`, `"half"`, or `"native"`, #129, #503).
     pub shadow_scale: String,
     pub rt_enabled: bool,
     /// Variable Rate Shading (#214): `native` (the title's own rates) or `off` (forced 1x1). Series profiles lock `native`.
@@ -207,6 +214,7 @@ impl Default for GlobalConfig {
             launch_mode: "normal".to_owned(),
             scaling_filter: "scale".to_owned(),
             mip_drop: 0,
+            max_tex_dim: 0,
             streaming_budget_mb: 0,
             shadow_scale: "native".to_owned(),
             rt_enabled: true,
@@ -317,6 +325,7 @@ impl GlobalConfig {
         self.present_mode = "mailbox".to_owned();
         self.shadow_scale = "native".to_owned();
         self.mip_drop = 0;
+        self.max_tex_dim = 0;
         self.streaming_budget_mb = 0;
         self.sharpen = 0.0;
         self.aniso = "off".to_owned();
@@ -351,6 +360,7 @@ impl GlobalConfig {
         self.present_mode = "immediate".to_owned();
         self.shadow_scale = "half".to_owned();
         self.mip_drop = 1;
+        self.max_tex_dim = 0;
         self.streaming_budget_mb = 0;
         self.sharpen = 0.0;
         self.aniso = "off".to_owned();
@@ -400,6 +410,7 @@ impl GlobalConfig {
             &self.present_mode,
             &self.shadow_scale,
             self.mip_drop,
+            self.max_tex_dim,
             self.streaming_budget_mb,
             self.sharpen,
             &self.aniso,
@@ -464,6 +475,7 @@ pub struct EffectiveConfig {
     pub sharpen: f32,
     pub aniso: String,
     pub mip_drop: u8,
+    pub max_tex_dim: u32,
     pub streaming_budget_mb: u32,
     pub shadow_scale: String,
     pub rt_enabled: bool,
@@ -532,9 +544,13 @@ impl EffectiveConfig {
             scaling_filter: global.resolved_scaling_filter().to_owned(),
             sharpen: global.sharpen,
             aniso: global.aniso.clone(),
-            mip_drop: global.mip_drop.min(2),
+            // INVARIANT (#503): `mip_drop` passes `0..=3`, `max_tex_dim` passes `0 | 256..=8192`,
+            // and `shadow_scale` preserves `"quarter"` alongside `"half"` and `"native"`,
+            // matching `vkback::config_overlay::apply_conf_text`.
+            mip_drop: global.mip_drop.min(3),
+            max_tex_dim: normalize_max_tex_dim(global.max_tex_dim),
             streaming_budget_mb: global.streaming_budget_mb.min(16384),
-            shadow_scale: global.shadow_scale.clone(),
+            shadow_scale: normalize_shadow_scale(&global.shadow_scale).to_owned(),
             rt_enabled: global.rt_enabled,
             vrs_mode: normalize_vrs_mode(&global.vrs_mode).to_owned(),
             dynamic_profile: normalize_dynamic_profile(&global.dynamic_profile).to_owned(),
@@ -570,6 +586,7 @@ impl EffectiveConfig {
             &self.present_mode,
             &self.shadow_scale,
             self.mip_drop,
+            self.max_tex_dim,
             self.streaming_budget_mb,
             self.sharpen,
             &self.aniso,
@@ -610,7 +627,9 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
     out.legacy_upscaler = None;
     out.legacy_present_filter = None;
     out.mip_drop = eff.mip_drop;
+    out.max_tex_dim = eff.max_tex_dim;
     out.streaming_budget_mb = eff.streaming_budget_mb;
+    out.shadow_scale = eff.shadow_scale.clone();
     out.vrs_mode = eff.vrs_mode.clone();
     out.dynamic_profile = eff.dynamic_profile.clone();
     out.trigger_haptics = eff.trigger_haptics.clone();
@@ -631,6 +650,7 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
         out.sharpen = 0.0;
         out.aniso = "off".to_owned();
         out.mip_drop = 0;
+        out.max_tex_dim = 0;
         out.streaming_budget_mb = 0;
         out.shadow_scale = "native".to_owned();
         out.rt_enabled = eff.launch_mode.eq_ignore_ascii_case("portwatch_rt_on");
@@ -876,6 +896,54 @@ where
                 "streaming_budget_mb must be `auto` or a number of MiB, got `{t}`"
             ))
         }),
+    }
+}
+
+/// Normalizes `shadow_scale` to `"quarter"`, `"half"`, or `"native"` (#503),
+/// matching `vkback::config_overlay::apply_conf_text`.
+pub fn normalize_shadow_scale(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "quarter" | "25" => "quarter",
+        "half" | "50" => "half",
+        _ => "native",
+    }
+}
+
+/// Normalizes `max_tex_dim` (`0` = off/native, or `256..=8192` px, #503),
+/// matching `vkback::config_overlay::apply_conf_text`.
+pub fn normalize_max_tex_dim(raw: u32) -> u32 {
+    if (256..=8192).contains(&raw) { raw } else { 0 }
+}
+
+pub(crate) fn deserialize_max_tex_dim<'de, D>(
+    deserializer: D,
+) -> std::result::Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Num(i64),
+        Text(String),
+    }
+    match Repr::deserialize(deserializer)? {
+        Repr::Num(n) => Ok(u32::try_from(n).map_or(0, normalize_max_tex_dim)),
+        Repr::Text(t) => {
+            let trimmed = t.trim();
+            if trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("auto")
+                || trimmed == "0"
+            {
+                Ok(0)
+            } else if let Ok(dim) = trimmed.parse::<u32>() {
+                Ok(normalize_max_tex_dim(dim))
+            } else {
+                Err(serde::de::Error::custom(format!(
+                    "max_tex_dim must be `off` or a pixel dimension (256..=8192), got `{t}`"
+                )))
+            }
+        }
     }
 }
 
@@ -1197,6 +1265,7 @@ pub fn locked_profile(
     present_mode: &str,
     shadow_scale: &str,
     mip_drop: u8,
+    max_tex_dim: u32,
     streaming_budget_mb: u32,
     sharpen: f32,
     aniso: &str,
@@ -1216,8 +1285,9 @@ pub fn locked_profile(
         && normalize_scaling_filter(scaling_filter) == "scale"
         && fps_title_native
         && present_mode.trim().eq_ignore_ascii_case("mailbox")
-        && shadow_scale.trim().eq_ignore_ascii_case("native")
+        && normalize_shadow_scale(shadow_scale) == "native"
         && mip_drop == 0
+        && normalize_max_tex_dim(max_tex_dim) == 0
         && streaming_budget_mb == 0
         && sharpen <= 0.05
         && aniso.trim().eq_ignore_ascii_case("off")
@@ -1243,8 +1313,9 @@ pub fn locked_profile(
         && !fps_title_native
         && fps_limit == 0
         && present_mode.trim().eq_ignore_ascii_case("immediate")
-        && shadow_scale.trim().eq_ignore_ascii_case("half")
+        && normalize_shadow_scale(shadow_scale) == "half"
         && mip_drop == 1
+        && normalize_max_tex_dim(max_tex_dim) == 0
         && streaming_budget_mb == 0
         && sharpen <= 0.05
         && aniso.trim().eq_ignore_ascii_case("off")
@@ -1303,16 +1374,16 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
     };
     let profile_mode = cfg.locked_profile().unwrap_or("custom");
     let scale = format!("{:.2}", cfg.render_scale.clamp(0.5, 1.0));
-    let mip_drop = cfg.mip_drop.min(2);
+    let mip_drop = cfg.mip_drop.min(3);
+    let max_tex_dim = match normalize_max_tex_dim(cfg.max_tex_dim) {
+        0 => "off".to_owned(),
+        dim => dim.to_string(),
+    };
     let streaming_budget_mb = match cfg.streaming_budget_mb.min(16384) {
         0 => "auto".to_owned(),
         mb => mb.to_string(),
     };
-    let shadow_scale = if cfg.shadow_scale.trim().eq_ignore_ascii_case("half") {
-        "half"
-    } else {
-        "native"
-    };
+    let shadow_scale = normalize_shadow_scale(&cfg.shadow_scale);
     let rt_enabled = if cfg.rt_enabled { "true" } else { "false" };
     let vrs_mode = normalize_vrs_mode(&cfg.vrs_mode);
     let quad_sample_fades = if cfg.quad_sample_fades { "on" } else { "off" };
@@ -1349,6 +1420,7 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
          profile_mode = {profile_mode}\n\
          fps_limit = {fps_str}\n\
          mip_drop = {mip_drop}\n\
+         max_tex_dim = {max_tex_dim}\n\
          streaming_budget_mb = {streaming_budget_mb}\n\
          shadow_scale = {shadow_scale}\n\
          rt_enabled = {rt_enabled}\n\
@@ -2394,6 +2466,7 @@ mod tests {
             ("rt_enabled", |c| c.rt_enabled = true),
             ("shadow_scale", |c| c.shadow_scale = "native".into()),
             ("mip_drop", |c| c.mip_drop = 0),
+            ("max_tex_dim", |c| c.max_tex_dim = 512),
             ("quad_sample_fades", |c| c.quad_sample_fades = true),
             ("xdsp_reverb", |c| c.xdsp_reverb = true),
             ("scaling_filter", |c| c.scaling_filter = "scale".into()),
@@ -2414,6 +2487,57 @@ mod tests {
                 None,
                 "mutating {label} on Whiskey must transition to Custom"
             );
+        }
+    }
+
+    #[test]
+    fn low_vram_playability_knobs_serialize_and_lock_cleanly_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = GlobalConfig {
+            mip_drop: 3,
+            max_tex_dim: 512,
+            shadow_scale: "quarter".to_owned(),
+            rt_enabled: false,
+            ..GlobalConfig::default()
+        };
+
+        let eff = EffectiveConfig::resolve(&cfg, None);
+        assert_eq!(eff.mip_drop, 3);
+        assert_eq!(eff.max_tex_dim, 512);
+        assert_eq!(eff.shadow_scale, "quarter");
+
+        write_overlay_conf(dir.path(), &effective_overlay_config(&cfg, &eff)).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body.contains("mip_drop = 3\n"), "overlay.conf:\n{body}");
+        assert!(body.contains("max_tex_dim = 512\n"), "overlay.conf:\n{body}");
+        assert!(body.contains("shadow_scale = quarter\n"), "overlay.conf:\n{body}");
+
+        // PortWatch resets all three low-VRAM playability knobs deterministically.
+        let mut pw_cfg = cfg.clone();
+        pw_cfg.launch_mode = "portwatch_rt_on".to_owned();
+        let pw_eff = EffectiveConfig::resolve(&pw_cfg, None);
+        let pw_ov = effective_overlay_config(&pw_cfg, &pw_eff);
+        assert_eq!(pw_ov.mip_drop, 0);
+        assert_eq!(pw_ov.max_tex_dim, 0);
+        assert_eq!(pw_ov.shadow_scale, "native");
+
+        // TOML deserializes `"off"` / `"auto"` / numeric / out-of-range max_tex_dim cleanly.
+        let parsed_off: GlobalConfig = toml::from_str("max_tex_dim = \"off\"\n").unwrap();
+        assert_eq!(parsed_off.max_tex_dim, 0);
+        let parsed_auto: GlobalConfig = toml::from_str("max_tex_dim = \"auto\"\n").unwrap();
+        assert_eq!(parsed_auto.max_tex_dim, 0);
+        let parsed_num: GlobalConfig = toml::from_str("max_tex_dim = 1024\n").unwrap();
+        assert_eq!(parsed_num.max_tex_dim, 1024);
+        let parsed_oob: GlobalConfig = toml::from_str("max_tex_dim = 64\n").unwrap();
+        assert_eq!(parsed_oob.max_tex_dim, 0);
+
+        // Mutating max_tex_dim on locked console profiles transitions cleanly to Custom.
+        for id in ["series-s", "series-x"] {
+            let mut locked = GlobalConfig::default();
+            assert!(locked.apply_locked_profile(id));
+            assert_eq!(locked.locked_profile(), Some(id));
+            locked.max_tex_dim = 1024;
+            assert_eq!(locked.locked_profile(), None, "{id} with max_tex_dim must be Custom");
         }
     }
 }

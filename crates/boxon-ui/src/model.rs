@@ -261,8 +261,8 @@ pub fn tune_sections(opts: TuneOptions) -> Vec<SettingSection> {
             "tune.shadow-quality",
             "Shadow quality",
             "Higher settings draw sharper, more detailed shadows.",
-            &["Half (faster)", "Native (100%)"],
-            1,
+            &["Quarter (fastest)", "Half (faster)", "Native (100%)"],
+            2,
         ),
         toggle(
             "tune.vrs",
@@ -607,7 +607,14 @@ fn developer_items() -> Vec<SettingItem> {
             "dev.mip-drop",
             "Mip drop",
             "Skips the largest texture levels.",
-            &["0 (Native)", "1", "2"],
+            &["0 (Native)", "1", "2", "3 (Lowest)"],
+            0,
+        ),
+        selector(
+            "dev.max-tex-dim",
+            "Max texture size",
+            "Caps large streamed textures while keeping small UI/HUD sharp.",
+            &["Off (Native)", "2048 px", "1024 px", "512 px", "256 px"],
             0,
         ),
         toggle(
