@@ -386,4 +386,39 @@ mod tests {
             "hint bar text/glyphs clipped into right padding at 1280x800 ({clipped_right} pixels)"
         );
     }
+
+    #[test]
+    fn input_during_pending_resettle_does_not_drop_focus_move_500() {
+        use crate::{SettingItem, SettingKind};
+        use slint::{ModelRc, VecModel};
+
+        assert!(install_headless_platform());
+        let mut renderer = OverlayRenderer::new(1280, 720).expect("overlay renderer");
+        let os = renderer.ui().global::<OverlayState>();
+        os.set_items(ModelRc::new(VecModel::from(vec![
+            SettingItem {
+                id: "overlay.preset".into(),
+                label: "Preset".into(),
+                kind: SettingKind::Selector,
+                ..Default::default()
+            },
+            SettingItem {
+                id: "overlay.fps-limit".into(),
+                label: "Frame rate limit".into(),
+                kind: SettingKind::Selector,
+                ..Default::default()
+            },
+        ])));
+        // Simulate opening the overlay: invalidate() + render_if_dirty() arms the deferred
+        // `resettle` pass for the next pump. A synchronous NavInput::Down arriving before the next
+        // pump must NOT trigger begin_rebuild() and drop the navigation input.
+        renderer.binding().invalidate();
+        let _ = renderer.render_if_dirty();
+        let outcome = renderer.handle_input(NavInput::Down);
+        assert_eq!(
+            outcome,
+            NavOutcome::Moved("overlay.fps-limit".into()),
+            "NavInput::Down during pending resettle must move focus instead of dropping input (#500)"
+        );
+    }
 }
