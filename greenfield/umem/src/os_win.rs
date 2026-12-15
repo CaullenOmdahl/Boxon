@@ -1,5 +1,13 @@
 //! Native Windows (`VirtualAlloc2` placeholders + `CreateFileMapping2`/`MapViewOfFile3` +
 //! `VK_EXT_external_memory_host`) platform backend for `umem`.
+//!
+//! Ownership & threading:
+//! - A process-global `Mutex<VmTracker>` serializes placeholder split/coalesce and section view
+//!   map/unmap mutations so `VirtualAlloc2`, `MapViewOfFile3`, `UnmapViewOfFile2`, and
+//!   `VirtualFree` never race on overlapping placeholder ranges.
+//! - Section views are always mapped with `PAGE_READWRITE` in `MapViewOfFile3` and then narrowed
+//!   via `VirtualProtect` when `Prot::None` or `Prot::Read` is requested (`#493`), ensuring
+//!   subsequent `protect_range` upgrades to `PAGE_READWRITE` remain valid under Windows VAD rules.
 
 use crate::{memreport, os_err, Error, Kind, Memory, Prot, RawChunk, Result};
 use ash::vk;
@@ -127,6 +135,22 @@ fn prot_flags(p: Prot) -> PAGE_PROTECTION_FLAGS {
         Prot::None => PAGE_NOACCESS,
         Prot::Read => PAGE_READONLY,
         Prot::ReadWrite => PAGE_READWRITE,
+    }
+}
+
+/// Returns `(initial_map_prot, post_map_virtual_protect)` for `MapViewOfFile3`.
+///
+/// INVARIANT (#493): `MapViewOfFile3` must always receive `PAGE_READWRITE` as its initial view
+/// protection, and any narrower requested `Prot` (`Prot::None` / `Prot::Read`) must be applied
+/// immediately afterward via `VirtualProtect`. Passing `PAGE_NOACCESS` directly to
+/// `MapViewOfFile3` either fails with `ERROR_INVALID_PARAMETER` (87) or caps the view's VAD
+/// protection so a later `VirtualProtect(..., PAGE_READWRITE)` fails with error 87 (and likewise
+/// `PAGE_READONLY` blocks later upgrades to `PAGE_READWRITE`).
+fn map_view_prot_plan(prot: Prot) -> (PAGE_PROTECTION_FLAGS, Option<PAGE_PROTECTION_FLAGS>) {
+    match prot {
+        Prot::ReadWrite => (PAGE_READWRITE, None),
+        Prot::Read => (PAGE_READWRITE, Some(PAGE_READONLY)),
+        Prot::None => (PAGE_READWRITE, Some(PAGE_NOACCESS)),
     }
 }
 
@@ -454,6 +478,11 @@ impl VmTracker {
         }
     }
 
+    /// Replaces the placeholder at `[dst, dst + len)` with a section view at `off`, applying any
+    /// narrower protection (`Prot::None` / `Prot::Read`) via `VirtualProtect` after mapping
+    /// `PAGE_READWRITE` (see `map_view_prot_plan` / `INVARIANT (#493)`).
+    ///
+    /// On failure, restores and coalesces the placeholder at `[dst, dst + len)` before returning.
     unsafe fn map_view_internal(
         &mut self,
         section: &Arc<SectionHandle>,
@@ -463,6 +492,7 @@ impl VmTracker {
         prot: Prot,
     ) -> Result<()> {
         let alloc_base = self.take_placeholder(dst, len)?;
+        let (map_prot, post_prot) = map_view_prot_plan(prot);
         let res = MapViewOfFile3(
             section.0,
             GetCurrentProcess(),
@@ -470,7 +500,7 @@ impl VmTracker {
             off,
             len,
             MEM_REPLACE_PLACEHOLDER,
-            prot_flags(prot),
+            map_prot,
             null_mut(),
             0,
         );
@@ -478,6 +508,15 @@ impl VmTracker {
             let err = os_err();
             self.insert_placeholder_and_coalesce(dst, dst + len, alloc_base);
             return Err(err);
+        }
+        if let Some(target_prot) = post_prot {
+            let mut old: PAGE_PROTECTION_FLAGS = 0;
+            if VirtualProtect(dst as *const c_void, len, target_prot, &mut old) == 0 {
+                let err = os_err();
+                let _ = UnmapViewOfFile2(GetCurrentProcess(), res, MEM_PRESERVE_PLACEHOLDER);
+                self.insert_placeholder_and_coalesce(dst, dst + len, alloc_base);
+                return Err(err);
+            }
         }
         self.views.insert(
             dst,
@@ -1335,6 +1374,78 @@ mod tests {
             assert!(!tr.privates.contains_key(&mid));
             let ph = tr.placeholders.get(&base).expect("coalesced back into base");
             assert_eq!(ph.end, base + (3 * WIN_GRAN) as usize);
+            tr.placeholders.remove(&base);
+            assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn map_view_prot_plan_uses_rw_initial_and_downgrades_493() {
+        assert_eq!(map_view_prot_plan(Prot::ReadWrite), (PAGE_READWRITE, None));
+        assert_eq!(
+            map_view_prot_plan(Prot::Read),
+            (PAGE_READWRITE, Some(PAGE_READONLY))
+        );
+        assert_eq!(
+            map_view_prot_plan(Prot::None),
+            (PAGE_READWRITE, Some(PAGE_NOACCESS))
+        );
+    }
+
+    #[test]
+    fn map_view_noaccess_and_readonly_can_upgrade_to_rw_493() {
+        let base = reserve(None, 2 * WIN_GRAN).expect("reserve 128 KiB placeholder");
+        let second = base + WIN_GRAN as usize;
+        let section = unsafe { create_section(2 * WIN_GRAN) }.expect("create_section");
+        let handle = OsHandle::Section {
+            section: Arc::clone(&section),
+            host_ptr: null_mut(),
+            len: 2 * WIN_GRAN,
+        };
+
+        unsafe {
+            map_view(&handle, 0, WIN_GRAN, base, Prot::None).expect("map Prot::None view");
+            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            assert_ne!(
+                VirtualQuery(base as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()),
+                0
+            );
+            assert_eq!(mbi.Protect & 0xff, PAGE_NOACCESS);
+
+            protect_range(base, WIN_GRAN as usize, Prot::ReadWrite)
+                .expect("upgrade Prot::None view to ReadWrite");
+            std::ptr::write_volatile(base as *mut u32, 0x1234_5678);
+            assert_eq!(std::ptr::read_volatile(base as *const u32), 0x1234_5678);
+
+            protect_range(base, 4096, Prot::None).expect("downgrade first page to Prot::None");
+            assert_ne!(
+                VirtualQuery(base as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()),
+                0
+            );
+            assert_eq!(mbi.Protect & 0xff, PAGE_NOACCESS);
+            assert_ne!(
+                VirtualQuery(
+                    (base + 4096) as *const c_void,
+                    &mut mbi,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                ),
+                0
+            );
+            assert_eq!(mbi.Protect & 0xff, PAGE_READWRITE);
+
+            map_view(&handle, WIN_GRAN, WIN_GRAN, second, Prot::Read).expect("map Prot::Read view");
+            assert_ne!(
+                VirtualQuery(second as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()),
+                0
+            );
+            assert_eq!(mbi.Protect & 0xff, PAGE_READONLY);
+            protect_range(second, WIN_GRAN as usize, Prot::ReadWrite)
+                .expect("upgrade Prot::Read view to ReadWrite");
+            std::ptr::write_volatile(second as *mut u32, 0x8765_4321);
+            assert_eq!(std::ptr::read_volatile(second as *const u32), 0x8765_4321);
+
+            map_none(base, 2 * WIN_GRAN);
+            let mut tr = tracker().lock().unwrap();
             tr.placeholders.remove(&base);
             assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
         }
