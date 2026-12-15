@@ -113,8 +113,9 @@ pub const TITLE_ADDRESS_BITS: u32 = 37;
 /// The device address umem asks for title address 0 (capture replay): every title mapping is bound into
 /// sparse windows at `title address + bias` (see [`Memory::device_bias`]; RADV ORs its PRT bit in, so the
 /// bias it gives is 0xffff_e000_0000_0000, flatva.md). Needs sparse binding and
-/// bufferDeviceAddressCaptureReplay. The only mode since flatimpl (the per-chunk mode without windows,
-/// which the HLE never chose, is gone); the value the sparse runs vk40-vk51 used.
+/// bufferDeviceAddressCaptureReplay on Unix; on Windows WDDM or narrow `sparseAddressSpaceSize`
+/// devices (`#490`), `umem` omits `VkBufferOpaqueCaptureAddressCreateInfo` and lets the driver
+/// assign each sparse window's VA (window 0 still satisfies `device_address == title_address + bias`).
 pub const BIAS_REQUEST: u64 = 0xffff_a000_0000_0000;
 
 pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
@@ -593,6 +594,11 @@ pub struct Memory {
     queue_family: u32,
     has_budget: bool,
     capture_replay: bool,
+    sparse_address_space_size: u64,
+    /// True while sparse windows are created with pinned `BIAS_REQUEST` opaque capture addresses
+    /// (Unix/RADV). False on Windows WDDM, narrow `sparseAddressSpaceSize` devices, or after a
+    /// runtime `VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS` fallback (`#490`).
+    pinned_va: std::sync::atomic::AtomicBool,
     gpl_fast: bool,
     present_wait: bool,
     ray_query: bool,
@@ -822,8 +828,6 @@ impl Memory {
     /// Window (sparse buffer) covering a title address, created on first use.
     pub(crate) fn window(&self, st: &mut State, idx: u64) -> Result<Window> {
         if let Some(w) = st.windows.get(&idx) { return Ok(*w); }
-        let want = BIAS_REQUEST.wrapping_add(idx << WIN_SHIFT);
-        let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(want);
         use vk::BufferUsageFlags as U;
         let mut usage = U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
             | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER;
@@ -834,26 +838,62 @@ impl Memory {
         // the graphics and async compute families so title compute lists can access mapped BDA
         // ranges without queue-family ownership transfers.
         let (fams, fam_len) = self.buffer_sharing_families();
+        let base_flags = vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY;
         let mut bci = vk::BufferCreateInfo::default()
             .size(WIN_SIZE)
-            .flags(
-                vk::BufferCreateFlags::SPARSE_BINDING
-                    | vk::BufferCreateFlags::SPARSE_RESIDENCY
-                    | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY,
-            )
-            .usage(usage)
-            .push_next(&mut cap);
+            .flags(base_flags)
+            .usage(usage);
         if fam_len > 1 {
             bci = bci
                 .sharing_mode(vk::SharingMode::CONCURRENT)
                 .queue_family_indices(&fams[..fam_len]);
         }
-        let buffer = unsafe { self.device.create_buffer(&bci, None)? };
+        // INVARIANT (#490): Only request high-canonical `BIAS_REQUEST` opaque capture addresses when
+        // the OS and device VA space support them (Linux/RADV). On Windows WDDM, narrow
+        // `sparseAddressSpaceSize` devices, or if `create_buffer` returns
+        // `ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS`, fall back to a driver-assigned sparse VA without
+        // `DEVICE_ADDRESS_CAPTURE_REPLAY` so commits and sparse windows succeed cleanly.
+        let want = if self.pinned_va.load(Relaxed) {
+            window_opaque_capture_address(idx, self.sparse_address_space_size, self.capture_replay, cfg!(windows))
+        } else {
+            None
+        };
+        let (buffer, pinned) = if let Some(want) = want {
+            let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(want);
+            let bci_pinned = bci
+                .flags(base_flags | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY)
+                .push_next(&mut cap);
+            match unsafe { self.device.create_buffer(&bci_pinned, None) } {
+                Ok(b) => (b, true),
+                Err(vk::Result::ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS) => {
+                    self.pinned_va.store(false, Relaxed);
+                    self.log(&format!(
+                        "umem: sparse window {idx} rejected opaque capture address {want:#x}; falling back to driver-assigned VA"
+                    ));
+                    (unsafe { self.device.create_buffer(&bci, None)? }, false)
+                }
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            (unsafe { self.device.create_buffer(&bci, None)? }, false)
+        };
         let da = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
-        // RADV adds a constant (its PRT bit) to sparse addresses; it must be the same for all windows.
         let bias = da.wrapping_sub(idx << WIN_SHIFT);
-        let old = self.device_bias.swap(bias, std::sync::atomic::Ordering::Relaxed);
-        if old != 0 && old != bias { return Err(Error::Setup("sparse windows got inconsistent device biases".into())); }
+        if pinned {
+            // RADV adds a constant (its PRT bit) to sparse addresses; it must be the same for all windows.
+            let old = self.device_bias.swap(bias, Relaxed);
+            if old != 0 && old != bias {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(Error::Setup("sparse windows got inconsistent device biases".into()));
+            }
+        } else if idx == 0 {
+            // Title window (window 0): every title address `< 1 << TITLE_ADDRESS_BITS` sits at `da + addr`.
+            self.device_bias.store(da, Relaxed);
+        } else {
+            // Driver-assigned non-title window: preserve window 0's bias if already set, and never
+            // reject independent driver-chosen VAs across separate windows.
+            let _ = self.device_bias.compare_exchange(0, bias, Relaxed, Relaxed);
+        }
         let w = Window { buffer, da };
         st.windows.insert(idx, w);
         Ok(w)
@@ -1064,6 +1104,69 @@ mod slow_read_tests {
         assert!(super::slow_read("test caller a", 3 << 20).is_some_and(|l| l.contains("3.0 MB by test caller a")));
         assert!(super::slow_read("test caller a", 1 << 20).is_none());
         assert!(super::slow_read("test caller b", 1 << 20).is_some());
+    }
+}
+
+/// Returns the `VkBufferOpaqueCaptureAddressCreateInfo::opaqueCaptureAddress` to request for
+/// sparse window `idx`, or `None` when the window must use a driver-assigned GPU VA (`#490`).
+///
+/// INVARIANT (#490): `BIAS_REQUEST` (`0xffff_a000_0000_0000`) is a 48-bit high-canonical address
+/// intended for Linux/RADV. Windows WDDM drivers and GPUs with a narrow `sparseAddressSpaceSize`
+/// (e.g., 40-bit `0x100_0000_0000` / 1 TiB on NVIDIA L4) reject unreserved high-canonical capture
+/// addresses with `VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS`, so this helper returns `None` on
+/// Windows, without `capture_replay`, on narrow VA ranges (`WIN_SIZE <= sparse < 2^47`), or on
+/// address overflow, while leaving Linux/RADV (48-bit VA or legacy 32-bit `0xffff_ffff` limit)
+/// untouched.
+pub(crate) fn window_opaque_capture_address(
+    idx: u64,
+    sparse_address_space_size: u64,
+    capture_replay: bool,
+    is_windows: bool,
+) -> Option<u64> {
+    if is_windows || !capture_replay {
+        return None;
+    }
+    // A reported sparse VA space between `WIN_SIZE` (128 GiB) and `2^47` (128 TiB) cannot hold
+    // 48-bit high-canonical `BIAS_REQUEST` addresses (e.g., 40-bit 1 TiB on NVIDIA). Legacy
+    // drivers reporting a 32-bit placeholder (`< WIN_SIZE`) still attempt pinned replay on Unix
+    // and rely on the runtime `ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS` fallback if rejected.
+    if (WIN_SIZE..(1u64 << 47)).contains(&sparse_address_space_size) {
+        return None;
+    }
+    let off = idx.checked_shl(WIN_SHIFT)?;
+    BIAS_REQUEST.checked_add(off)
+}
+
+#[cfg(test)]
+mod window_va_tests {
+    use super::{window_opaque_capture_address, BIAS_REQUEST, WIN_SHIFT, WIN_SIZE};
+
+    #[test]
+    fn unix_radv_uses_pinned_bias_request_490() {
+        // 48-bit and 47-bit canonical VA spaces (RADV) keep exact BIAS_REQUEST placement.
+        for limit in [1u64 << 48, (1u64 << 48) - 1, 1u64 << 47, u32::MAX as u64] {
+            assert_eq!(window_opaque_capture_address(0, limit, true, false), Some(BIAS_REQUEST));
+            assert_eq!(
+                window_opaque_capture_address(0x100, limit, true, false),
+                Some(BIAS_REQUEST + (0x100u64 << WIN_SHIFT))
+            );
+        }
+    }
+
+    #[test]
+    fn windows_and_narrow_sparse_va_use_driver_assigned_va_490() {
+        // Windows WDDM always omits high-canonical opaqueCaptureAddress even with 48-bit limits.
+        assert_eq!(window_opaque_capture_address(0, 1u64 << 48, true, true), None);
+        assert_eq!(window_opaque_capture_address(0x100, 1u64 << 48, true, true), None);
+        // 40-bit 1 TiB sparseAddressSpaceSize (NVIDIA L4) omits high-canonical capture address on any OS.
+        let l4_limit = 0x100_0000_0000u64;
+        assert!(l4_limit >= WIN_SIZE);
+        assert_eq!(window_opaque_capture_address(0, l4_limit, true, false), None);
+        assert_eq!(window_opaque_capture_address(0, l4_limit, true, true), None);
+        // Without capture_replay feature, pinned address is never requested.
+        assert_eq!(window_opaque_capture_address(0, 1u64 << 48, false, false), None);
+        // Overflow past u64::MAX is rejected instead of wrapping to low VA.
+        assert_eq!(window_opaque_capture_address(0x300, 1u64 << 48, true, false), None);
     }
 }
 

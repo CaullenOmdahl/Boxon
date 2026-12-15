@@ -10,8 +10,12 @@ const BIAS: u64 = 0xffff_a000_0000_0000;
 unsafe fn sparse_buffer(h: &Harness, size: u64, want: u64) -> std::result::Result<(vk::Buffer, u64), String> {
     let d = h.mem.device();
     let mut bcap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(want);
+    let mut flags = vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY;
+    if want != 0 {
+        flags |= vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY;
+    }
     let mut ci = vk::BufferCreateInfo::default().size(size)
-        .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY)
+        .flags(flags)
         .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER);
     if want != 0 { ci = ci.push_next(&mut bcap); }
     let b = d.create_buffer(&ci, None).map_err(|e| format!("create sparse buffer ({} MiB): {e:?}", size >> 20))?;
@@ -57,8 +61,16 @@ fn sparse_window_aliases_title_pages() {
         println!("  sparse buffer alignment {} KiB, memory_type_bits {:#x}, block memory_offset {:#x}", req.alignment >> 10, req.memory_type_bits, ext.memory_offset);
         let t1 = BIAS + 0x10_0000_0000u64;
         let t2 = BIAS + 0x20_0000_0000u64;
-        let (s1, a1) = sparse_buffer(&h, GIB, t1).unwrap();
-        let (s2, a2) = sparse_buffer(&h, GIB, t2).unwrap();
+        let (s1, a1) = if h.mem.has_pinned_windows() {
+            sparse_buffer(&h, GIB, t1).or_else(|_| sparse_buffer(&h, GIB, 0)).unwrap()
+        } else {
+            sparse_buffer(&h, GIB, 0).unwrap()
+        };
+        let (s2, a2) = if h.mem.has_pinned_windows() {
+            sparse_buffer(&h, GIB, t2).or_else(|_| sparse_buffer(&h, GIB, 0)).unwrap()
+        } else {
+            sparse_buffer(&h, GIB, 0).unwrap()
+        };
         println!("  windows at {a1:#x} and {a2:#x}");
         // window 1: page 0..4 MiB shows the block; window 2: block pages 64K..128K at offset 128 MiB, whole block at 0
         bind(&h, s1, 0, ext.memory, ext.memory_offset, 4 * MIB).unwrap();

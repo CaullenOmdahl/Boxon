@@ -295,7 +295,11 @@ impl Memory {
             };
             let mut ext = os::create_ext_dev(&instance, &device);
 
-            if !(sparse_ok && capture_replay) {
+            // INVARIANT (#490): Windows WDDM rejects arbitrary unreserved high-canonical
+            // `opaqueCaptureAddress` values and uses driver-assigned sparse window VAs, so
+            // `capture_replay` is required only on Unix where pinned `BIAS_REQUEST` windows are
+            // used. Sparse binding + residency remain mandatory on all platforms.
+            if !sparse_ok || (!cfg!(windows) && !capture_replay) {
                 return Err(Error::Setup("umem needs sparse binding + capture replay (the title windows)".into()));
             }
             let sparse_queue = match bind_qf {
@@ -341,6 +345,14 @@ impl Memory {
                 p2 = p2.push_next(&mut host_props);
             }
             instance.get_physical_device_properties2(pdev, &mut p2);
+            let sparse_address_space_size = p2.properties.limits.sparse_address_space_size;
+            let pinned_va = crate::window_opaque_capture_address(
+                0,
+                sparse_address_space_size,
+                capture_replay,
+                cfg!(windows),
+            )
+            .is_some();
             let gpl_fast = gpl_ok && gpl_props.graphics_pipeline_library_fast_linking == vk::TRUE;
             #[cfg(windows)]
             if host_props.min_imported_host_pointer_alignment == 0
@@ -355,7 +367,7 @@ impl Memory {
             let mut cfg = cfg;
             gpusel::clamp_vram_limit_for_device(&mp, gpu_type, &mut cfg);
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, gpu_type, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, swapchain_colorspace, hdr_metadata, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, memory_priority: mprio_ok, compute_derivatives, sparse_queue, present_queue, compute_queue, title_compute_queue, title_compute_queue_dedicated, transfer_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, gpu_type, device, ext, queue_family: qf, has_budget, capture_replay, sparse_address_space_size, pinned_va: pinned_va.into(), gpl_fast, present_wait, ray_query, swapchain_colorspace, hdr_metadata, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, memory_priority: mprio_ok, compute_derivatives, sparse_queue, present_queue, compute_queue, title_compute_queue, title_compute_queue_dedicated, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
                 map_gen: 1.into(), migrate_dma: Mutex::new(None), migrate_submits: 0.into(),
@@ -384,9 +396,19 @@ impl Memory {
             self.title_compute_queue.or(self.compute_queue).map(|(_, f)| f),
         )
     }
-    /// `device address = title address + device_bias()` for every mapped byte (0 until the first window is made).
+    /// `device address = title address + device_bias()` for every mapped byte in the title window
+    /// (and across all windows when [`Self::has_pinned_windows`] is `true`; 0 until the first window is made).
     pub fn device_bias(&self) -> u64 {
         self.device_bias.load(Relaxed)
+    }
+    /// `true` when sparse windows use pinned `BIAS_REQUEST` opaque capture addresses (Unix/RADV),
+    /// `false` when the driver assigns sparse window VAs (Windows WDDM or narrow `sparseAddressSpaceSize`, `#490`).
+    pub fn has_pinned_windows(&self) -> bool {
+        self.pinned_va.load(Relaxed)
+    }
+    /// Reported `VkPhysicalDeviceLimits::sparseAddressSpaceSize` for the selected GPU (`#490`).
+    pub fn sparse_address_space_size(&self) -> u64 {
+        self.sparse_address_space_size
     }
     /// Monotonically increases whenever any title-to-GPU mapping is added, overwritten, or carved.
     pub fn map_gen(&self) -> u64 {

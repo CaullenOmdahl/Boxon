@@ -111,8 +111,12 @@ fn views_repoint_unview_decommit_recommit() {
                     assert_eq!(rd(pool(4)), 0x1005);
                     let base = h.mem.locate(pool(2)).unwrap();
                     let mid = h.mem.locate(pool(3)).unwrap();
-                    assert_eq!(base.device_address, h.mem.device_bias() + pool(2) as u64);
-                    assert_eq!(mid.device_address, h.mem.device_bias() + pool(3) as u64);
+                    assert_eq!(base.device_address, blk.device_address() + (pool(2) - w) as u64);
+                    assert_eq!(mid.device_address, blk.device_address() + (pool(3) - w) as u64);
+                    if h.mem.has_pinned_windows() {
+                        assert_eq!(base.device_address, h.mem.device_bias().wrapping_add(pool(2) as u64));
+                        assert_eq!(mid.device_address, h.mem.device_bias().wrapping_add(pool(3) as u64));
+                    }
                     let at = |a: usize| h.mem.memory_of(a).unwrap().1 - blk.extents[0].memory_offset;
                     assert_eq!(at(pool(2)), 3 * 64 * KIB);
                     assert_eq!(at(pool(3)), 7 * 64 * KIB);
@@ -188,8 +192,12 @@ fn gpu_address_of_boundaries() {
         h.mem.view(&c, 3 * MIB - unit, unit, v + u).unwrap();
         assert!(h.mem.gpu_address_of(v).is_none());
         // A view's device address is its own place in the window; its bytes are c's last page.
-        assert_eq!(h.mem.gpu_address_of(v + u).unwrap().2, h.mem.device_bias() + (v + u) as u64);
-        assert_eq!(h.mem.gpu_address_of(v + 2 * u - 1).unwrap().2, h.mem.device_bias() + (v + 2 * u - 1) as u64);
+        let expect = a.device_address() + (v + u - w) as u64;
+        assert_eq!(h.mem.gpu_address_of(v + u).unwrap().2, expect);
+        assert_eq!(h.mem.gpu_address_of(v + 2 * u - 1).unwrap().2, expect + unit - 1);
+        if h.mem.has_pinned_windows() {
+            assert_eq!(expect, h.mem.device_bias() + (v + u) as u64);
+        }
         assert_eq!(h.mem.backing_of(v + u).unwrap().0, h.mem.backing_of(w + 5 * MIB as usize - u).unwrap().0);
         assert!(h.mem.gpu_address_of(v + 2 * u).is_none());
     }

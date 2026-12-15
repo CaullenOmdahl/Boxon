@@ -236,8 +236,11 @@ impl Caps {
             }
             need(self.sparse, "sparse buffers (sparseBinding + sparseResidencyBuffer)");
             need(self.sparse_queue, "a queue family for sparse binds without graphics");
-            need(self.capture_replay, "bufferDeviceAddressCaptureReplay");
+            // INVARIANT (#490): Windows uses driver-assigned sparse window VAs (WDDM rejects
+            // arbitrary unreserved high-canonical `opaqueCaptureAddress` values), so
+            // `bufferDeviceAddressCaptureReplay` is required only on Unix.
             if !windows {
+                need(self.capture_replay, "bufferDeviceAddressCaptureReplay");
                 need(self.dmabuf_mmap != Some(false), "CPU mmap of exported Vulkan dma-buf");
             }
         }
@@ -1300,6 +1303,14 @@ mod tests {
         assert_eq!(no_host.missing_for_os(LIVE, true), ["VK_EXT_external_memory_host"]);
         assert_eq!(no_host.missing_for_os(Needs::umem(false), true), ["VK_EXT_external_memory_host"]);
         assert!(no_host.missing_for_os(Needs::RENDERER, true).is_empty());
+
+        // INVARIANT (#490): Windows uses driver-assigned sparse window VAs, so lacking
+        // `bufferDeviceAddressCaptureReplay` is allowed on Windows while still required on Unix.
+        let no_replay = Caps { capture_replay: false, ..win_gpu };
+        assert!(no_replay.missing_for_os(Needs::umem(false), true).is_empty());
+        assert!(Caps { capture_replay: false, ..Caps::ALL }
+            .missing_for_os(Needs::umem(false), false)
+            .contains(&Cow::Borrowed("bufferDeviceAddressCaptureReplay")));
 
         #[cfg(windows)]
         {
