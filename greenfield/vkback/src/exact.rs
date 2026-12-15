@@ -39,10 +39,10 @@ pub(crate) const SIZE: u64 = 32 << 20;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const MOST: u64 = SIZE / 4;
 
-/// Scales the persistent unaligned-view copy buffer by detected device-local VRAM so neither low-VRAM
-/// nor 16 GiB GPUs over-reserve 256 MiB for small unaligned buffer views (#194).
+/// Scales the persistent unaligned-view copy buffer by usable device-local VRAM so neither low-VRAM
+/// nor 16 GiB GPUs over-reserve 256 MiB for small unaligned buffer views (#194, #503).
 pub(crate) fn exact_pool_bytes(vram_bytes: u64) -> u64 {
-    if vram_bytes > 0 && vram_bytes <= (6 << 30) {
+    if vram_bytes > 0 && vram_bytes <= crate::arena::LOW_USABLE_VRAM_BYTES {
         16 << 20
     } else if vram_bytes > 0 && vram_bytes < (12 << 30) {
         24 << 20

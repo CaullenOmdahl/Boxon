@@ -1224,9 +1224,12 @@ impl VulkanBackend {
     /// The host-visible upload ring, made on first use (`VKB_UPLOAD_RING_MB`, default 128).
     fn make_upload_ring(&mut self) {
         if self.res.upload_ring.is_none() {
-            let mb: u64 = 128;
-            if let Ok(b) = self.d.buffer(mb << 20, vk::BufferUsageFlags::TRANSFER_SRC, true) {
-                self.res.upload_ring = Some((b, arena::Ring::new(mb << 20)));
+            let bytes = upload_ring_bytes(
+                crate::arena::detected_vram_bytes(),
+                self.d.host_image_copy.is_some(),
+            );
+            if let Ok(b) = self.d.buffer(bytes, vk::BufferUsageFlags::TRANSFER_SRC, true) {
+                self.res.upload_ring = Some((b, arena::Ring::new(bytes)));
             }
         }
     }
@@ -1402,15 +1405,28 @@ fn row_words(info: &frame::texture::TextureInfo) -> Option<(Vec<u32>, u32)> {
 }
 
 
-/// Scales the persistent detile staging ring (`fill_ring`) by detected physical VRAM and
-/// `mip_drop` so low-VRAM GPUs or mip-dropped presets do not reserve a full 256 MiB ring.
+/// Scales the persistent detile staging ring (`fill_ring`) by usable device-local VRAM and
+/// `mip_drop` so low-VRAM GPUs or mip-dropped presets do not reserve a full 256 MiB ring (#503).
 pub(crate) fn fill_ring_bytes(vram_bytes: u64, mip_drop: u32) -> u64 {
-    if (vram_bytes > 0 && vram_bytes <= (6 << 30)) || mip_drop >= 2 {
+    if (vram_bytes > 0 && vram_bytes <= crate::arena::LOW_USABLE_VRAM_BYTES) || mip_drop >= 2 {
         64 << 20
     } else if (vram_bytes > 0 && vram_bytes <= (8 << 30)) || mip_drop >= 1 {
         128 << 20
     } else {
         256 << 20
+    }
+}
+
+/// Scales the persistent texture `upload_ring` by usable device-local VRAM and whether
+/// `VK_EXT_host_image_copy` is active (#503): `128 MiB` on `> 8 GiB` usable (unchanged on 16 GiB),
+/// `64 MiB` on `<= 8 GiB` with HIC or `<= 6.2 GiB` without HIC, and `32 MiB` on `<= 6.2 GiB` with HIC.
+pub(crate) fn upload_ring_bytes(vram_bytes: u64, has_host_image_copy: bool) -> u64 {
+    if vram_bytes > 0 && vram_bytes <= crate::arena::LOW_USABLE_VRAM_BYTES {
+        if has_host_image_copy { 32 << 20 } else { 64 << 20 }
+    } else if vram_bytes > 0 && vram_bytes <= (8 << 30) && has_host_image_copy {
+        64 << 20
+    } else {
+        128 << 20
     }
 }
 
@@ -1598,7 +1614,14 @@ mod tests {
         assert_eq!(fill_ring_bytes(8 * GIB, 0), 128 * MIB);
         assert_eq!(fill_ring_bytes(16 * GIB, 1), 128 * MIB);
         assert_eq!(fill_ring_bytes(6 * GIB, 0), 64 * MIB);
+        assert_eq!(fill_ring_bytes(6_200 * MIB, 0), 64 * MIB);
         assert_eq!(fill_ring_bytes(16 * GIB, 2), 64 * MIB);
+        assert_eq!(upload_ring_bytes(16 * GIB, true), 128 * MIB);
+        assert_eq!(upload_ring_bytes(0, true), 128 * MIB);
+        assert_eq!(upload_ring_bytes(8 * GIB, false), 128 * MIB);
+        assert_eq!(upload_ring_bytes(8 * GIB, true), 64 * MIB);
+        assert_eq!(upload_ring_bytes(6_200 * MIB, false), 64 * MIB);
+        assert_eq!(upload_ring_bytes(6_200 * MIB, true), 32 * MIB);
     }
 
     #[test]

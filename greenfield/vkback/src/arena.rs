@@ -28,6 +28,10 @@ pub(crate) fn auto_block_bytes(vram_bytes: u64) -> u64 {
     }
 }
 
+/// Usable device-local VRAM threshold (`6,348 MiB` ~= `6.2 GiB`, matching `#272` `6200 MiB` tier)
+/// below which low-VRAM block/ring/pool caps engage (#503).
+pub(crate) const LOW_USABLE_VRAM_BYTES: u64 = 6_348 << 20;
+
 /// Computes the streamed-texture arena block size (`is_target == false`) so short-lived textures
 /// drain cleanly to 0% for `reclaim_empty()`, while falling back to `auto_block_bytes` if active
 /// block count reaches 25% of `maxMemoryAllocationCount`.
@@ -35,7 +39,7 @@ pub(crate) fn streamed_block_bytes(vram_bytes: u64, active_blocks: usize, max_al
     if max_alloc_count > 0 && (active_blocks as u64) >= (max_alloc_count / 4).max(1) {
         return auto_block_bytes(vram_bytes);
     }
-    if vram_bytes > 0 && vram_bytes <= (6 << 30) {
+    if vram_bytes > 0 && vram_bytes <= LOW_USABLE_VRAM_BYTES {
         16 << 20
     } else if vram_bytes > 0 && vram_bytes < (12 << 30) {
         32 << 20

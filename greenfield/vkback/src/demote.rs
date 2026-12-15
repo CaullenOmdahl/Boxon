@@ -807,6 +807,26 @@ impl VulkanBackend {
         !is_uma
     }
 
+    /// Whether VRAM->GTT demotion pressure is met (`#503` Phase 2).
+    ///
+    /// INVARIANT (#503): Triggers when EITHER `Kind::Vram` exceeds 60% of its budget (legacy
+    /// threshold) OR the physical device-local heap (`physical_line_budget()`) reaches 75% or
+    /// `vram_high_pressure`, so split-heap / non-ReBAR GPUs still demote under physical pressure
+    /// without adding scans on low-utilization 16 GiB runs.
+    pub(crate) fn demote_pressure_due(
+        vram_usage: u64,
+        vram_budget: u64,
+        phys_usage: u64,
+        phys_budget: u64,
+    ) -> bool {
+        let vram_high = vram_budget == 0
+            || vram_usage.saturating_mul(100) >= vram_budget.saturating_mul(60);
+        let phys_high = phys_budget > 0
+            && (phys_usage.saturating_mul(100) >= phys_budget.saturating_mul(75)
+                || crate::residency::vram_high_pressure(phys_usage, phys_budget));
+        vram_high || phys_high
+    }
+
     /// Whether a scan should start now; `Some(refusals so far)` when it should (the gating and
     /// cooldown of the former synchronous scan, unchanged).
     fn demote_scan_due(&mut self) -> Option<u64> {
@@ -821,9 +841,13 @@ impl VulkanBackend {
             return None;
         }
         let budget = tm.m.budget(umem::Kind::Vram);
-        if budget.heap_budget != 0
-            && budget.heap_usage.saturating_mul(100) < budget.heap_budget.saturating_mul(60)
-        {
+        let phys = tm.m.physical_line_budget();
+        if !Self::demote_pressure_due(
+            budget.heap_usage,
+            budget.heap_budget,
+            phys.heap_usage,
+            phys.heap_budget,
+        ) {
             return None;
         }
         let refused = self.res.let_go.1;
@@ -1178,5 +1202,17 @@ mod tests {
     fn uma_bypasses_vram_demotion_scans_362() {
         assert!(VulkanBackend::demote_allowed_for_device(false));
         assert!(!VulkanBackend::demote_allowed_for_device(true));
+    }
+
+    /// `#503` Phase 2: demotion triggers on `Kind::Vram >= 60%` OR `physical_line_budget >= 75%` / high pressure.
+    #[test]
+    fn demote_pressure_triggers_on_physical_line_or_vram_budget_503() {
+        const MIB: u64 = 1 << 20;
+        // Both low -> no scan.
+        assert!(!VulkanBackend::demote_pressure_due(100 * MIB, 256 * MIB, 4_000 * MIB, 8_192 * MIB));
+        // Kind::Vram low (e.g. non-ReBAR BAR heap) but physical device-local >= 75% -> triggers!
+        assert!(VulkanBackend::demote_pressure_due(100 * MIB, 256 * MIB, 6_200 * MIB, 8_192 * MIB));
+        // Kind::Vram >= 60% still triggers even when physical is low.
+        assert!(VulkanBackend::demote_pressure_due(160 * MIB, 256 * MIB, 2_000 * MIB, 8_192 * MIB));
     }
 }

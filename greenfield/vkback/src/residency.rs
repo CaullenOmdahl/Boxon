@@ -259,14 +259,72 @@ pub(crate) fn arena_streamed_cap_bytes_for(vram_budget: u64, high_pressure: bool
     }
 }
 
+/// Proportional high-pressure headroom (`12.5%` of budget, clamped to `[768 MiB, 1,536 MiB]`,
+/// `#503` Phase 2). Keeps `>= 12 GiB` GPUs at the exact `1,536 MiB` threshold while preventing
+/// `6–8 GiB` usable budgets from triggering high-pressure prematurely.
+#[inline]
+pub(crate) fn high_pressure_headroom(budget: u64) -> u64 {
+    (budget / 8).clamp(768 << 20, 1536 << 20)
+}
+
 /// Returns true when physical device-local VRAM usage exceeds 85% of budget or
-/// headroom drops below 1.5 GiB (#163).
+/// headroom drops below [`high_pressure_headroom`] (`#163`, `#503`).
 ///
-/// INVARIANT (#272): `used`/`budget` are the physical line's heap (the largest `DEVICE_LOCAL`
+/// INVARIANT (#272, #503): `used`/`budget` are the physical line's heap (the largest `DEVICE_LOCAL`
 /// heap, `Memory::physical_line_budget`), the heap the streaming budget is sized from.
 #[inline]
 pub(crate) fn vram_high_pressure(used: u64, budget: u64) -> bool {
-    budget > 0 && (used.saturating_mul(100) >= budget.saturating_mul(85) || budget.saturating_sub(used) < (1536 << 20))
+    budget > 0
+        && (used.saturating_mul(100) >= budget.saturating_mul(85)
+            || budget.saturating_sub(used) < high_pressure_headroom(budget))
+}
+
+/// Evaluates [`vram_high_pressure`] with hysteresis (`#503` Phase 2): enters at `>= 85%` or
+/// `headroom < high_pressure_headroom(budget)` and exits only once usage drops below `80%` AND
+/// headroom recovers to at least `high_pressure_headroom(budget) + 256 MiB`.
+#[inline]
+pub(crate) fn vram_high_pressure_with_hysteresis(was_high: bool, used: u64, budget: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    if !was_high {
+        vram_high_pressure(used, budget)
+    } else {
+        let exit_hr = high_pressure_headroom(budget).saturating_add(256 << 20);
+        !(used.saturating_mul(100) < budget.saturating_mul(80)
+            && budget.saturating_sub(used) >= exit_hr)
+    }
+}
+
+/// Smooth piecewise-linear streamed-texture soft cap across `75%..=88%` physical VRAM usage,
+/// quantized to `16 MiB` steps (`#503` Phase 2).
+///
+/// INVARIANT (#503): Replaces the binary `1,800 -> 768 MiB` cliff on `6–8 GiB` GPUs with a
+/// monotonically non-increasing ramp (zero `> 256 MiB` single-percent discontinuities) while
+/// staying strictly identical to `normal_cap` below `75%` and `tight_cap` at/above `88%`.
+#[inline]
+pub(crate) fn arena_streamed_cap_bytes_smooth(used: u64, budget: u64, pool_floor: u64) -> u64 {
+    let normal_cap = arena_streamed_cap_bytes_for(budget, false, pool_floor);
+    let tight_cap = arena_streamed_cap_bytes_for(budget, true, pool_floor);
+    if budget == 0 || normal_cap <= tight_cap {
+        return normal_cap;
+    }
+    let start = budget.saturating_mul(75) / 100;
+    let end = (budget.saturating_mul(88) / 100)
+        .min(budget.saturating_sub(high_pressure_headroom(budget)))
+        .max(start.saturating_add(1));
+    if used <= start {
+        return normal_cap;
+    }
+    if used >= end {
+        return tight_cap;
+    }
+    let span = (end - start) as u128;
+    let prog = (used - start) as u128;
+    let drop = ((normal_cap - tight_cap) as u128 * prog / span) as u64;
+    let raw = normal_cap.saturating_sub(drop);
+    const STEP: u64 = 16 << 20;
+    ((raw + STEP / 2) / STEP * STEP).clamp(tight_cap, normal_cap)
 }
 
 /// `true` when `usage` stays at least 512 MiB below `budget`, or the heap reports no budget (`0`).
@@ -535,7 +593,7 @@ impl VulkanBackend {
             && v.heap_budget > 0
         {
             let pool_floor = self.streaming_policy().0.pool_floor_bytes;
-            let cap = arena_streamed_cap_bytes_for(v.heap_budget, high_pressure, pool_floor);
+            let cap = arena_streamed_cap_bytes_smooth(v.heap_usage, v.heap_budget, pool_floor);
             let mut pw = self.res.pressure_win.get();
             pw.record(high_pressure, cap);
             self.res.pressure_win.set(pw);
@@ -557,14 +615,14 @@ impl VulkanBackend {
         room
     }
 
-    /// Whether the card's physical VRAM is under high pressure (`vram_high_pressure`, #163).
+    /// Whether the card's physical VRAM is under high pressure (`vram_high_pressure_with_hysteresis`, `#163`, `#503`).
     ///
-    /// INVARIANT (#272): reads the physical line's heap (the largest `DEVICE_LOCAL` heap, with its
-    /// `VK_EXT_memory_budget` usage), the heap the streaming budget is sized from; not
-    /// `Kind::Vram`'s heap.
+    /// INVARIANT (#272, #503): reads the physical line's heap (the largest `DEVICE_LOCAL` heap, with its
+    /// `VK_EXT_memory_budget` usage), the heap the streaming budget is sized from; not `Kind::Vram`'s heap.
     pub(crate) fn device_local_pressure(&self) -> bool {
         let Some(v) = self.cached_line_budget() else { return false };
-        vram_high_pressure(v.heap_usage, v.heap_budget)
+        let was_high = self.res.pressure_win.get().last_high_pressure.unwrap_or(false);
+        vram_high_pressure_with_hysteresis(was_high, v.heap_usage, v.heap_budget)
     }
 
     /// True when physical VRAM stays at least 512 MiB below budget so existing ready VRAM arena
@@ -600,7 +658,7 @@ impl VulkanBackend {
             && v.heap_budget > 0
         {
             let pool_floor = self.streaming_policy().0.pool_floor_bytes;
-            let cap = arena_streamed_cap_bytes_for(v.heap_budget, high_pressure, pool_floor);
+            let cap = arena_streamed_cap_bytes_smooth(v.heap_usage, v.heap_budget, pool_floor);
             let mut pw = self.res.pressure_win.get();
             pw.record(high_pressure, cap);
             self.res.pressure_win.set(pw);
@@ -624,7 +682,12 @@ impl VulkanBackend {
         let over = ov.max(og);
         let streamed_bytes = self.res.target_bytes.get().2;
         let pool_floor = self.streaming_policy().0.pool_floor_bytes;
-        let streamed_cap = arena_streamed_cap_bytes_for(budget, high_pressure, pool_floor);
+        let streamed_cap = match self.cached_line_budget() {
+            Some(v) if v.heap_budget == budget => {
+                arena_streamed_cap_bytes_smooth(v.heap_usage, budget, pool_floor)
+            }
+            _ => arena_streamed_cap_bytes_for(budget, high_pressure, pool_floor),
+        };
         let over_streamed_cap = streamed_bytes > streamed_cap;
         let sweep_ms = if self.res.room_at.1 && !over_streamed_cap { 250u128 } else { 100u128 };
         if self.res.life.sweep_at.is_some_and(|t| t.elapsed().as_millis() < sweep_ms) {
@@ -1105,5 +1168,39 @@ mod tests {
         assert_eq!(w2.cap_transitions, 1);
         assert_eq!(w2.cap_min, 768 * MIB);
         assert_eq!(w2.cap_max, 768 * MIB);
+    }
+
+    #[test]
+    fn smooth_streamed_cap_is_monotonic_with_no_cliff_and_hysteresis_prevents_oscillation_503() {
+        for (budget_mib, pool_floor_mib) in [(6_144u64, 1_800u64), (8_192, 2_048), (14_400, 2_048)] {
+            let budget = budget_mib * MIB;
+            let floor = pool_floor_mib * MIB;
+            let mut prev = super::arena_streamed_cap_bytes_smooth(0, budget, floor);
+            assert_eq!(prev, super::arena_streamed_cap_bytes_for(budget, false, floor));
+            for pct in 1..=100u64 {
+                let used = budget * pct / 100;
+                let cur = super::arena_streamed_cap_bytes_smooth(used, budget, floor);
+                assert!(
+                    cur <= prev,
+                    "smooth cap must be monotonic non-increasing at {pct}% on {budget_mib} MiB: {cur} > {prev}"
+                );
+                assert!(
+                    prev - cur <= 256 * MIB,
+                    "smooth cap jump > 256 MiB at {pct}% on {budget_mib} MiB: {} -> {} MiB",
+                    prev / MIB,
+                    cur / MIB
+                );
+                prev = cur;
+            }
+            assert_eq!(prev, super::arena_streamed_cap_bytes_for(budget, true, floor));
+        }
+        // Proportional headroom: 6 GiB card at 75% (4,608 / 6,144 MiB, 1,536 MiB free) is NOT high pressure.
+        assert!(!super::vram_high_pressure(4_608 * MIB, 6_144 * MIB));
+        assert!(super::vram_high_pressure(5_400 * MIB, 6_144 * MIB));
+        // Hysteresis: once high at 86%, staying at 82% remains high; dropping to 78% with >= hp_hr+256 MiB exits.
+        let b8 = 8_192 * MIB;
+        assert!(super::vram_high_pressure_with_hysteresis(false, b8 * 86 / 100, b8));
+        assert!(super::vram_high_pressure_with_hysteresis(true, b8 * 82 / 100, b8));
+        assert!(!super::vram_high_pressure_with_hysteresis(true, b8 * 78 / 100, b8));
     }
 }

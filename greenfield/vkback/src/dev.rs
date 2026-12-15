@@ -365,7 +365,17 @@ impl Dev {
                 .map_err(e)?;
             let mem = instance.get_physical_device_memory_properties(phys);
             let limits = props.limits;
-            crate::arena::init_device_limits(device_local_vram_bytes(&mem), limits.max_memory_allocation_count);
+            // INVARIANT (#503): Size arena blocks, staging rings, and pools from usable
+            // device-local budget (`physical_line_budget().heap_budget`, falling back to raw
+            // `heap_size` when `VK_EXT_memory_budget` reports 0) so 8 GiB cards with ~5.8-6.2 GiB
+            // OS-usable VRAM engage low-VRAM block/ring caps while 16 GiB cards stay unchanged.
+            let phys_bud = m.physical_line_budget().heap_budget;
+            let effective_vram = if phys_bud > 0 {
+                phys_bud
+            } else {
+                device_local_vram_bytes(&mem)
+            };
+            crate::arena::init_device_limits(effective_vram, limits.max_memory_allocation_count);
             let m5 = m.has_maintenance5().then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
             let min_lod = m.has_min_lod();
             let conservative = m.has_conservative();
