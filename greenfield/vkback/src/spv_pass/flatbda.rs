@@ -62,12 +62,14 @@ const OP_UCONVERT: u32 = 113;
 const OP_CONVERT_UTOPTR: u32 = 120;
 const OP_BITCAST: u32 = 124;
 const OP_IADD: u32 = 128;
+const OP_IMUL: u32 = 132;
 const OP_SELECT: u32 = 169;
 const OP_ULESS_THAN: u32 = 176;
 const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
 const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
 const OP_BITWISE_OR: u32 = 197;
 const OP_BITWISE_AND: u32 = 199;
+const OP_BITFIELD_UEXTRACT: u32 = 203;
 const OP_LABEL: u32 = 248;
 const OP_BRANCH: u32 = 249;
 const OP_BRANCH_CONDITIONAL: u32 = 250;
@@ -90,8 +92,9 @@ const DIRECT_MAX_BYTE_OFF: u32 = 1 << 16;
 /// Cache salt folded into `pipejob::post_translation_pass_hash` when `VKB_FLAT_BDA=0` opts out.
 const CACHE_SALT_OFF: u32 = 0x4244_4130;
 /// Cache salt folded into `pipejob::post_translation_pass_hash` when 4 GiB-aligned direct BDA
-/// packing (`win_lo == 0 && null_lo == 0`) with `BitOr`-offset peeling is active.
-const CACHE_SALT_4G: u32 = 0x4244_4133;
+/// packing (`win_lo == 0 && null_lo == 0`) with `BitOr`-offset peeling and bounded dynamic byte
+/// offsets is active.
+const CACHE_SALT_4G: u32 = 0x4244_4134;
 
 /// Runtime readiness gate updated by `flatviews::write_flat_views`: defaults to `true` for offline
 /// tools (`vk-xlcost`, `vk-store bake-pipelines`), and is flipped to `false` if a live session has
@@ -198,6 +201,8 @@ struct FlatElem {
     elem_ptr_ty: u32,
     dw_id: u32,
     direct_byte_off: Option<u32>,
+    direct_dyn_off: Option<u32>,
+    direct_dyn_max: u32,
 }
 
 fn push_inst(out: &mut Vec<u32>, op: u32, operands: &[u32]) {
@@ -352,9 +357,11 @@ pub(crate) fn apply_with_aligned_4g(code: &mut Cow<'_, [u32]>, use_aligned_4g: b
             OP_EXT_INST
                 | OP_UCONVERT
                 | OP_IADD
+                | OP_IMUL
                 | OP_SELECT
                 | OP_BITWISE_OR
                 | OP_BITWISE_AND
+                | OP_BITFIELD_UEXTRACT
                 | OP_SHIFT_LEFT_LOGICAL
                 | OP_SHIFT_RIGHT_LOGICAL
                 | OP_ACCESS_CHAIN
@@ -531,6 +538,8 @@ pub(crate) fn apply_with_aligned_4g(code: &mut Cow<'_, [u32]>, use_aligned_4g: b
                         elem_ptr_ty: ws[1],
                         dw_id: ws[5],
                         direct_byte_off: None,
+                        direct_dyn_off: None,
+                        direct_dyn_max: 0,
                     },
                 );
             } else {
@@ -627,87 +636,13 @@ pub(crate) fn apply_with_aligned_4g(code: &mut Cow<'_, [u32]>, use_aligned_4g: b
         return Stats::default();
     }
 
-    // Classify each surviving `FlatSsbo` for direct 64-bit VA reconstruction: if `slice` came
-    // from `(hi8 << 1) | (lo >> 31)` and every element's `dw` came from
-    // `(((lo & 0x7fff_ffff) + byte_k) >> 2) + dw_k` with 4-byte-aligned constant offsets
-    // `< 64 KiB`, bypass the slice-split/reconstruct round-trip completely.
-    let is_lo_masked = |id: u32, lo_id: u32| -> bool {
-        defs.get(&id).is_some_and(|&si| {
-            let ws = &code[spans[si].0..spans[si].0 + spans[si].1];
-            spans[si].2 == OP_BITWISE_AND
-                && ws.len() == 5
-                && ((ws[3] == lo_id && u32_consts.get(&ws[4]) == Some(&LO_SLICE_MASK))
-                    || (ws[4] == lo_id && u32_consts.get(&ws[3]) == Some(&LO_SLICE_MASK)))
-        })
-    };
-    let extract_shifted = |id: u32, lo_id: u32| -> Option<u32> {
-        let &si = defs.get(&id)?;
-        let ws = &code[spans[si].0..spans[si].0 + spans[si].1];
-        if spans[si].2 != OP_SHIFT_RIGHT_LOGICAL || ws.len() != 5 || u32_consts.get(&ws[4]) != Some(&2) {
-            return None;
-        }
-        let inner = ws[3];
-        if is_lo_masked(inner, lo_id) {
-            return Some(0);
-        }
-        let &isi = defs.get(&inner)?;
-        let iws = &code[spans[isi].0..spans[isi].0 + spans[isi].1];
-        if spans[isi].2 == OP_IADD && iws.len() == 5 {
-            for (m, c) in [(iws[3], iws[4]), (iws[4], iws[3])] {
-                if is_lo_masked(m, lo_id)
-                    && let Some(&k) = u32_consts.get(&c)
-                    && k & 3 == 0
-                    && k < DIRECT_MAX_BYTE_OFF
-                {
-                    return Some(k);
-                }
-            }
-        }
-        None
-    };
-    let extract_byte_off = |dw_id: u32, lo_id: u32| -> Option<u32> {
-        if let Some(k) = extract_shifted(dw_id, lo_id) {
-            return Some(k);
-        }
-        let &si = defs.get(&dw_id)?;
-        let ws = &code[spans[si].0..spans[si].0 + spans[si].1];
-        if spans[si].2 == OP_IADD && ws.len() == 5 {
-            for (base_dw, c) in [(ws[3], ws[4]), (ws[4], ws[3])] {
-                if let Some(&dw_k) = u32_consts.get(&c)
-                    && dw_k < DIRECT_MAX_BYTE_OFF / 4
-                    && let Some(byte_k) = extract_shifted(base_dw, lo_id)
-                {
-                    let total = byte_k.checked_add(dw_k << 2)?;
-                    if total < DIRECT_MAX_BYTE_OFF {
-                        return Some(total);
-                    }
-                }
-            }
-        }
-        None
-    };
-
-    let mut ssbo_elem_info: HashMap<u32, (bool, bool)> = HashMap::with_capacity(cand_ssbos.len());
-    for elem in cand_elems.values_mut() {
-        let entry = ssbo_elem_info.entry(elem.ssbo_id).or_insert((true, false));
-        if let Some((_, lo_id)) = cand_ssbos[&elem.ssbo_id].direct_hi_lo {
-            if let Some(off) = extract_byte_off(elem.dw_id, lo_id) {
-                elem.direct_byte_off = Some(off);
-                if off > 0 {
-                    entry.1 = true;
-                }
-            } else {
-                entry.0 = false;
-            }
-        } else {
-            entry.0 = false;
-        }
-    }
     // Known-zero low 32 bits of an SSA value (bounded recursion) used to:
-    // 1. Elide redundant `lo & !3` masks when `lo` is already provably 4-byte aligned, and
+    // 1. Elide redundant `lo & !3` masks when `lo` is already provably 4-byte aligned,
     // 2. Peel disjoint `OpBitwiseOr(base_lo, k)` constant offsets (`(known_zero_bits(base_lo) & k) == k`)
     //    into `FullBase { hi8, lo: base_lo } + k` so RADV CSEs the shared 64-bit base and folds `k`
-    //    directly into `global_load_dword ... offset:k` (and coalesces adjacent loads).
+    //    directly into `global_load_dword ... offset:k` (and coalesces adjacent loads), and
+    // 3. Prove 4-byte alignment of bounded dynamic byte offsets (e.g. `bvh_triangle` `vertex * 12`)
+    //    so mixed constant + bounded-dynamic BVH node reads stay on `DirectMode::FullBase`.
     fn known_zero_bits(
         vid: u32,
         depth: u8,
@@ -758,6 +693,12 @@ pub(crate) fn apply_with_aligned_4g(code: &mut Cow<'_, [u32]>, use_aligned_4g: b
                 let tz = (!(za & zb)).trailing_zeros();
                 if tz >= 32 { !0 } else { (1u32 << tz) - 1 }
             }
+            OP_IMUL if len == 5 => {
+                let za = known_zero_bits(ws[3], depth + 1, code, spans, defs, u32_consts, u64_consts);
+                let zb = known_zero_bits(ws[4], depth + 1, code, spans, defs, u32_consts, u64_consts);
+                let tz = za.trailing_ones().saturating_add(zb.trailing_ones()).min(32);
+                if tz >= 32 { !0 } else { (1u32 << tz) - 1 }
+            }
             OP_SELECT if len == 6 => {
                 known_zero_bits(ws[4], depth + 1, code, spans, defs, u32_consts, u64_consts)
                     & known_zero_bits(ws[5], depth + 1, code, spans, defs, u32_consts, u64_consts)
@@ -766,11 +707,186 @@ pub(crate) fn apply_with_aligned_4g(code: &mut Cow<'_, [u32]>, use_aligned_4g: b
         }
     }
 
+    // Sound upper bound on an unsigned 32-bit SSA value (bounded recursion) used to verify that
+    // dynamic byte offsets (e.g. `bvh_triangle` `vertex * 12 <= 180`) stay strictly within
+    // `DIRECT_MAX_BYTE_OFF` (`64 KiB`, the size of `FLAT_BDA_NULL_BYTES`).
+    fn known_max_u32(
+        vid: u32,
+        depth: u8,
+        code: &[u32],
+        spans: &[(usize, usize, u32)],
+        defs: &HashMap<u32, usize>,
+        u32_consts: &HashMap<u32, u32>,
+    ) -> u32 {
+        if depth > 8 {
+            return u32::MAX;
+        }
+        if let Some(&c) = u32_consts.get(&vid) {
+            return c;
+        }
+        let Some(&si) = defs.get(&vid) else {
+            return u32::MAX;
+        };
+        let (s, len, op) = spans[si];
+        let ws = &code[s..s + len];
+        match op {
+            OP_BITWISE_AND if len == 5 => {
+                let ma = known_max_u32(ws[3], depth + 1, code, spans, defs, u32_consts);
+                let mb = known_max_u32(ws[4], depth + 1, code, spans, defs, u32_consts);
+                ma.min(mb)
+            }
+            OP_BITFIELD_UEXTRACT if len == 6 => {
+                if let Some(&cnt) = u32_consts.get(&ws[5]) {
+                    if cnt == 0 {
+                        0
+                    } else if cnt < 32 {
+                        (1u32 << cnt) - 1
+                    } else {
+                        u32::MAX
+                    }
+                } else {
+                    u32::MAX
+                }
+            }
+            OP_SHIFT_RIGHT_LOGICAL if len == 5 => {
+                if let Some(&sh) = u32_consts.get(&ws[4])
+                    && sh < 32
+                {
+                    known_max_u32(ws[3], depth + 1, code, spans, defs, u32_consts) >> sh
+                } else {
+                    u32::MAX
+                }
+            }
+            OP_SHIFT_LEFT_LOGICAL if len == 5 => {
+                if let Some(&sh) = u32_consts.get(&ws[4])
+                    && sh < 32
+                {
+                    let m = known_max_u32(ws[3], depth + 1, code, spans, defs, u32_consts);
+                    if m <= (u32::MAX >> sh) { m << sh } else { u32::MAX }
+                } else {
+                    u32::MAX
+                }
+            }
+            OP_IMUL if len == 5 => {
+                let ma = known_max_u32(ws[3], depth + 1, code, spans, defs, u32_consts);
+                let mb = known_max_u32(ws[4], depth + 1, code, spans, defs, u32_consts);
+                ma.saturating_mul(mb)
+            }
+            OP_IADD if len == 5 => {
+                let ma = known_max_u32(ws[3], depth + 1, code, spans, defs, u32_consts);
+                let mb = known_max_u32(ws[4], depth + 1, code, spans, defs, u32_consts);
+                ma.saturating_add(mb)
+            }
+            OP_BITWISE_OR if len == 5 => {
+                let ma = known_max_u32(ws[3], depth + 1, code, spans, defs, u32_consts);
+                let mb = known_max_u32(ws[4], depth + 1, code, spans, defs, u32_consts);
+                ma.saturating_add(mb)
+            }
+            OP_SELECT if len == 6 => {
+                let ma = known_max_u32(ws[4], depth + 1, code, spans, defs, u32_consts);
+                let mb = known_max_u32(ws[5], depth + 1, code, spans, defs, u32_consts);
+                ma.max(mb)
+            }
+            _ => u32::MAX,
+        }
+    }
+
+    // Classify each surviving `FlatSsbo` for direct 64-bit VA reconstruction: if `slice` came
+    // from `(hi8 << 1) | (lo >> 31)` and every element's `dw` came from
+    // `(((lo & 0x7fff_ffff) + byte_off) >> 2) + dw_k` with 4-byte-aligned constant or provably
+    // bounded dynamic offsets `< 64 KiB`, bypass the slice-split/reconstruct round-trip completely.
+    let is_lo_masked = |id: u32, lo_id: u32| -> bool {
+        defs.get(&id).is_some_and(|&si| {
+            let ws = &code[spans[si].0..spans[si].0 + spans[si].1];
+            spans[si].2 == OP_BITWISE_AND
+                && ws.len() == 5
+                && ((ws[3] == lo_id && u32_consts.get(&ws[4]) == Some(&LO_SLICE_MASK))
+                    || (ws[4] == lo_id && u32_consts.get(&ws[3]) == Some(&LO_SLICE_MASK)))
+        })
+    };
+    // Returns `(dyn_byte_id, dyn_byte_max, const_byte_off)`.
+    let extract_shifted = |id: u32, lo_id: u32| -> Option<(Option<u32>, u32, u32)> {
+        let &si = defs.get(&id)?;
+        let ws = &code[spans[si].0..spans[si].0 + spans[si].1];
+        if spans[si].2 != OP_SHIFT_RIGHT_LOGICAL || ws.len() != 5 || u32_consts.get(&ws[4]) != Some(&2) {
+            return None;
+        }
+        let inner = ws[3];
+        if is_lo_masked(inner, lo_id) {
+            return Some((None, 0, 0));
+        }
+        let &isi = defs.get(&inner)?;
+        let iws = &code[spans[isi].0..spans[isi].0 + spans[isi].1];
+        if spans[isi].2 == OP_IADD && iws.len() == 5 {
+            for (m, c) in [(iws[3], iws[4]), (iws[4], iws[3])] {
+                if is_lo_masked(m, lo_id) {
+                    if let Some(&k) = u32_consts.get(&c) {
+                        if k & 3 == 0 && k < DIRECT_MAX_BYTE_OFF {
+                            return Some((None, 0, k));
+                        }
+                    } else {
+                        // INVARIANT (#228): A dynamic byte offset (such as `bvh_triangle`'s
+                        // `vertex * 12`) is safe on `DirectMode::FullBase` iff it is provably
+                        // 4-byte aligned (`(known_zero_bits & 3) == 3`) and strictly bounded
+                        // below `DIRECT_MAX_BYTE_OFF` (`64 KiB`, `FLAT_BDA_NULL_BYTES`).
+                        let z = known_zero_bits(c, 0, code, &spans, &defs, &u32_consts, &u64_consts);
+                        let mx = known_max_u32(c, 0, code, &spans, &defs, &u32_consts);
+                        if (z & 3) == 3 && mx < DIRECT_MAX_BYTE_OFF {
+                            return Some((Some(c), mx, 0));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+    let extract_byte_off = |dw_id: u32, lo_id: u32| -> Option<(Option<u32>, u32, u32)> {
+        if let Some(res) = extract_shifted(dw_id, lo_id) {
+            return Some(res);
+        }
+        let &si = defs.get(&dw_id)?;
+        let ws = &code[spans[si].0..spans[si].0 + spans[si].1];
+        if spans[si].2 == OP_IADD && ws.len() == 5 {
+            for (base_dw, c) in [(ws[3], ws[4]), (ws[4], ws[3])] {
+                if let Some(&dw_k) = u32_consts.get(&c)
+                    && dw_k < DIRECT_MAX_BYTE_OFF / 4
+                    && let Some((dyn_id, dyn_max, byte_k)) = extract_shifted(base_dw, lo_id)
+                {
+                    let total = byte_k.checked_add(dw_k << 2)?;
+                    if dyn_max.checked_add(total).is_some_and(|t| t < DIRECT_MAX_BYTE_OFF) {
+                        return Some((dyn_id, dyn_max, total));
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let mut ssbo_elem_info: HashMap<u32, (bool, bool)> = HashMap::with_capacity(cand_ssbos.len());
+    for elem in cand_elems.values_mut() {
+        let entry = ssbo_elem_info.entry(elem.ssbo_id).or_insert((true, false));
+        if let Some((_, lo_id)) = cand_ssbos[&elem.ssbo_id].direct_hi_lo {
+            if let Some((dyn_id, dyn_max, off)) = extract_byte_off(elem.dw_id, lo_id) {
+                elem.direct_byte_off = Some(off);
+                elem.direct_dyn_off = dyn_id;
+                elem.direct_dyn_max = dyn_max;
+                if off > 0 || dyn_id.is_some() {
+                    entry.1 = true;
+                }
+            } else {
+                entry.0 = false;
+            }
+        } else {
+            entry.0 = false;
+        }
+    }
+
     let mut ssbo_max_off: HashMap<u32, u32> = HashMap::with_capacity(cand_ssbos.len());
     for elem in cand_elems.values() {
         if let Some(off) = elem.direct_byte_off {
+            let max_total = elem.direct_dyn_max.saturating_add(off);
             let entry = ssbo_max_off.entry(elem.ssbo_id).or_insert(0);
-            *entry = (*entry).max(off);
+            *entry = (*entry).max(max_total);
         }
     }
 
@@ -1143,12 +1259,21 @@ pub(crate) fn apply_with_aligned_4g(code: &mut Cow<'_, [u32]>, use_aligned_4g: b
                 }
                 DirectMode::FullBase { .. } => {
                     let off = elem.direct_byte_off.unwrap_or(0);
-                    let addr = if off == 0 {
+                    let base_addr = if let Some(dyn_id) = elem.direct_dyn_off {
+                        let dyn64 = alloc();
+                        let a = alloc();
+                        push_inst(&mut out, OP_UCONVERT, &[ulong_ty, dyn64, dyn_id]);
+                        push_inst(&mut out, OP_IADD, &[ulong_ty, a, sbase, dyn64]);
+                        a
+                    } else {
                         sbase
+                    };
+                    let addr = if off == 0 {
+                        base_addr
                     } else {
                         let a = alloc();
                         let c_off = u64_const_by_val[&u64::from(off)];
-                        push_inst(&mut out, OP_IADD, &[ulong_ty, a, sbase, c_off]);
+                        push_inst(&mut out, OP_IADD, &[ulong_ty, a, base_addr, c_off]);
                         a
                     };
                     push_inst(&mut out, OP_CONVERT_UTOPTR, &[psb_uint_ptr_ty, eid, addr]);
@@ -1838,6 +1963,170 @@ mod tests {
             }
             assert_eq!(not3_masks, 1, "aligned={aligned}: expected exactly 1 & !3 mask (unaligned SSBO #2 only)");
             assert_eq!(peeled_52_adds, 1, "aligned={aligned}: expected peeled +52_u64 OpIAdd for SSBO #1");
+        }
+    }
+
+    /// Regression test (#228): verifies that a `memory_flat` SSBO mixing constant offsets (`+60`)
+    /// with a 4-byte-aligned bounded dynamic byte offset (`(v & 15) * 12 <= 180`, matching
+    /// `bvh_triangle` vertex loads) upgrades to `DirectMode::FullBase` with zero `SliceFallback`
+    /// (`slice << 31`), while an unbounded dynamic byte offset stays safely on `SliceFallback`,
+    /// and both pass `spirv-val --target-env vulkan1.3` in 4 GiB-aligned and unaligned modes.
+    #[test]
+    fn bounded_dynamic_offset_uses_full_base_and_unbounded_stays_slice_fallback_228() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut m = vec![0x0723_0203, 0x0001_0600, 0, 120, 0];
+        let mut add = |op: u32, ops: &[u32]| push_inst(&mut m, op, ops);
+
+        add(OP_CAPABILITY, &[1]); // Shader
+        add(OP_CAPABILITY, &[5301]);
+        add(OP_CAPABILITY, &[5302]); // RuntimeDescriptorArray
+        add(OP_CAPABILITY, &[5305]); // StorageBufferArrayNonUniformIndexing
+        add(OP_CAPABILITY, &[5345]); // VulkanMemoryModel
+        add(OP_CAPABILITY, &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES]);
+        let mut ext_ops = vec![10];
+        ext_ops.extend(encode_str("GLSL.std.450"));
+        add(OP_EXT_INST_IMPORT, &ext_ops);
+        add(OP_MEMORY_MODEL, &[ADDR_PHYSICAL_STORAGE_BUFFER64, MEM_VULKAN]);
+
+        let mut ep = vec![5, 1];
+        ep.extend(encode_str("main"));
+        ep.push(14);
+        ep.push(15);
+        add(15, &ep);
+        add(16, &[1, 17, 1, 1, 1]);
+
+        add(OP_DECORATE, &[5, 6, 4]);
+        add(OP_DECORATE, &[6, 2]);
+        add(72, &[6, 0, 35, 0]);
+        add(OP_DECORATE, &[14, 34, 0]);
+        add(OP_DECORATE, &[14, 33, 4]);
+        add(OP_DECORATE, &[11, 2]);
+        add(72, &[11, 0, 35, 0]);
+        add(72, &[11, 1, 35, 4]);
+        add(72, &[11, 2, 35, 8]);
+
+        add(19, &[2]); // void
+        add(33, &[3, 2]); // fn () -> void
+        add(OP_TYPE_INT, &[4, 32, 0]); // uint
+        add(29, &[5, 4]);
+        add(30, &[6, 5]);
+        add(29, &[7, 6]);
+        add(OP_TYPE_POINTER, &[8, SC_STORAGE_BUFFER, 7]);
+        add(OP_TYPE_POINTER, &[9, SC_STORAGE_BUFFER, 6]);
+        add(OP_TYPE_POINTER, &[16, SC_STORAGE_BUFFER, 4]);
+        add(30, &[11, 4, 4, 4]);
+        add(OP_TYPE_POINTER, &[12, 9, 11]);
+        add(OP_TYPE_POINTER, &[13, 9, 4]);
+        add(OP_CONSTANT, &[4, 20, 0]);
+        add(OP_CONSTANT, &[4, 21, 1]);
+        add(OP_CONSTANT, &[4, 22, 2]);
+        add(OP_CONSTANT, &[4, 26, 31]);
+        add(OP_CONSTANT, &[4, 23, FLAT_VIEWS]);
+        add(OP_CONSTANT, &[4, 24, HEAP_MAX]);
+        add(OP_CONSTANT, &[4, 25, 0xff]);
+        add(OP_CONSTANT, &[4, 27, LO_SLICE_MASK]);
+        add(OP_CONSTANT, &[4, 28, 15]);
+        add(OP_CONSTANT, &[4, 29, 12]);
+        add(OP_CONSTANT, &[4, 90, 60]);
+        add(59, &[8, 14, SC_STORAGE_BUFFER]);
+        add(59, &[12, 15, 9]);
+
+        add(OP_FUNCTION, &[2, 1, 0, 3]);
+        add(OP_LABEL, &[30]);
+        add(OP_ACCESS_CHAIN, &[13, 60, 15, 20]);
+        add(OP_LOAD, &[4, 31, 60]); // mem_base
+        add(OP_ACCESS_CHAIN, &[13, 61, 15, 21]);
+        add(OP_LOAD, &[4, 32, 61]); // lo
+        add(OP_ACCESS_CHAIN, &[13, 62, 15, 22]);
+        add(OP_LOAD, &[4, 33, 62]); // hi
+        add(OP_BITWISE_AND, &[4, 34, 33, 25]); // hi8 = hi & 0xff
+        add(OP_SHIFT_LEFT_LOGICAL, &[4, 40, 34, 21]); // hi8 << 1
+        add(OP_SHIFT_RIGHT_LOGICAL, &[4, 41, 32, 26]); // lo >> 31
+        add(OP_BITWISE_OR, &[4, 42, 40, 41]); // slice
+        add(OP_EXT_INST, &[4, 43, 10, GLSL_UMIN, 42, 23]);
+        add(OP_IADD, &[4, 44, 31, 43]);
+        add(OP_EXT_INST, &[4, 45, 10, GLSL_UMIN, 44, 24]);
+
+        // SSBO #1 (bounded dynamic offset `(lo & 15) * 12` + const `+60` -> FullBase).
+        add(OP_ACCESS_CHAIN, &[9, 46, 14, 45]);
+        add(OP_BITWISE_AND, &[4, 70, 32, 27]); // lo & 0x7fffffff
+        add(OP_IADD, &[4, 71, 70, 90]); // +60
+        add(OP_SHIFT_RIGHT_LOGICAL, &[4, 72, 71, 22]); // >> 2
+        add(OP_ACCESS_CHAIN, &[16, 47, 46, 20, 72]);
+        add(OP_LOAD, &[4, 50, 47]);
+        add(OP_BITWISE_AND, &[4, 73, 32, 28]); // vertex = lo & 15 (<= 15)
+        add(OP_IMUL, &[4, 74, 73, 29]); // byte = vertex * 12 (<= 180, aligned 4)
+        add(OP_IADD, &[4, 75, 70, 74]); // (lo & 0x7fffffff) + byte
+        add(OP_SHIFT_RIGHT_LOGICAL, &[4, 76, 75, 22]); // dw0
+        add(OP_IADD, &[4, 77, 76, 21]); // dw0 + 1 (+4 bytes)
+        add(OP_ACCESS_CHAIN, &[16, 48, 46, 20, 77]);
+        add(OP_LOAD, &[4, 51, 48]);
+
+        // SSBO #2 (unbounded dynamic offset `lo * 12` -> must remain SliceFallback).
+        add(OP_ACCESS_CHAIN, &[9, 80, 14, 45]);
+        add(OP_IMUL, &[4, 81, 32, 29]); // unbounded lo * 12
+        add(OP_IADD, &[4, 82, 70, 81]);
+        add(OP_SHIFT_RIGHT_LOGICAL, &[4, 83, 82, 22]);
+        add(OP_ACCESS_CHAIN, &[16, 84, 80, 20, 83]);
+        add(OP_IADD, &[4, 85, 50, 51]);
+        add(OP_STORE, &[84, 85]);
+        add(253, &[]);
+        add(OP_FUNCTION_END, &[]);
+
+        let validate = |words: &[u32]| {
+            let strict = std::env::var("VKB_STRICT").is_ok_and(|v| v == "1");
+            let mut child = match Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.3", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !strict => return,
+                Err(e) => panic!("failed to spawn spirv-val: {e}"),
+            };
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            child.stdin.take().unwrap().write_all(&bytes).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "spirv-val failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        };
+
+        validate(&m);
+        for aligned in [true, false] {
+            let mut cow = Cow::Borrowed(&m[..]);
+            let st = apply_with_aligned_4g(&mut cow, aligned);
+            assert_eq!(st, Stats { ssbos_rewritten: 2, loads_rewritten: 2, stores_rewritten: 1 });
+            validate(&cow);
+
+            // Exactly ONE `<< 31_u64` (SliceFallback for SSBO #2) and one `+60_u64` (FullBase for SSBO #1).
+            let mut u64_c = HashMap::new();
+            let mut u64_ty = None;
+            let mut slice_shl31 = 0usize;
+            let mut full_base_60 = 0usize;
+            let mut i = 5;
+            while i < cow.len() {
+                let op = cow[i] & 0xffff;
+                let len = (cow[i] >> 16) as usize;
+                let ws = &cow[i..i + len];
+                if op == OP_TYPE_INT && len == 4 && ws[2] == 64 && ws[3] == 0 {
+                    u64_ty = Some(ws[1]);
+                }
+                if op == OP_CONSTANT && len == 5 && Some(ws[1]) == u64_ty {
+                    u64_c.insert(ws[2], u64::from(ws[3]) | (u64::from(ws[4]) << 32));
+                }
+                if op == OP_SHIFT_LEFT_LOGICAL && len == 5 && Some(ws[1]) == u64_ty && u64_c.get(&ws[4]) == Some(&31) {
+                    slice_shl31 += 1;
+                }
+                if op == OP_IADD && len == 5 && Some(ws[1]) == u64_ty && (u64_c.get(&ws[3]) == Some(&60) || u64_c.get(&ws[4]) == Some(&60)) {
+                    full_base_60 += 1;
+                }
+                i += len;
+            }
+            assert_eq!(slice_shl31, 1, "aligned={aligned}: expected exactly 1 SliceFallback (SSBO #2 only)");
+            assert_eq!(full_base_60, 1, "aligned={aligned}: expected FullBase +60_u64 OpIAdd for SSBO #1");
         }
     }
 }
