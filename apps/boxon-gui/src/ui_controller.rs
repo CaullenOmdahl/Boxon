@@ -325,6 +325,9 @@ struct ControllerState {
     pending_session_faults: Vec<String>,
     last_check_user_initiated: bool,
     report_attach_armed_at: Option<SystemTime>,
+    /// Salvaged local report ID (from a previous launcher crash or auto-prompted session crash)
+    /// currently loaded in `SheetKind::ReportProblem` (#474).
+    pending_local_report_id: Option<String>,
     hw_refresh_gen: u64,
     report_sending: bool,
     picker_busy: bool,
@@ -432,6 +435,7 @@ impl GuiController {
             pending_session_faults: Vec::new(),
             last_check_user_initiated: false,
             report_attach_armed_at: None,
+            pending_local_report_id: None,
             hw_refresh_gen: 0,
             report_sending: false,
             picker_busy: false,
@@ -454,6 +458,23 @@ impl GuiController {
         }
 
         install_callbacks(app, Rc::clone(&state));
+
+        // INVARIANT (#474): on the first open after a launcher crash or stale unclean-exit
+        // sentinel, immediately prompt the user with the salvaged crash report so they can
+        // review and Send or Dismiss right away without blocking the UI thread (O83 / #376).
+        if let Some(salvaged) = core.take_salvaged_crash() {
+            let mut st = state.borrow_mut();
+            st.pending_local_report_id = Some(salvaged.report_id);
+            let s = app.global::<AppState>();
+            s.set_report_text(SharedString::from(format!(
+                "[Crash] Boxon closed unexpectedly during the previous session.\n{}\n\n\
+                 Would you like to send the salvaged crash log to help fix this? \
+                 Click Send report below, or close this panel to dismiss.\n\n\
+                 Optional notes about what happened:",
+                salvaged.reason
+            )));
+            st.open_sheet(app, SheetKind::ReportProblem);
+        }
 
         if !headless_test_mode {
             let mut st = state.borrow_mut();
@@ -921,6 +942,7 @@ impl ControllerState {
                 if let Some(rep) = report
                     && rep.auto_prompt
                 {
+                    self.pending_local_report_id = Some(rep.report_id);
                     let s = app.global::<AppState>();
                     s.set_report_text(SharedString::from(format!(
                         "[{}] {}\n\nDescribe what happened right before this occurred:",
@@ -1129,6 +1151,7 @@ impl ControllerState {
                 self.report_sending = false;
                 match result {
                     Ok(report_id) => {
+                        self.pending_local_report_id = None;
                         app.global::<AppState>()
                             .set_report_text(SharedString::default());
                         self.clear_report_attach_state(app);
@@ -2429,6 +2452,9 @@ impl ControllerState {
         if kind != SheetKind::ReportProblem {
             // INVARIANT (#379): leaving the report sheet disarms any pending shot.req / shot.trace.
             self.clear_report_attach_state(app);
+            if self.pending_local_report_id.take().is_some() {
+                s.set_report_text(SharedString::default());
+            }
         }
         if kind != SheetKind::PresetImport && kind != SheetKind::SaveImport {
             self.pending_import_preset = None;
@@ -2484,7 +2510,9 @@ impl ControllerState {
                 s.set_sheet_body(SharedString::from(notes));
             }
             SheetKind::ReportProblem => {
-                let title = if infer_report_kind(s.get_report_text().as_str()) == "compat" {
+                let title = if self.pending_local_report_id.is_some() {
+                    "Crash recovered — send crash log?"
+                } else if infer_report_kind(s.get_report_text().as_str()) == "compat" {
                     "Help development"
                 } else {
                     "Report a problem"
@@ -2987,7 +3015,7 @@ impl ControllerState {
             Some(&notes),
             true,
             true,
-            None,
+            self.pending_local_report_id.as_deref(),
         ) {
             Ok(draft) => {
                 let privacy = if self.headless_test_mode {
@@ -4019,6 +4047,7 @@ impl ControllerState {
                         self.show_toast(app, "Restart queued (headless).", None);
                         return;
                     }
+                    crate::crash::remove_active_session_sentinel(&self.core.data_dir());
                     match relaunch_launcher_pure() {
                         Ok(()) => {
                             self.core.stop_active();
@@ -4390,6 +4419,7 @@ impl ControllerState {
                 let snap = self.snapshot_for_telemetry();
                 let data_dir = self.core.data_dir();
                 let channel = snap.cfg.update_channel.clone();
+                let local_report_id = self.pending_local_report_id.clone();
                 s.set_report_preview(SharedString::from("Sending problem report..."));
                 self.show_toast(app, "Sending problem report...", None);
                 // INVARIANT (#376): never run `block_on_http` or screenshot waits on the UI thread.
@@ -4416,7 +4446,7 @@ impl ControllerState {
                             &notes,
                             true,
                             true,
-                            None,
+                            local_report_id.as_deref(),
                             screenshot.as_deref(),
                         )) {
                             Ok(Ok(res)) => Ok(res.report_id),
@@ -4452,6 +4482,7 @@ impl ControllerState {
                 let snap = self.snapshot_for_telemetry();
                 let data_dir = self.core.data_dir();
                 let channel = snap.cfg.update_channel.clone();
+                let local_report_id = self.pending_local_report_id.clone();
                 let headless = self.headless_test_mode;
                 let tx = self.tx.clone();
                 let _ = std::thread::Builder::new()
@@ -4471,7 +4502,15 @@ impl ControllerState {
                         };
                         // INVARIANT (#339, Rule #1): Local export bundles NEVER include screenshots.
                         let res = telemetry::export_report_bundle_pure(
-                            &snap, &data_dir, &channel, kind, &summary, &notes, true, true, None,
+                            &snap,
+                            &data_dir,
+                            &channel,
+                            kind,
+                            &summary,
+                            &notes,
+                            true,
+                            true,
+                            local_report_id.as_deref(),
                             &dir,
                         )
                         .map(|r| r.path);
@@ -4495,7 +4534,7 @@ impl ControllerState {
                     Some(&notes),
                     true,
                     true,
-                    None,
+                    self.pending_local_report_id.as_deref(),
                 ) {
                     Ok(draft) => {
                         if self.headless_test_mode {
@@ -4530,6 +4569,7 @@ impl ControllerState {
             "system.controllers" => self.open_sheet(app, SheetKind::Controllers),
             "system.keyboard" => self.open_sheet(app, SheetKind::Keyboard),
             "support.report" => {
+                self.pending_local_report_id = None;
                 let s = app.global::<AppState>();
                 if s.get_report_text().trim() == "[Hardware Verification]" {
                     s.set_report_text(SharedString::from(""));
@@ -4537,6 +4577,7 @@ impl ControllerState {
                 self.open_sheet(app, SheetKind::ReportProblem);
             }
             "support.help-development" => {
+                self.pending_local_report_id = None;
                 // INVARIANT (#369, O80): Opens the explicit-consent sanitized report sheet
                 // pre-tagged for hardware & performance verification; never uploads silently.
                 let s = app.global::<AppState>();
@@ -6851,5 +6892,95 @@ mod tests {
             matches!(refreshed_status, ManagedRuntimeStatus::Missing),
             "RuntimeBanner must reflect refreshed runtime_status after paths.clear-custom"
         );
+    }
+
+    #[test]
+    fn startup_salvaged_crash_opens_report_prompt_immediately_on_first_open_474() {
+        boxon_ui::overlay_host::install_headless_platform();
+        let (app, _window) =
+            boxon_ui::overlay_host::headless_window(BoxonApp::new).expect("headless BoxonApp");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path().join("data");
+        let live_dir = temp.path().join("live");
+        std::fs::create_dir_all(crate::crash::logs_dir(&data_dir)).unwrap();
+        std::fs::create_dir_all(&live_dir).unwrap();
+
+        let core = Arc::new(AppCore::new_with_dirs(temp.path().to_path_buf(), true));
+        {
+            let mut cfg = core.global_cfg.lock().unwrap();
+            cfg.data_dir = data_dir.display().to_string();
+        }
+
+        // Seed pre-crash vk.log, launcher.log, last-session.log, and panic breadcrumb.
+        std::fs::write(live_dir.join("vk.log"), "vkback: pre-crash gpu marker\n").unwrap();
+        std::fs::write(
+            crate::crash::launcher_log_path(&data_dir),
+            "[2026-12-15T12:00:00Z] launcher startup ok\n",
+        )
+        .unwrap();
+        {
+            let mut sw =
+                crate::crash::SessionLogWriter::create(&data_dir).expect("session log writer");
+            sw.write_line("[boxon] child stdout line before panic");
+        }
+        let crumb = crate::crash::build_panic_breadcrumb(
+            "main",
+            Some("apps/boxon-gui/src/main.rs:99:1"),
+            "simulated launcher panic",
+            "0: boxon_gui::main",
+            None,
+            None,
+            &[],
+        );
+        crate::crash::write_pending_crash(&data_dir, &crumb).unwrap();
+
+        // Salvage before attaching GuiController (matching main.rs startup order).
+        core.salvage_pending_crash_in(&live_dir, |_| false);
+        // Even if a subsequent launch overwrites live vk.log, the salvaged report keeps the old one.
+        std::fs::write(live_dir.join("vk.log"), "vkback: overwritten after salvage\n").unwrap();
+
+        let start = Instant::now();
+        let ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "startup crash prompt must not block the UI thread"
+        );
+
+        let s = app.global::<AppState>();
+        assert_eq!(
+            s.get_sheet(),
+            SheetKind::ReportProblem,
+            "first open after launcher crash must immediately open the crash report prompt"
+        );
+        assert!(
+            s.get_sheet_title().as_str().contains("Crash recovered"),
+            "unexpected sheet title: {:?}",
+            s.get_sheet_title()
+        );
+        assert!(
+            s.get_report_text().as_str().contains("send the salvaged crash log"),
+            "unexpected report prompt text: {:?}",
+            s.get_report_text()
+        );
+        let preview = s.get_report_preview().to_string();
+        assert!(preview.contains("simulated launcher panic"), "preview: {preview}");
+        assert!(preview.contains("boxon_gui::main"), "preview: {preview}");
+        assert!(preview.contains("pre-crash gpu marker"), "preview: {preview}");
+        assert!(preview.contains("launcher startup ok"), "preview: {preview}");
+        assert!(
+            preview.contains("child stdout line before panic"),
+            "preview: {preview}"
+        );
+        assert!(
+            ctrl.inner.borrow().pending_local_report_id.is_some(),
+            "salvaged local_report_id must be bound for Send / Save / GitHub"
+        );
+
+        // Dismissing the sheet clears the pending local report binding and auto-filled text.
+        ctrl.inner.borrow_mut().close_sheet(&app);
+        assert_eq!(s.get_sheet(), SheetKind::None);
+        assert!(ctrl.inner.borrow().pending_local_report_id.is_none());
+        assert!(s.get_report_text().is_empty());
     }
 }

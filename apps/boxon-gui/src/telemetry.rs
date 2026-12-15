@@ -487,7 +487,7 @@ pub fn resolve_endpoint(cfg: &GlobalConfig) -> String {
         .unwrap_or_else(|_| DEFAULT_TELEMETRY_ENDPOINT.to_owned())
 }
 
-fn reports_dir(data_dir: &Path) -> PathBuf {
+pub(crate) fn reports_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("reports")
 }
 
@@ -515,7 +515,7 @@ fn insert_path_redaction_variants(set: &mut BTreeSet<String>, raw: &str) {
     }
 }
 
-fn collect_redaction_tokens(snap: &CaptureSnapshot) -> Vec<String> {
+pub(crate) fn collect_redaction_tokens(snap: &CaptureSnapshot) -> Vec<String> {
     let mut set = BTreeSet::<String>::new();
     insert_path_redaction_variants(&mut set, &snap.cfg.library_root);
     insert_path_redaction_variants(&mut set, &snap.cfg.data_dir);
@@ -552,14 +552,14 @@ fn collect_redaction_tokens(snap: &CaptureSnapshot) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn active_user_home() -> Option<String> {
+pub(crate) fn active_user_home() -> Option<String> {
     std::env::var("HOME")
         .ok()
         .or_else(|| std::env::var("USERPROFILE").ok())
         .filter(|s| !s.trim().is_empty())
 }
 
-fn active_user_name() -> Option<String> {
+pub(crate) fn active_user_name() -> Option<String> {
     std::env::var("USER")
         .ok()
         .or_else(|| std::env::var("USERNAME").ok())
@@ -696,9 +696,35 @@ fn build_report_from_snapshot(
     auto_prompted: bool,
     extras: &[String],
 ) -> TelemetryReport {
+    build_report_from_snapshot_in(
+        snap,
+        &live_log_dir(),
+        update_channel,
+        kind,
+        summary_raw,
+        user_notes_raw,
+        include_vk_log,
+        include_session_log,
+        auto_prompted,
+        extras,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_report_from_snapshot_in(
+    snap: &CaptureSnapshot,
+    log_dir: &Path,
+    update_channel: &str,
+    kind: &str,
+    summary_raw: &str,
+    user_notes_raw: &str,
+    include_vk_log: bool,
+    include_session_log: bool,
+    auto_prompted: bool,
+    extras: &[String],
+) -> TelemetryReport {
     let home = active_user_home();
     let user = active_user_name();
-    let log_dir = live_log_dir();
     let vk_raw = read_tail_text(&log_dir.join("vk.log"), MAX_VK_LOG_BYTES);
     let csv_raw = read_tail_text(&log_dir.join("portwatch-frametimes.csv"), MAX_VK_LOG_BYTES);
     let mut metrics = vk_raw
@@ -1704,7 +1730,7 @@ pub fn build_github_issue_url(report: &TelemetryReport, report_id: Option<&str>)
     )
 }
 
-fn read_tail_text(path: &Path, max_bytes: usize) -> Option<String> {
+pub(crate) fn read_tail_text(path: &Path, max_bytes: usize) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     if bytes.is_empty() {
         return None;
@@ -1722,7 +1748,7 @@ fn read_tail_text(path: &Path, max_bytes: usize) -> Option<String> {
     Some(String::from_utf8_lossy(slice).into_owned())
 }
 
-fn truncate_tail_bytes(s: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_tail_bytes(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_owned();
     }
@@ -1741,7 +1767,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 /// Converts UNIX epoch seconds to UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) using civil calendar math.
-fn format_iso_utc(secs: u64) -> String {
+pub(crate) fn format_iso_utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let hour = rem / 3_600;

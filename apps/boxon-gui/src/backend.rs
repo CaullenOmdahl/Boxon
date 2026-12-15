@@ -140,6 +140,10 @@ pub struct AppCore {
     pub skip_warm: Arc<AtomicBool>,
     pub user_stopped: Arc<AtomicBool>,
     pub session_logs: Arc<Mutex<Vec<String>>>,
+    /// Durable file tee for active child stdout/stderr (`<data_dir>/logs/last-session.log`) (#474).
+    pub session_log_writer: Arc<Mutex<Option<crate::crash::SessionLogWriter>>>,
+    /// Salvaged crash report recovered on startup before any launch can overwrite logs (#474).
+    pending_salvaged_crash: Mutex<Option<crate::crash::SalvagedCrashReport>>,
     /// Set while the self-updater is downloading or installing a release so `launch_title` and
     /// `warm_title` cannot race with runtime binary replacement (`#326`).
     pub updating: Arc<AtomicBool>,
@@ -194,6 +198,8 @@ impl AppCore {
             skip_warm: Arc::new(AtomicBool::new(false)),
             user_stopped: Arc::new(AtomicBool::new(false)),
             session_logs: Arc::new(Mutex::new(Vec::new())),
+            session_log_writer: Arc::new(Mutex::new(None)),
+            pending_salvaged_crash: Mutex::new(None),
             updating: Arc::new(AtomicBool::new(false)),
             runtime_status: Mutex::new(if cfg!(windows) {
                 ManagedRuntimeStatus::NotApplicable
@@ -258,6 +264,8 @@ impl AppCore {
             skip_warm: Arc::new(AtomicBool::new(false)),
             user_stopped: Arc::new(AtomicBool::new(false)),
             session_logs: Arc::new(Mutex::new(Vec::new())),
+            session_log_writer: Arc::new(Mutex::new(None)),
+            pending_salvaged_crash: Mutex::new(None),
             updating: Arc::new(AtomicBool::new(false)),
             runtime_status: Mutex::new(if cfg!(windows) {
                 ManagedRuntimeStatus::NotApplicable
@@ -270,6 +278,62 @@ impl AppCore {
             shader_ready_cache: Mutex::new(HashMap::new()),
             pending_overlay_restore: Mutex::new(None),
         }
+    }
+
+    /// Runs startup crash recovery against the host's `live_log_dir()` before any warm/game
+    /// launch or `launcher.log` rotation can overwrite pre-crash logs (#474).
+    pub fn salvage_pending_crash_on_startup(&self) {
+        let snap = self.snapshot_for_telemetry();
+        let data_dir = self.data_dir();
+        let channel = snap.cfg.update_channel.clone();
+        let salvaged = crate::crash::salvage_pending_crash(&snap, &data_dir, &channel);
+        *self
+            .pending_salvaged_crash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = salvaged;
+    }
+
+    /// Testable variant of [`Self::salvage_pending_crash_on_startup`] accepting an isolated
+    /// `live_log_dir` and PID liveness predicate (#474).
+    #[cfg(test)]
+    pub fn salvage_pending_crash_in(
+        &self,
+        live_log_dir: &Path,
+        pid_alive: impl Fn(u32) -> bool,
+    ) {
+        let snap = self.snapshot_for_telemetry();
+        let data_dir = self.data_dir();
+        let channel = snap.cfg.update_channel.clone();
+        let salvaged = crate::crash::salvage_pending_crash_with(
+            &snap,
+            &data_dir,
+            live_log_dir,
+            &channel,
+            pid_alive,
+        );
+        *self
+            .pending_salvaged_crash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = salvaged;
+    }
+
+    /// Takes the salvaged startup crash report so `GuiController` can prompt the user immediately
+    /// on first open (#474).
+    pub fn take_salvaged_crash(&self) -> Option<crate::crash::SalvagedCrashReport> {
+        self.pending_salvaged_crash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Creates/truncates `<data_dir>/logs/last-session.log` when a new warm or game launch begins
+    /// (never during startup, so startup crash salvage preserves the previous session's log) (#474).
+    fn reset_session_log_file(&self) {
+        let data_dir = self.data_dir();
+        *self
+            .session_log_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = crate::crash::SessionLogWriter::create(&data_dir);
     }
 
     /// Toggles a deferred backup restore queued from the in-game Quick Menu (#381).
@@ -968,6 +1032,8 @@ impl AppCore {
         self.skip_warm.store(false, Ordering::Release);
         self.user_stopped.store(false, Ordering::Release);
         self.launch_ctrl.reset();
+        self.reset_session_log_file();
+        crate::crash::update_active_session_phase_if_owned(&self.data_dir(), "warming");
         let initial_stage = if already_seeded {
             "Checking for new pipelines…"
         } else {
@@ -988,6 +1054,7 @@ impl AppCore {
                     &core.launch_ctrl,
                     &core.warm_progress,
                     &core.session_logs,
+                    &core.session_log_writer,
                     &on_event,
                 )
             } else {
@@ -1006,6 +1073,7 @@ impl AppCore {
                 summary,
                 &on_event,
             );
+            crate::crash::update_active_session_phase_if_owned(&core.data_dir(), "launcher");
         });
 
         Ok(())
@@ -1121,8 +1189,18 @@ impl AppCore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.reset_session_log_file();
+        crate::crash::update_active_session_phase_if_owned(
+            &self.data_dir(),
+            if has_warm || has_bootstrap {
+                "warming"
+            } else {
+                "running"
+            },
+        );
         push_session_log(
             &self.session_logs,
+            &self.session_log_writer,
             &format!("[boxon] cmd: {}", plan.run_cmd.join(" ")),
         );
         if has_warm || has_bootstrap {
@@ -1202,9 +1280,11 @@ fn run_launch_session(
     if let Some(ref step) = plan.prefix_bootstrap {
         push_session_log(
             &core.session_logs,
+            &core.session_log_writer,
             &format!("[boxon] {}: {}", step.label, step.cmd.join(" ")),
         );
         let logs_cb = Arc::clone(&core.session_logs);
+        let writer_cb = Arc::clone(&core.session_log_writer);
         let (prog, args) = step.cmd.split_first().expect("bootstrap command");
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let (mut res, _) = run_isolated_child_streaming(
@@ -1213,7 +1293,7 @@ fn run_launch_session(
             &step.env,
             None,
             &core.launch_ctrl,
-            move |line| push_session_log(&logs_cb, line),
+            move |line| push_session_log(&logs_cb, &writer_cb, line),
         );
         if matches!(res, LaunchStatus::Exited(0))
             && let Some(ref compat) = compat_data_dir
@@ -1227,6 +1307,7 @@ fn run_launch_session(
         if matches!(res, LaunchStatus::Failed(_) | LaunchStatus::Stopped) {
             finalize_warm_progress(&core.warm_progress, &res, String::new());
             *core.launch_state.lock().unwrap_or_else(|e| e.into_inner()) = res.clone();
+            crate::crash::update_active_session_phase_if_owned(&core.data_dir(), "launcher");
             on_event(SessionEvent::WarmProgressChanged);
             on_event(SessionEvent::LaunchStatusChanged);
             let report = finish_telemetry(&core, capture_title(), &res);
@@ -1241,6 +1322,7 @@ fn run_launch_session(
             &core.launch_ctrl,
             &core.warm_progress,
             &core.session_logs,
+            &core.session_log_writer,
             &on_event,
         );
         if matches!(warm_res, LaunchStatus::Stopped)
@@ -1250,6 +1332,7 @@ fn run_launch_session(
             core.user_stopped.store(false, Ordering::Release);
         } else if matches!(warm_res, LaunchStatus::Failed(_) | LaunchStatus::Stopped) {
             *core.launch_state.lock().unwrap_or_else(|e| e.into_inner()) = warm_res.clone();
+            crate::crash::update_active_session_phase_if_owned(&core.data_dir(), "launcher");
             on_event(SessionEvent::LaunchStatusChanged);
             let report = finish_telemetry(&core, capture_title(), &warm_res);
             on_event(SessionEvent::GameFinished { report });
@@ -1322,19 +1405,21 @@ fn run_launch_session(
     };
 
     *core.launch_state.lock().unwrap_or_else(|e| e.into_inner()) = LaunchStatus::Running;
+    crate::crash::update_active_session_phase_if_owned(&core.data_dir(), "running");
     on_event(SessionEvent::LaunchStatusChanged);
     on_event(SessionEvent::GameStarted);
 
     let res = if let Some((prog, args)) = plan.run_cmd.split_first() {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let logs_cb = Arc::clone(&core.session_logs);
+        let writer_cb = Arc::clone(&core.session_log_writer);
         let (r, _) = run_isolated_child_streaming(
             Path::new(prog),
             &arg_refs,
             &plan.env,
             None,
             &core.launch_ctrl,
-            move |line| push_session_log(&logs_cb, line),
+            move |line| push_session_log(&logs_cb, &writer_cb, line),
         );
         r
     } else {
@@ -1363,6 +1448,7 @@ fn run_launch_session(
         }
     }
     *core.launch_state.lock().unwrap_or_else(|e| e.into_inner()) = res.clone();
+    crate::crash::update_active_session_phase_if_owned(&core.data_dir(), "launcher");
     on_event(SessionEvent::LaunchStatusChanged);
     update_post_session_metrics(&core);
     let report = finish_telemetry(&core, capture_title(), &res);
@@ -1415,10 +1501,19 @@ fn read_tail_opt(path: &Path, max_bytes: usize) -> Option<String> {
     Some(String::from_utf8_lossy(slice).into_owned())
 }
 
-fn push_session_log(logs: &Arc<Mutex<Vec<String>>>, line: &str) {
+fn push_session_log(
+    logs: &Arc<Mutex<Vec<String>>>,
+    writer: &Arc<Mutex<Option<crate::crash::SessionLogWriter>>>,
+    line: &str,
+) {
     let trimmed = line.trim_end();
     if trimmed.is_empty() {
         return;
+    }
+    if let Ok(mut wguard) = writer.lock()
+        && let Some(ref mut w) = *wguard
+    {
+        w.write_line(trimmed);
     }
     let mut guard = logs.lock().unwrap_or_else(|e| e.into_inner());
     guard.push(trimmed.to_owned());
@@ -1464,6 +1559,7 @@ fn run_warm_pipeline(
     ctrl: &LaunchController,
     progress: &Arc<Mutex<WarmProgress>>,
     logs: &Arc<Mutex<Vec<String>>>,
+    writer: &Arc<Mutex<Option<crate::crash::SessionLogWriter>>>,
     on_event: &EventSink,
 ) -> (LaunchStatus, String) {
     let mut summaries = Vec::new();
@@ -1473,6 +1569,7 @@ fn run_warm_pipeline(
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let progress_cb = Arc::clone(progress);
         let logs_cb = Arc::clone(logs);
+        let writer_cb = Arc::clone(writer);
         let ev_cb = Arc::clone(on_event);
         let (res, stdout) = run_isolated_child_streaming(
             Path::new(prog),
@@ -1488,7 +1585,7 @@ fn run_warm_pipeline(
                 if changed {
                     ev_cb(SessionEvent::WarmProgressChanged);
                 } else {
-                    push_session_log(&logs_cb, line);
+                    push_session_log(&logs_cb, &writer_cb, line);
                 }
             },
         );
@@ -1525,6 +1622,7 @@ fn run_warm_pipeline(
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let progress_cb = Arc::clone(progress);
         let logs_cb = Arc::clone(logs);
+        let writer_cb = Arc::clone(writer);
         let ev_cb = Arc::clone(on_event);
         let (step_res, step_stdout) = run_isolated_child_streaming(
             Path::new(prog),
@@ -1540,7 +1638,7 @@ fn run_warm_pipeline(
                 if changed {
                     ev_cb(SessionEvent::WarmProgressChanged);
                 }
-                push_session_log(&logs_cb, line);
+                push_session_log(&logs_cb, &writer_cb, line);
             },
         );
         match step_res {
@@ -1988,6 +2086,7 @@ fn finish_warm_title_result(
         return;
     }
     *core.launch_state.lock().unwrap_or_else(|e| e.into_inner()) = res.clone();
+    crate::crash::update_active_session_phase_if_owned(&core.data_dir(), "launcher");
     on_event(SessionEvent::LaunchStatusChanged);
     let notice = match &res {
         LaunchStatus::Exited(0) => (StatusTone::Ok, format!("{title_name}: {summary}")),
