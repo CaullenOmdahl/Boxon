@@ -942,6 +942,8 @@ pub fn apply_low_vram_preset() {
     RENDER_SCALE_BITS.store(0.75_f32.to_bits(), Ordering::Relaxed);
     RENDER_SCALE_OVERRIDDEN.store(true, Ordering::Relaxed);
     RT_ENABLED.store(false, Ordering::Relaxed);
+    // INVARIANT (#466): Low-VRAM preset diverges from Whiskey (0.75 vs 0.50 scale).
+    PROFILE_WHISKEY.store(false, Ordering::Relaxed);
     save_conf(&g);
     UI_EPOCH.fetch_add(1, Ordering::Relaxed);
 }
@@ -1277,6 +1279,8 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
                 }
                 _ => {}
             }
+            // INVARIANT (#466): Non-host-only renderer rows transition Whiskey -> Custom.
+            if !matches!(g.selected, 4 | 5) { PROFILE_WHISKEY.store(false, Ordering::Relaxed); }
             save_conf(g);
         }
         Tab::Display => {
@@ -1335,6 +1339,8 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
                 }
                 _ => {}
             }
+            // INVARIANT (#466): Mutating any Display row in F10 transitions Whiskey to Custom.
+            PROFILE_WHISKEY.store(false, Ordering::Relaxed);
             save_conf(g);
         }
         Tab::ExternalConfig => {
@@ -2136,6 +2142,27 @@ precision = 2
         };
         assert!(formatted.contains("profile_mode = whiskey\n"), "{formatted}");
         assert!(formatted.contains("console_profile = series-s\n"), "{formatted}");
+
+        // #466: Host-only F10 rows (mini-HUD) keep `whiskey`, while mutating a Whiskey-controlled
+        // renderer/display row or applying low-VRAM preset clears `PROFILE_WHISKEY` -> `custom`.
+        {
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            st.tab = Tab::Renderer;
+            st.selected = 5; // mini_hud (host-only)
+            adjust_row(&mut st, 1, false);
+            assert!(PROFILE_WHISKEY.load(Ordering::Relaxed));
+            st.selected = 6; // mip_drop (Whiskey-controlled)
+            adjust_row(&mut st, 1, false);
+            assert!(!PROFILE_WHISKEY.load(Ordering::Relaxed));
+            let after_mut = format_conf(&st);
+            assert!(after_mut.contains("profile_mode = custom\n"), "{after_mut}");
+        }
+        PROFILE_WHISKEY.store(true, Ordering::Relaxed);
+        apply_low_vram_preset();
+        assert!(
+            !PROFILE_WHISKEY.load(Ordering::Relaxed),
+            "apply_low_vram_preset must clear PROFILE_WHISKEY"
+        );
 
         // Restore clean test state.
         {

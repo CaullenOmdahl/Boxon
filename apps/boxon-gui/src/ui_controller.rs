@@ -1203,6 +1203,13 @@ impl ControllerState {
                 } else {
                     sync.system = true;
                 }
+                // INVARIANT (#466): Changing custom Wine/Runtime paths must immediately
+                // recompute `runtime_status` and refresh `RuntimeBanner` / preflight state.
+                if matches!(kind, PathPickKind::Wine | PathPickKind::Runtime) {
+                    self.core.refresh_runtime_status();
+                    sync.runtime_banner = true;
+                    sync.preflight_banner = true;
+                }
                 if app.global::<AppState>().get_sheet() == SheetKind::StoragePaths {
                     self.sync_storage_paths_sheet(app);
                 }
@@ -3619,6 +3626,13 @@ impl ControllerState {
     }
 
     fn handle_library_activate(&mut self, app: &BoxonApp, action: &str) {
+        if action == "primary" && app.global::<AppState>().get_runtime_missing() {
+            // INVARIANT (#466): Keyboard/gamepad activation of `library.primary` must
+            // route to `runtime.install` when `runtime-missing` is true, matching the
+            // pointer `clicked` handler in `library_view.slint`.
+            self.spawn_runtime_install(app);
+            return;
+        }
         let action = if action == "primary" {
             match app.global::<AppState>().get_hero_shader() {
                 ShaderState::Needed => "prepare",
@@ -4952,6 +4966,9 @@ impl ControllerState {
                     self.show_toast(&app, &format!("Could not save config: {e}"), None);
                     return;
                 }
+                self.core.refresh_runtime_status();
+                self.sync_runtime_banner(&app);
+                self.sync_preflight_banner(&app);
                 self.sync_system(&app);
                 self.sync_storage_paths_sheet(&app);
                 self.show_toast(&app, "Cleared custom tool paths and extra args.", None);
@@ -5052,6 +5069,15 @@ impl ControllerState {
     }
 
     fn spawn_runtime_install(&mut self, app: &BoxonApp) {
+        // INVARIANT (#466): Reject duplicate concurrent `runtime.install` activations
+        // before overwriting `runtime_progress` or spawning a worker thread, so a
+        // racing activation cannot wipe the active progress bar via `UiMsg::RuntimeInstalled`.
+        if self.runtime_progress.is_some()
+            || self.core.runtime_installing.load(Ordering::Acquire)
+        {
+            self.show_toast(app, "Runtime installation is already in progress.", None);
+            return;
+        }
         if self.headless_test_mode {
             self.show_toast(app, "Runtime install skipped in headless test mode.", None);
             return;
@@ -5361,6 +5387,13 @@ mod tests {
         );
 
         let s = app.global::<AppState>();
+        // Mark runtime installed so step 2 exercises the empty-library CTA rather than
+        // the missing-runtime install CTA (covered by `runtime_primary_activate_duplicate_guard_and_path_refresh_466`).
+        *core.runtime_status.lock().unwrap() = ManagedRuntimeStatus::ManagedBoxon {
+            runner_path: PathBuf::from("/home/u/.local/share/boxon-proton/proton-custom/proton"),
+            version: Some("v0.1.0-r24".to_owned()),
+        };
+        ctrl.inner.borrow().sync_runtime_banner(&app);
 
         // Running tick_frame directly proves poll_step drops RefMut before NavBinding dispatches.
         tick_frame(&ctrl.inner);
@@ -6754,5 +6787,69 @@ mod tests {
         ctrl.inner.borrow().sync_system(&app);
         assert!(!s.get_runtime_visible());
         assert!(!s.get_runtime_missing());
+    }
+
+    #[test]
+    fn runtime_primary_activate_duplicate_guard_and_path_refresh_466() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().expect("BoxonApp::new");
+        let ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+        let s = app.global::<AppState>();
+
+        // 1. Keyboard/gamepad `library.primary` activation when `runtime-missing == true`
+        // must route to `spawn_runtime_install` (never launch/prepare).
+        *core.runtime_status.lock().unwrap() = ManagedRuntimeStatus::Missing;
+        ctrl.inner.borrow().sync_runtime_banner(&app);
+        assert!(s.get_runtime_missing());
+        ctrl.inner.borrow_mut().handle_library_activate(&app, "primary");
+        assert!(
+            s.get_toast_message()
+                .as_str()
+                .contains("Runtime install skipped in headless test mode"),
+            "expected library.primary to invoke runtime install, got toast: {:?}",
+            s.get_toast_message()
+        );
+
+        // 2. Duplicate `spawn_runtime_install` while progress is active must be rejected
+        // without clearing or overwriting `runtime_progress`.
+        ctrl.inner.borrow_mut().runtime_progress = Some(RuntimeInstallProgress {
+            phase: RuntimeInstallPhase::Downloading,
+            fraction: 0.55,
+            message: "Downloading Boxon runtime...".to_owned(),
+        });
+        ctrl.inner.borrow_mut().spawn_runtime_install(&app);
+        assert!(
+            s.get_toast_message()
+                .as_str()
+                .contains("already in progress"),
+            "expected duplicate install guard toast, got: {:?}",
+            s.get_toast_message()
+        );
+        let prog = ctrl
+            .inner
+            .borrow()
+            .runtime_progress
+            .as_ref()
+            .expect("active runtime_progress must stay intact")
+            .fraction;
+        assert!((prog - 0.55).abs() < 1e-4);
+
+        // 3. Clearing custom paths refreshes `runtime_status` and syncs `RuntimeBanner`.
+        ctrl.inner.borrow_mut().runtime_progress = None;
+        *core.runtime_status.lock().unwrap() = ManagedRuntimeStatus::Missing;
+        ctrl.inner.borrow().sync_runtime_banner(&app);
+        assert!(s.get_runtime_missing());
+        ctrl.inner
+            .borrow_mut()
+            .handle_system_dev_or_sheet_button(&app, "paths.clear-custom");
+        let refreshed_status = core.runtime_status.lock().unwrap().clone();
+        assert_eq!(
+            s.get_runtime_missing(),
+            matches!(refreshed_status, ManagedRuntimeStatus::Missing),
+            "RuntimeBanner must reflect refreshed runtime_status after paths.clear-custom"
+        );
     }
 }
