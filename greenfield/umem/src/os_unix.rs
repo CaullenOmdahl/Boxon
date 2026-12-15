@@ -19,6 +19,21 @@ fn chunk_maps() -> &'static RwLock<HashMap<i32, MappedChunk>> {
     MAPS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// Inserts a newly mapped `MappedChunk` for `fd` if absent; returns `Some(mapped)` if another
+/// thread raced and populated `fd` first so the caller can `munmap` it after dropping the lock.
+fn insert_cached_mapping(fd: i32, mapped: MappedChunk) -> Option<MappedChunk> {
+    // INVARIANT (#458): Never call libc::munmap while holding chunk_maps().write(); return any
+    // losing concurrent mapping so unmapping happens unlocked.
+    let mut w = chunk_maps().write().unwrap_or_else(|e| e.into_inner());
+    match w.entry(fd) {
+        std::collections::hash_map::Entry::Occupied(_) => Some(mapped),
+        std::collections::hash_map::Entry::Vacant(v) => {
+            v.insert(mapped);
+            None
+        }
+    }
+}
+
 /// Ensures a persistent read-only `MAP_SHARED` mapping exists for dma-buf `fd` and runs `f` with
 /// a shared read guard held so `release_handle` cannot `munmap` concurrently (#198).
 unsafe fn with_cached_mapping<T>(
@@ -56,16 +71,8 @@ unsafe fn with_cached_mapping<T>(
     if p == libc::MAP_FAILED {
         return None;
     }
-    {
-        let mut w = chunk_maps().write().unwrap_or_else(|e| e.into_inner());
-        match w.entry(fd) {
-            std::collections::hash_map::Entry::Occupied(_) => {
-                libc::munmap(p, map_len);
-            }
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(MappedChunk { ptr: p, len: map_len });
-            }
-        }
+    if let Some(dup) = insert_cached_mapping(fd, MappedChunk { ptr: p, len: map_len }) {
+        libc::munmap(dup.ptr, dup.len);
     }
     let g = chunk_maps().read().unwrap_or_else(|e| e.into_inner());
     let m = g.get(&fd)?;
@@ -438,5 +445,19 @@ mod tests {
             release_handle(h);
         }
         assert!(!chunk_maps().read().unwrap().contains_key(&fd));
+    }
+
+    #[test]
+    fn insert_cached_mapping_returns_duplicate_for_unlocked_unmap_458() {
+        let fake_fd = -458_001;
+        let first = MappedChunk { ptr: 0x1000 as *mut libc::c_void, len: 4096 };
+        let dup = MappedChunk { ptr: 0x2000 as *mut libc::c_void, len: 4096 };
+        assert!(insert_cached_mapping(fake_fd, first).is_none());
+        let returned = insert_cached_mapping(fake_fd, dup)
+            .expect("losing concurrent mapping must be returned for unlocked munmap");
+        assert_eq!(returned.ptr, dup.ptr);
+        assert_eq!(returned.len, dup.len);
+        let removed = chunk_maps().write().unwrap().remove(&fake_fd).unwrap();
+        assert_eq!(removed.ptr, first.ptr);
     }
 }
