@@ -365,6 +365,10 @@ struct Presenter {
     hud_last_mode: crate::config_overlay::MiniHudMode,
     hud_last_extent: (u32, u32),
     hud_cached_rect: Option<(u32, u32, u32, u32)>,
+    legend_scratch: Vec<u32>,
+    legend_last_draw: Option<std::time::Instant>,
+    legend_last_extent: (u32, u32),
+    legend_cached_rect: Option<(u32, u32, u32, u32)>,
     menu_scratch: Vec<u32>,
     ext_panel_cache: ext_overlay::PanelCache,
     ext_fallback: ext_overlay::EmptyFallbackGrace,
@@ -701,12 +705,30 @@ impl Presenter {
             (None, builtin)
         };
 
+        let legend_rect = if !menu_open && crate::config_overlay::control_legend() {
+            let need_redraw = self.legend_cached_rect.is_none()
+                || self.legend_last_extent != (ew, eh)
+                || self.legend_last_draw.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500));
+            if need_redraw {
+                self.legend_cached_rect = menu::render_control_legend(ew, eh, &mut self.legend_scratch);
+                self.legend_last_draw = Some(std::time::Instant::now());
+                self.legend_last_extent = (ew, eh);
+            }
+            self.legend_cached_rect
+        } else {
+            self.legend_cached_rect = None;
+            None
+        };
+
         let mut total_words = 0usize;
         if let Some((_, _, _, _, ref px)) = line_px {
             total_words += px.len();
         }
         if hud_rect.is_some() {
             total_words += self.hud_scratch.len();
+        }
+        if legend_rect.is_some() {
+            total_words += self.legend_scratch.len();
         }
         if menu_rect.is_some() {
             total_words += self.menu_scratch.len();
@@ -735,6 +757,12 @@ impl Presenter {
                 if let Some((x, y, pw, ph)) = hud_rect {
                     let bytes = self.hud_scratch.len() * 4;
                     std::ptr::copy_nonoverlapping(self.hud_scratch.as_ptr().cast::<u8>(), b.ptr.add(byte_off), bytes);
+                    bl.record(cb, idx, dst, (ew, eh), b.addr + byte_off as u64, (x, y, pw, ph));
+                    byte_off += bytes;
+                }
+                if let Some((x, y, pw, ph)) = legend_rect {
+                    let bytes = self.legend_scratch.len() * 4;
+                    std::ptr::copy_nonoverlapping(self.legend_scratch.as_ptr().cast::<u8>(), b.ptr.add(byte_off), bytes);
                     bl.record(cb, idx, dst, (ew, eh), b.addr + byte_off as u64, (x, y, pw, ph));
                     byte_off += bytes;
                 }

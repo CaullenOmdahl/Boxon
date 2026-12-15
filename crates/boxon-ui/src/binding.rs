@@ -255,7 +255,10 @@ fn bump_epoch<H: NavHost>(ui: &H) {
 /// window stays clean.
 fn mirror<H: NavHost>(shared: &Shared, ui: &H) {
     let mode = ui.mode();
-    let keyboard = mode.get_keyboard_nav() && !mode.get_gamepad_nav() && !mode.get_overlay();
+    // INVARIANT (#515): Respect keyboard vs gamepad nav origin inside the in-game Quick Menu
+    // overlay (`Mode.overlay`) as well as the main launcher so F10/keyboard navigation shows
+    // keycap hints (`Enter`, `Esc`, `‹ ›`) and gamepad navigation flips back to controller glyphs.
+    let keyboard = mode.get_keyboard_nav() && !mode.get_gamepad_nav();
     let nav = shared.nav.borrow();
     let focus = ui.focus();
     if let Some(current) = nav.focused()
@@ -480,6 +483,15 @@ impl NavBinding {
     /// Feeds one logical keyboard input and applies the outcome, switching hints to keycaps.
     pub fn keyboard_input<H: NavHost>(&self, ui: &H, input: NavInput) -> NavOutcome {
         Self::dispatch_with_source(&self.shared, ui, input, false)
+    }
+
+    /// Updates the active input origin (`keyboard` vs gamepad) and refreshes hints immediately
+    /// without dispatching a navigation action (e.g., on `F10` vs `Guide` overlay open, #515).
+    pub fn set_input_origin_keyboard<H: NavHost>(&self, ui: &H, keyboard: bool) {
+        let mode = ui.mode();
+        mode.set_keyboard_nav(true);
+        mode.set_gamepad_nav(!keyboard);
+        mirror(&self.shared, ui);
     }
 
     /// Forces a node rebuild on the next pump; call after mutating anything that adds or removes

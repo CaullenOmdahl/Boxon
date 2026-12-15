@@ -256,9 +256,21 @@ impl OverlayRenderer {
         self.ui.global::<OverlayState>().set_report_open(open);
     }
 
-    /// Dispatches a navigation input; focus, hold progress and hints are mirrored into Slint.
+    /// Dispatches a gamepad navigation input; focus, hold progress and controller glyphs are mirrored into Slint.
     pub fn handle_input(&mut self, input: NavInput) -> NavOutcome {
         self.binding.input(&self.ui, input)
+    }
+
+    /// Dispatches a keyboard navigation input; focus, hold progress and keycap hints are mirrored into Slint (#515).
+    pub fn handle_keyboard_input(&mut self, input: NavInput) -> NavOutcome {
+        self.binding.keyboard_input(&self.ui, input)
+    }
+
+    /// Sets the active input origin (`keyboard` vs gamepad) so opening the Quick Menu via `F10`
+    /// displays keyboard keycaps immediately and opening via `Guide` / `View+Menu` displays
+    /// controller glyphs (#515).
+    pub fn set_input_origin_keyboard(&mut self, keyboard: bool) {
+        self.binding.set_input_origin_keyboard(&self.ui, keyboard);
     }
 
     /// Advances the hold timer; returns [`NavOutcome::HoldConfirmed`] when a hold completes.
@@ -454,5 +466,56 @@ mod tests {
         assert_eq!(frame.h, 1080);
         assert!(frame.pixels.iter().any(|&px| px != 0));
         assert!(renderer.render_count() > before);
+    }
+
+    #[test]
+    fn overlay_input_origin_switches_hints_between_keyboard_and_gamepad_515() {
+        assert!(install_headless_platform());
+        let mut renderer = OverlayRenderer::new(1280, 720).expect("overlay renderer");
+        renderer.set_items(crate::model::overlay_items());
+        let _ = renderer.tick(Duration::from_millis(16));
+        let _ = renderer.render_if_dirty();
+
+        // Opening via F10 / keyboard switches Quick Menu hints to keyboard keycaps.
+        renderer.set_input_origin_keyboard(true);
+        let kb_kinds: Vec<crate::GlyphKind> = renderer
+            .ui()
+            .global::<OverlayState>()
+            .get_hints()
+            .iter()
+            .map(|h| h.glyph)
+            .collect();
+        assert!(
+            kb_kinds
+                .iter()
+                .any(|k| matches!(k, crate::GlyphKind::Enter | crate::GlyphKind::Esc | crate::GlyphKind::Arrows)),
+            "keyboard origin must render keycap glyphs in overlay (got {kb_kinds:?})"
+        );
+        assert!(
+            !kb_kinds.iter().any(|k| matches!(k, crate::GlyphKind::A | crate::GlyphKind::B)),
+            "keyboard origin must not show Xbox A/B glyphs (got {kb_kinds:?})"
+        );
+
+        // Navigating with keyboard preserves keycap hints.
+        let _ = renderer.handle_keyboard_input(NavInput::Down);
+        assert!(renderer.ui().global::<Mode>().get_keyboard_nav());
+        assert!(!renderer.ui().global::<Mode>().get_gamepad_nav());
+
+        // Switching to gamepad flips back to controller glyphs immediately.
+        let _ = renderer.handle_input(NavInput::Down);
+        assert!(renderer.ui().global::<Mode>().get_gamepad_nav());
+        let pad_kinds: Vec<crate::GlyphKind> = renderer
+            .ui()
+            .global::<OverlayState>()
+            .get_hints()
+            .iter()
+            .map(|h| h.glyph)
+            .collect();
+        assert!(
+            pad_kinds
+                .iter()
+                .any(|k| matches!(k, crate::GlyphKind::A | crate::GlyphKind::B)),
+            "gamepad origin must restore controller A/B glyphs (got {pad_kinds:?})"
+        );
     }
 }

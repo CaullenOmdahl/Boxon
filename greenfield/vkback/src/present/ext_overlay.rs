@@ -53,25 +53,31 @@ fn shm() -> Option<&'static OverlayShm> {
     .as_ref()
 }
 
-/// Maps `config_overlay::NAV_*` (`1..=9`) to `overlay_shm::nav::*`.
+/// Maps `config_overlay::NAV_*` (`1..=10`, preserving `NAV_ORIGIN_KEYBOARD`) to `overlay_shm::nav::*`.
 fn map_nav_code(act: u64) -> Option<u32> {
     use crate::config_overlay::{
-        NAV_BACK, NAV_CONFIRM, NAV_CONFIRM_RELEASE, NAV_DOWN, NAV_LEFT, NAV_NEXT_TAB, NAV_PREV_TAB,
-        NAV_RIGHT, NAV_TOGGLE, NAV_UP,
+        NAV_BACK, NAV_CODE_MASK, NAV_CONFIRM, NAV_CONFIRM_RELEASE, NAV_DOWN, NAV_LEFT,
+        NAV_NEXT_TAB, NAV_ORIGIN_KEYBOARD, NAV_PREV_TAB, NAV_RIGHT, NAV_TOGGLE, NAV_UP,
     };
-    match act {
-        NAV_TOGGLE => Some(shm_nav::TOGGLE),
-        NAV_UP => Some(shm_nav::UP),
-        NAV_DOWN => Some(shm_nav::DOWN),
-        NAV_LEFT => Some(shm_nav::LEFT),
-        NAV_RIGHT => Some(shm_nav::RIGHT),
-        NAV_CONFIRM => Some(shm_nav::CONFIRM),
-        NAV_BACK => Some(shm_nav::BACK),
-        NAV_PREV_TAB => Some(shm_nav::PREV_TAB),
-        NAV_NEXT_TAB => Some(shm_nav::NEXT_TAB),
-        NAV_CONFIRM_RELEASE => Some(shm_nav::CONFIRM_RELEASE),
-        _ => None,
-    }
+    let from_keyboard = (act & NAV_ORIGIN_KEYBOARD) != 0;
+    let base = match act & NAV_CODE_MASK {
+        NAV_TOGGLE => shm_nav::TOGGLE,
+        NAV_UP => shm_nav::UP,
+        NAV_DOWN => shm_nav::DOWN,
+        NAV_LEFT => shm_nav::LEFT,
+        NAV_RIGHT => shm_nav::RIGHT,
+        NAV_CONFIRM => shm_nav::CONFIRM,
+        NAV_BACK => shm_nav::BACK,
+        NAV_PREV_TAB => shm_nav::PREV_TAB,
+        NAV_NEXT_TAB => shm_nav::NEXT_TAB,
+        NAV_CONFIRM_RELEASE => shm_nav::CONFIRM_RELEASE,
+        _ => return None,
+    };
+    Some(if from_keyboard {
+        shm_nav::tag_keyboard(base)
+    } else {
+        base
+    })
 }
 
 /// Returns `true` when an external Slint overlay SHM mapping is attached **and** its worker
@@ -459,6 +465,14 @@ mod tests {
         assert_eq!(map_nav_code(NAV_PREV_TAB), Some(shm_nav::PREV_TAB));
         assert_eq!(map_nav_code(NAV_NEXT_TAB), Some(shm_nav::NEXT_TAB));
         assert_eq!(map_nav_code(NAV_CONFIRM_RELEASE), Some(shm_nav::CONFIRM_RELEASE));
+        assert_eq!(
+            map_nav_code(NAV_TOGGLE | crate::config_overlay::NAV_ORIGIN_KEYBOARD),
+            Some(shm_nav::tag_keyboard(shm_nav::TOGGLE))
+        );
+        assert_eq!(
+            map_nav_code(NAV_DOWN | crate::config_overlay::NAV_ORIGIN_KEYBOARD),
+            Some(shm_nav::tag_keyboard(shm_nav::DOWN))
+        );
         assert_eq!(map_nav_code(0), None);
         assert_eq!(map_nav_code(99), None);
     }

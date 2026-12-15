@@ -150,6 +150,7 @@ BOXON_PAGE_WRITES                      gpu
 BOXON_PORT_DESCRIPTORS                 gpu
 BOXON_PORT_DESCRIPTORS_CHECK           gpu
 BOXON_PORT_DESCRIPTORS_EVERY           gpu
+BOXON_PROMPT_STYLE_FILE                path   active prompt style and KB+M keycap labels file read by the Control Legend HUD (present/menu.rs, #515)
 BOXON_SHADER_FRESH                     gpu
 BOXON_SHADER_KEY                       gpu
 BOXON_SHADER_SAVE                      gpu

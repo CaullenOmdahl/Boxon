@@ -1407,13 +1407,24 @@ fn run_overlay_worker(
         }
 
         let mut toggled = false;
+        let mut toggle_origin_keyboard: Option<bool> = None;
         for code in shm.drain_nav() {
-            if code == shm_nav::TOGGLE {
+            let from_keyboard = shm_nav::is_keyboard_origin(code);
+            let base = shm_nav::strip_origin(code);
+            if base == shm_nav::TOGGLE {
                 toggled = true;
+                toggle_origin_keyboard = Some(from_keyboard);
                 continue;
             }
-            if let Some(input) = map_shm_nav(code) {
-                let _ = renderer.handle_input(input);
+            if let Some(input) = map_shm_nav(base) {
+                // INVARIANT (#515): Route keyboard-origin SHM nav events through
+                // `handle_keyboard_input` and gamepad-origin events through `handle_input` so
+                // Quick Menu hints switch live between keycaps and controller glyphs.
+                if from_keyboard {
+                    let _ = renderer.handle_keyboard_input(input);
+                } else {
+                    let _ = renderer.handle_input(input);
+                }
             }
         }
 
@@ -1428,6 +1439,9 @@ fn run_overlay_worker(
             last_shot_ready = false;
             AppCore::clear_diagnostic_capture();
             refresh_overlay_models(renderer.ui(), &core, &title_name);
+            if let Some(kb) = toggle_origin_keyboard {
+                renderer.set_input_origin_keyboard(kb);
+            }
             nav_dirty.set(true);
         }
         last_open = is_open;

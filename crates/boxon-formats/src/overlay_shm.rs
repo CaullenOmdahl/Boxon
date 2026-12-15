@@ -34,6 +34,9 @@ pub const MAX_OVERLAY_PIXELS: usize = 1920 * 2160;
 pub const DEFAULT_UI_NITS: f32 = 203.0;
 
 /// Navigation action codes forwarded from `gameinput` / `vkback` to the overlay host.
+///
+/// Bit 16 ([`nav::ORIGIN_KEYBOARD`]) tags actions originated from keyboard/mouse rather than a
+/// gamepad so the Slint Quick Menu flips between keycaps and controller glyphs live (#515).
 pub mod nav {
     pub const TOGGLE: u32 = 1;
     pub const UP: u32 = 2;
@@ -45,6 +48,29 @@ pub mod nav {
     pub const PREV_TAB: u32 = 8;
     pub const NEXT_TAB: u32 = 9;
     pub const CONFIRM_RELEASE: u32 = 10;
+
+    /// Flag bit indicating the nav action (including [`TOGGLE`]) came from keyboard/mouse (#515).
+    pub const ORIGIN_KEYBOARD: u32 = 1 << 16;
+    /// Bitmask for the base nav code (`1..=10`), stripping any origin flag.
+    pub const CODE_MASK: u32 = 0xFFFF;
+
+    /// Tags a base nav code with [`ORIGIN_KEYBOARD`].
+    #[inline]
+    pub const fn tag_keyboard(code: u32) -> u32 {
+        (code & CODE_MASK) | ORIGIN_KEYBOARD
+    }
+
+    /// Strips origin flag bits, returning the base nav code (`1..=10`).
+    #[inline]
+    pub const fn strip_origin(raw: u32) -> u32 {
+        raw & CODE_MASK
+    }
+
+    /// Returns `true` when `raw` carries [`ORIGIN_KEYBOARD`].
+    #[inline]
+    pub const fn is_keyboard_origin(raw: u32) -> bool {
+        (raw & ORIGIN_KEYBOARD) != 0
+    }
 }
 
 /// Shared-memory header mapped at offset 0.
@@ -828,5 +854,27 @@ mod tests {
         assert_eq!(guest.config_epoch(), 1);
         assert_eq!(host.bump_config_epoch(), 2);
         assert_eq!(guest.config_epoch(), 2);
+    }
+
+    #[test]
+    fn nav_ring_preserves_keyboard_vs_gamepad_origin_tag_515() {
+        let dir = TempDir::new("nav-origin");
+        let path = dir.path().join("overlay.shm");
+
+        let host = OverlayShm::create(&path).unwrap();
+        let guest = OverlayShm::open(&path).unwrap();
+
+        assert!(guest.push_nav(nav::tag_keyboard(nav::TOGGLE)));
+        assert!(guest.push_nav(nav::tag_keyboard(nav::DOWN)));
+        assert!(guest.push_nav(nav::CONFIRM));
+
+        let drained = host.drain_nav();
+        assert_eq!(drained.len(), 3);
+        assert_eq!(nav::strip_origin(drained[0]), nav::TOGGLE);
+        assert!(nav::is_keyboard_origin(drained[0]));
+        assert_eq!(nav::strip_origin(drained[1]), nav::DOWN);
+        assert!(nav::is_keyboard_origin(drained[1]));
+        assert_eq!(nav::strip_origin(drained[2]), nav::CONFIRM);
+        assert!(!nav::is_keyboard_origin(drained[2]));
     }
 }

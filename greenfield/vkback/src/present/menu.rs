@@ -283,6 +283,11 @@ pub fn render_menu(
         "BOXON QUALITY & GRAPHICS OVERLAY",
         accent,
     );
+    let header_hint = if snap.last_input_keyboard {
+        "F10 / Esc: Close   Tab: Switch Tab   F8: Controls"
+    } else {
+        "View+Menu / F10: Close   LB/RB: Switch Tab"
+    };
     draw_text(
         px,
         pw,
@@ -290,7 +295,7 @@ pub fn render_menu(
         8 * s,
         16 * s,
         s,
-        "F10 / View+Menu: Close   LB/RB/Tab: Switch Tab",
+        header_hint,
         dim,
     );
 
@@ -341,14 +346,24 @@ pub fn render_menu(
     // Footer / status
     let fy = ph.saturating_sub(footer_h);
     fill_rect(px, pw, ph, 0, fy, pw, footer_h, header_bg);
-    let scroll_hint = if snap.rows.len() > VISIBLE_ROWS {
+    let scroll_hint = if snap.last_input_keyboard {
+        if snap.rows.len() > VISIBLE_ROWS {
+            format!(
+                "Row {}/{}  Arrows:Nav  Left/Right:Adjust  Enter:Apply  Esc:Close",
+                snap.selected + 1,
+                snap.rows.len()
+            )
+        } else {
+            "Arrows:Nav  Left/Right:Adjust  Enter:Apply  Esc:Close".to_owned()
+        }
+    } else if snap.rows.len() > VISIBLE_ROWS {
         format!(
-            "Row {}/{}  Up/Down:Nav  Left/Right:Adjust  A/Enter:Apply",
+            "Row {}/{}  D-Pad:Nav  Left/Right:Adjust  A:Apply",
             snap.selected + 1,
             snap.rows.len()
         )
     } else {
-        "Up/Down:Nav  Left/Right:Adjust  A/Enter:Apply  B/Esc:Close".to_owned()
+        "D-Pad:Nav  Left/Right:Adjust  A:Apply  B:Close".to_owned()
     };
     draw_text(px, pw, ph, 8 * s, fy + 3 * s, s, &scroll_hint, dim);
     if let Some(status) = &snap.status {
@@ -358,6 +373,156 @@ pub fn render_menu(
     stroke_rect(px, pw, ph, 0, 0, pw, ph, s, border);
     let x = (ew - pw) / 2;
     let y = (eh - ph) / 2;
+    Some((x, y, pw, ph))
+}
+
+/// Live keycap labels shown in the toggleable Control Legend HUD (`F8`, #515).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ControlLegendLabels {
+    pub mv: String,
+    pub look: String,
+    pub rt: String,
+    pub lt: String,
+    pub a: String,
+    pub b: String,
+    pub x: String,
+    pub y: String,
+    pub l3: String,
+    pub r3: String,
+    pub lb: String,
+    pub rb: String,
+    pub menu: String,
+    pub view: String,
+}
+
+impl Default for ControlLegendLabels {
+    fn default() -> Self {
+        Self {
+            mv: "W/A/S/D".into(),
+            look: "Mouse".into(),
+            rt: "LMB".into(),
+            lt: "RMB".into(),
+            a: "Space".into(),
+            b: "C".into(),
+            x: "R".into(),
+            y: "F".into(),
+            l3: "LShift".into(),
+            r3: "V".into(),
+            lb: "Q".into(),
+            rb: "E".into(),
+            menu: "Esc".into(),
+            view: "Tab".into(),
+        }
+    }
+}
+
+/// Parses per-button keycap labels published in `BOXON_PROMPT_STYLE_FILE` (`key=value` lines),
+/// falling back to Universal PC defaults for any omitted key (#515).
+pub fn parse_legend_labels_from_prompt_file(content: &str) -> ControlLegendLabels {
+    let mut out = ControlLegendLabels::default();
+    for line in content.lines() {
+        let Some((k, v)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        match k.trim() {
+            "Move" => out.mv = v.to_owned(),
+            "Look" => out.look = v.to_owned(),
+            "RT" => out.rt = v.to_owned(),
+            "LT" => out.lt = v.to_owned(),
+            "A" => out.a = v.to_owned(),
+            "B" => out.b = v.to_owned(),
+            "X" => out.x = v.to_owned(),
+            "Y" => out.y = v.to_owned(),
+            "L3" => out.l3 = v.to_owned(),
+            "R3" => out.r3 = v.to_owned(),
+            "LB" => out.lb = v.to_owned(),
+            "RB" => out.rb = v.to_owned(),
+            "Menu" => out.menu = v.to_owned(),
+            "View" => out.view = v.to_owned(),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn load_control_legend_labels() -> ControlLegendLabels {
+    let Some(path) = std::env::var_os("BOXON_PROMPT_STYLE_FILE").filter(|p| !p.is_empty()) else {
+        return ControlLegendLabels::default();
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_legend_labels_from_prompt_file(&text),
+        Err(_) => ControlLegendLabels::default(),
+    }
+}
+
+/// Renders the compact toggleable on-screen KB+M Control Legend card (`F8`, #515) anchored at the
+/// bottom-left corner so it never overlaps the top-left Mini-HUD or right-edge Quick Menu.
+pub fn render_control_legend(
+    ew: u32,
+    eh: u32,
+    px: &mut Vec<u32>,
+) -> Option<(u32, u32, u32, u32)> {
+    let labels = load_control_legend_labels();
+    render_control_legend_with(&labels, ew, eh, px)
+}
+
+/// Deterministic variant of [`render_control_legend`] taking explicit keycap labels.
+pub fn render_control_legend_with(
+    labels: &ControlLegendLabels,
+    ew: u32,
+    eh: u32,
+    px: &mut Vec<u32>,
+) -> Option<(u32, u32, u32, u32)> {
+    let s = scale(eh);
+    let lines = [
+        "KB+M CONTROLS   (F8:Hide  F6:Cursor  [/]:Sens  F10:Menu)".to_owned(),
+        format!(
+            "[MOVE] {}  [LOOK] {}  [RT] {}  [LT] {}",
+            labels.mv, labels.look, labels.rt, labels.lt
+        ),
+        format!(
+            "[A] {}  [B] {}  [X] {}  [Y] {}  [L3] {}  [R3] {}",
+            labels.a, labels.b, labels.x, labels.y, labels.l3, labels.r3
+        ),
+        format!(
+            "[LB] {}  [RB] {}  [MENU] {}  [VIEW] {}",
+            labels.lb, labels.rb, labels.menu, labels.view
+        ),
+    ];
+    let max_cols = lines
+        .iter()
+        .map(|l| l.chars().count() as u32)
+        .max()
+        .unwrap_or(48);
+    let pad = 6 * s;
+    let line_h = 10 * s;
+    let pw = (max_cols * 6 * s + pad * 2).min(ew.saturating_sub(16));
+    let ph = (lines.len() as u32 * line_h + pad * 2).min(eh.saturating_sub(16));
+    if pw < 80 || ph < 32 {
+        return None;
+    }
+
+    let bg = premul(12, 16, 22, 208);
+    let border = premul(80, 140, 215, 220);
+    let accent = premul(130, 210, 255, 250);
+    let fg = premul(236, 242, 250, 245);
+
+    px.clear();
+    px.resize((pw * ph) as usize, bg);
+    stroke_rect(px, pw, ph, 0, 0, pw, ph, s, border);
+
+    for (idx, line) in lines.iter().enumerate() {
+        let col = if idx == 0 { accent } else { fg };
+        draw_text(px, pw, ph, pad, pad + idx as u32 * line_h, s, line, col);
+    }
+
+    let margin = 12 * s;
+    let x = margin.min(ew.saturating_sub(pw));
+    let y = eh.saturating_sub(ph + margin);
     Some((x, y, pw, ph))
 }
 
@@ -379,6 +544,7 @@ mod tests {
             ],
             status: Some("No external config schema loaded".into()),
             epoch: 1,
+            last_input_keyboard: true,
         };
         let mut px = Vec::new();
         let rect = render_menu(&snap, 1920, 1080, &mut px).unwrap();
@@ -403,5 +569,22 @@ mod tests {
         let compact = render_mini_hud(MiniHudMode::Compact, stats, &hist, 1920, 1080, &mut px).unwrap();
         assert_eq!(px.len(), (compact.2 * compact.3) as usize);
         assert!(render_mini_hud(MiniHudMode::Off, HudStats::default(), &hist, 1920, 1080, &mut px).is_none());
+    }
+
+    #[test]
+    fn control_legend_parses_prompt_file_and_renders_within_bounds_515() {
+        let parsed = parse_legend_labels_from_prompt_file(
+            "style=kbm\npreference=auto\nslot0=kbm\nMove=Z/Q/S/D\nRT=LMB\nLT=RMB\nA=Space\nB=LCtrl\n",
+        );
+        assert_eq!(parsed.mv, "Z/Q/S/D");
+        assert_eq!(parsed.b, "LCtrl");
+        assert_eq!(parsed.x, "R"); // untouched default
+
+        let mut px = Vec::new();
+        let rect = render_control_legend_with(&parsed, 1920, 1080, &mut px).unwrap();
+        assert_eq!(px.len(), (rect.2 * rect.3) as usize);
+        assert!(rect.0 + rect.2 <= 1920);
+        assert!(rect.1 + rect.3 <= 1080);
+        assert!(rect.1 > 540, "control legend should anchor at bottom-left");
     }
 }
