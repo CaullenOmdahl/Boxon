@@ -1376,6 +1376,7 @@ fn run_overlay_worker(
 
     let mut last_tick = Instant::now();
     let mut last_open = shm.is_open();
+    let mut published_epoch: Option<u32> = None;
     let mut last_report_open = false;
     let mut last_shot_check = Instant::now();
     let mut last_shot_ready = false;
@@ -1508,8 +1509,16 @@ fn run_overlay_worker(
 
         if is_open {
             let open_epoch = shm.open_epoch();
-            if let Some(frame) = renderer.render_if_dirty() {
-                let _ = shm.write_frame_for_epoch(
+            // INVARIANT (#514): Guarantee every open/reopen `open_epoch` publishes at least one
+            // non-empty SHM frame even when host resolution/HDR match startup defaults (1920x1080
+            // SDR) and Slint's software window is clean.
+            let frame = if published_epoch != Some(open_epoch) {
+                Some(renderer.force_redraw())
+            } else {
+                renderer.render_if_dirty()
+            };
+            if let Some(frame) = frame
+                && shm.write_frame_for_epoch(
                     frame.x.max(0) as u32,
                     frame.y.max(0) as u32,
                     frame.w,
@@ -1518,8 +1527,12 @@ fn run_overlay_worker(
                     frame.ui_nits,
                     frame.pixels,
                     open_epoch,
-                );
+                )
+            {
+                published_epoch = Some(open_epoch);
             }
+        } else {
+            published_epoch = None;
         }
 
         std::thread::sleep(Duration::from_millis(if is_open { 8 } else { 16 }));
@@ -1593,6 +1606,72 @@ mod tests {
             std::thread::sleep(Duration::from_millis(30));
         }
         assert!(quit_fired, "holding Confirm for >600ms on Quit must trigger request_quit()");
+
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn overlay_worker_open_close_reopen_at_default_1080p_always_publishes_frame_514() {
+        use boxon_formats::overlay_shm::OverlayRead;
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let shm_path = dir.path().join("test-overlay-1080p.shm");
+        let shm = OverlayShm::create(&shm_path).unwrap();
+        // Match exact startup defaults (1920x1080 SDR) so no resize/HDR dirtying occurs.
+        shm.publish_host_state(1920, 1080, false);
+
+        let worker_shm = OverlayShm::open(&shm_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let sink: EventSink = Arc::new(|_| {});
+        let handle = spawn_overlay_worker(
+            Arc::clone(&core),
+            "Test Title".to_owned(),
+            worker_shm,
+            Arc::clone(&stop),
+            sink,
+        );
+
+        let wait_updated = |shm: &OverlayShm, last_seq: u32| -> (u32, Vec<u32>) {
+            let mut pixels = Vec::new();
+            for _ in 0..100 {
+                if let OverlayRead::Updated(meta) = shm.read_frame_if_changed(last_seq, &mut pixels)
+                {
+                    assert!(meta.w > 0 && meta.h > 0);
+                    assert!(
+                        pixels.iter().any(|&px| px != 0),
+                        "published overlay pixels must be non-empty"
+                    );
+                    return (meta.seq, pixels);
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            panic!(
+                "timed out waiting for OverlayRead::Updated at open_epoch={}",
+                shm.open_epoch()
+            );
+        };
+
+        // Open #1 (open_epoch = 0) after worker startup discarded its readiness frame.
+        shm.set_open(true);
+        shm.push_nav(shm_nav::TOGGLE);
+        let (seq0, _) = wait_updated(&shm, 0);
+        assert_eq!(shm.open_epoch(), 0);
+        assert!(seq0 > 0);
+
+        // Close -> bumps open_epoch to 1.
+        shm.set_open(false);
+        shm.push_nav(shm_nav::TOGGLE);
+        assert_eq!(shm.open_epoch(), 1);
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Reopen (open_epoch = 1) at unchanged 1920x1080 SDR must publish a fresh frame.
+        shm.set_open(true);
+        shm.push_nav(shm_nav::TOGGLE);
+        let (seq1, _) = wait_updated(&shm, 0);
+        assert_eq!(shm.open_epoch(), 1);
+        assert!(seq1 > seq0);
 
         stop.store(true, Ordering::Release);
         handle.join().unwrap();

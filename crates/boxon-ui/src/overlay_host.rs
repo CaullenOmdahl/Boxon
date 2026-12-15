@@ -266,13 +266,27 @@ impl OverlayRenderer {
         self.binding.pump(&self.ui, dt)
     }
 
+    fn current_frame(&self) -> OverlayFrame<'_> {
+        let (panel_w, panel_h) = self.panel;
+        let surface = self.ui.global::<Surface>();
+        OverlayFrame {
+            x: i32::try_from(self.screen.0 - panel_w).unwrap_or(0),
+            y: 0,
+            w: panel_w,
+            h: panel_h,
+            game_dim: surface.get_game_dim(),
+            ui_nits: surface.get_ui_nits(),
+            pixels: &self.packed,
+        }
+    }
+
     /// Renders only when Slint reports the window dirty; returns `None` (no work) otherwise.
     ///
     /// The window is exactly the panel, so the frame rect is `(screen_w - panel_w, 0, panel_w, screen_h)`.
     pub fn render_if_dirty(&mut self) -> Option<OverlayFrame<'_>> {
         slint::platform::update_timers_and_animations();
         self.binding.pump(&self.ui, Duration::ZERO);
-        let (panel_w, panel_h) = self.panel;
+        let panel_w = self.panel.0;
         let scratch = &mut self.scratch;
         let drew = self.window.draw_if_needed(|renderer| {
             scratch.fill(PremultipliedRgbaColor::default());
@@ -288,16 +302,19 @@ impl OverlayRenderer {
                 | u32::from(px.blue) << 16
                 | u32::from(px.alpha) << 24;
         }
-        let surface = self.ui.global::<Surface>();
-        Some(OverlayFrame {
-            x: i32::try_from(self.screen.0 - panel_w).unwrap_or(0),
-            y: 0,
-            w: panel_w,
-            h: panel_h,
-            game_dim: surface.get_game_dim(),
-            ui_nits: surface.get_ui_nits(),
-            pixels: &self.packed,
-        })
+        Some(self.current_frame())
+    }
+
+    /// Forces an unconditional repaint and returns the rendered frame even when Slint's window
+    /// is currently clean (#514).
+    ///
+    /// INVARIANT (#514): Called by `overlay_worker` whenever an open/reopen `open_epoch` has not
+    /// yet published a frame to SHM so startup/reopen at default 1920x1080 SDR never leaves SHM
+    /// at `OverlayRead::Empty`.
+    pub fn force_redraw(&mut self) -> OverlayFrame<'_> {
+        self.window.request_redraw();
+        let _ = self.render_if_dirty();
+        self.current_frame()
     }
 
     /// `true` while Slint animations (focus ring fade, sheet slide) still need frames.
@@ -420,5 +437,22 @@ mod tests {
             NavOutcome::Moved("overlay.fps-limit".into()),
             "NavInput::Down during pending resettle must move focus instead of dropping input (#500)"
         );
+    }
+
+    #[test]
+    fn force_redraw_renders_non_empty_frame_even_when_clean_514() {
+        assert!(install_headless_platform());
+        let mut renderer = OverlayRenderer::new(1920, 1080).expect("overlay renderer");
+        let _ = renderer.tick(Duration::from_millis(16));
+        assert!(renderer.render_if_dirty().is_some());
+        // Second clean call returns None (no redundant repaint).
+        assert!(renderer.render_if_dirty().is_none());
+        let before = renderer.render_count();
+        // force_redraw repaints unconditionally and returns non-empty pixels.
+        let frame = renderer.force_redraw();
+        assert_eq!(frame.w, 768);
+        assert_eq!(frame.h, 1080);
+        assert!(frame.pixels.iter().any(|&px| px != 0));
+        assert!(renderer.render_count() > before);
     }
 }

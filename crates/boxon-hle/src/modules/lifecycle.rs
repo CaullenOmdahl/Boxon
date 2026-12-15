@@ -854,6 +854,15 @@ extern "system" fn window_proc(
         toggle_title_borderless(hwnd);
         return 0;
     }
+    // INVARIANT (#514): Intercept non-repeat F10 (WM_SYSKEYDOWN / WM_KEYDOWN) directly in
+    // window_proc (before overlay key swallowing so F10 also closes an open overlay) so quick
+    // taps and Wine/Wayland syskey delivery never drop behind the 8 ms GetAsyncKeyState poll.
+    // Record the timestamp so Hub::poll deduplicates the same press without double-toggling.
+    if is_top_level_hwnd(hwnd) && crate::is_overlay_toggle_hotkey(message, wparam, lparam) {
+        boxon_core::live_config::note_d3d12_f10_wndproc();
+        boxon_gpu_vk::hotkey(0x79);
+        return 0;
+    }
     // Suppress the system beep when pressing Alt+Enter on a top-level title window.
     if is_top_level_hwnd(hwnd)
         && message == wm::WM_SYSCHAR

@@ -154,6 +154,23 @@ pub(crate) fn is_fullscreen_hotkey(message: u32, wparam: usize, lparam: isize) -
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_overlay_toggle_hotkey(message: u32, wparam: usize, lparam: isize) -> bool {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const VK_F10: usize = 0x79;
+    let was_down = (lparam & (1 << 30)) != 0;
+    if was_down {
+        return false;
+    }
+    matches!(message, WM_SYSKEYDOWN | WM_KEYDOWN) && wparam == VK_F10
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn should_dispatch_poll_hotkey(vk: u8, wndproc_f10_recent: bool) -> bool {
+    !(vk == 0x79 && wndproc_f10_recent)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_overlay_swallowed_key_msg(message: u32) -> bool {
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_CHAR: u32 = 0x0102;
@@ -275,5 +292,29 @@ mod tests {
         assert!(is_overlay_swallowed_key_msg(WM_SYSKEYDOWN));
         assert!(is_overlay_swallowed_key_msg(0x0106)); // WM_SYSCHAR
         assert!(!is_overlay_swallowed_key_msg(0x0101)); // WM_KEYUP passes through
+    }
+
+    #[test]
+    fn f10_wndproc_hotkey_and_poll_dedup_514() {
+        const WM_KEYDOWN: u32 = 0x0100;
+        const WM_KEYUP: u32 = 0x0101;
+        const WM_SYSKEYDOWN: u32 = 0x0104;
+        const VK_F10: usize = 0x79;
+        const VK_F9: usize = 0x78;
+
+        // Non-repeat WM_SYSKEYDOWN and WM_KEYDOWN for VK_F10 trigger overlay toggle.
+        assert!(is_overlay_toggle_hotkey(WM_SYSKEYDOWN, VK_F10, 0));
+        assert!(is_overlay_toggle_hotkey(WM_KEYDOWN, VK_F10, 0));
+        // Auto-repeat (bit 30) and non-F10 / key-up messages must not trigger.
+        assert!(!is_overlay_toggle_hotkey(WM_SYSKEYDOWN, VK_F10, 1 << 30));
+        assert!(!is_overlay_toggle_hotkey(WM_KEYDOWN, VK_F10, 1 << 30));
+        assert!(!is_overlay_toggle_hotkey(WM_KEYUP, VK_F10, 0));
+        assert!(!is_overlay_toggle_hotkey(WM_SYSKEYDOWN, VK_F9, 0));
+
+        // Hub::poll deduplicates VK_F10 only when window_proc handled it recently; other F-keys stay unaffected.
+        assert!(!should_dispatch_poll_hotkey(0x79, true));
+        assert!(should_dispatch_poll_hotkey(0x79, false));
+        assert!(should_dispatch_poll_hotkey(0x78, true));
+        assert!(should_dispatch_poll_hotkey(0x7A, true));
     }
 }
