@@ -87,7 +87,9 @@ const SHADOW_VALUES: [&str; 2] = ["half", "native"];
 const TRIGGER_VALUES: [&str; 4] = ["off", "weak", "medium", "strong"];
 const LIGHTBAR_VALUES: [&str; 7] = ["dynamic", "off", "blue", "red", "green", "white", "purple"];
 const RUMBLE_GAIN_VALUES: [f32; 5] = [-12.0, -6.0, -3.0, 0.0, 3.0];
-const LAUNCH_MODES: [&str; 4] = ["normal", "diagnostic", "pw_rt_on", "pw_rt_off"];
+// INVARIANT (#433, Rule 10 & Rule 15): canonical launch_mode tokens must match
+// `config::normalize_launch_mode`, `effective_overlay_config`, and `LaunchPlan`.
+const LAUNCH_MODES: [&str; 4] = ["normal", "diagnostic", "portwatch_rt_on", "portwatch_rt_off"];
 const MINI_HUD_VALUES: [&str; 3] = ["off", "compact", "detailed"];
 const STREAMING_POOL_VALUES: [u32; 5] = [0, 512, 1024, 2048, 4096];
 const DETILE_BUDGET_VALUES: [u32; 4] = [32, 64, 128, 256];
@@ -294,8 +296,8 @@ struct ControllerState {
     advanced_open: bool,
     toast_hide_at: Option<Instant>,
     undo_action: Option<UndoAction>,
-    pending_import_preset: Option<PresetImportPreview>,
-    pending_import_save: Option<IncomingSavePlan>,
+    pending_import_preset: Option<(String, PresetImportPreview)>,
+    pending_import_save: Option<(String, IncomingSavePlan)>,
     active_controller_profile: String,
     user_picked_controller_profile: bool,
     sysfs_devices: Vec<controllers::DeviceView>,
@@ -837,6 +839,7 @@ impl ControllerState {
             }
             if sync.preflight_banner {
                 self.sync_preflight_banner(&app);
+                self.binding.invalidate();
             }
         }
     }
@@ -1717,16 +1720,20 @@ impl ControllerState {
                         };
                     }
                     "tune.console-profile" => {
-                        let idx = usize::from(cfg.console_profile == "series-x");
+                        let idx = usize::from(
+                            config::normalize_console_profile(&cfg.console_profile) == "series-x",
+                        );
                         item.index = idx as i32;
                         item.value_label = SharedString::from(if idx == 1 {
                             "Series X"
                         } else {
                             "Series S"
                         });
-                        if let Some(summary) = canonical_profile_summary(&cfg.console_profile) {
-                            item.consequence = SharedString::from(summary);
-                        } else if cfg.console_profile == "custom" {
+                        if let Some(locked) = cfg.locked_profile() {
+                            if let Some(summary) = canonical_profile_summary(locked) {
+                                item.consequence = SharedString::from(summary);
+                            }
+                        } else {
                             item.consequence = SharedString::from(
                                 "Custom tuning active — step to snap to locked Series S or Series X defaults.",
                             );
@@ -1761,9 +1768,10 @@ impl ControllerState {
                         );
                     }
                     "tune.dynamic-governor" => {
-                        // INVARIANT (#211, Rule 8 & Rule 10): Dynamic governor is opt-in ("off" by
-                        // default), locked off in PortWatch, and stepping from a locked Series S/X
-                        // profile transitions to Custom mode so console profiles stay deterministic.
+                        // INVARIANT (#211, #433, Rule 8 & Rule 10): Dynamic governor is opt-in
+                        // ("off" by default), locked off in PortWatch, and locked status is
+                        // determined strictly by `cfg.locked_profile().is_some()` (never
+                        // `console_profile == "series-s" | "series-x"`).
                         if is_portwatch_launch_mode(&cfg.launch_mode) {
                             set_sel(item, &DYNAMIC_GOVERNOR_LABELS, 0);
                             item.disabled = true;
@@ -1771,10 +1779,8 @@ impl ControllerState {
                                 SharedString::from("Locked off in PortWatch mode.");
                             item.consequence = SharedString::default();
                         } else {
-                            let eff_raw = if matches!(
-                                cfg.console_profile.as_str(),
-                                "series-s" | "series-x"
-                            ) {
+                            let is_locked = cfg.locked_profile().is_some();
+                            let eff_raw = if is_locked {
                                 "off"
                             } else {
                                 cfg.dynamic_profile.as_str()
@@ -1786,10 +1792,7 @@ impl ControllerState {
                             );
                             item.disabled = false;
                             item.disabled_reason = SharedString::default();
-                            item.consequence = if matches!(
-                                cfg.console_profile.as_str(),
-                                "series-s" | "series-x"
-                            ) {
+                            item.consequence = if is_locked {
                                 SharedString::from(
                                     "Locked off on console profiles — stepping switches to Custom mode.",
                                 )
@@ -1970,6 +1973,13 @@ impl ControllerState {
                     }
                     "updates.auto-check" => item.checked = cfg.auto_check_updates,
                     "updates.check-now" => {
+                        let installed_restart = self
+                            .core
+                            .update_installed
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            .is_some_and(|(_, r)| *r);
                         let has_update = self
                             .core
                             .update_check
@@ -1977,8 +1987,13 @@ impl ControllerState {
                             .unwrap_or_else(|e| e.into_inner())
                             .as_ref()
                             .is_some_and(|d| d.update_available && !d.skipped && d.can_self_update);
-                        item.action_label =
-                            SharedString::from(if has_update { "Install now" } else { "Check" });
+                        item.action_label = SharedString::from(if installed_restart {
+                            "Restart now"
+                        } else if has_update {
+                            "Install now"
+                        } else {
+                            "Check"
+                        });
                     }
                     "updates.rollback" => {
                         if kind.can_self_update() && rollback_opt.is_none() {
@@ -2037,10 +2052,8 @@ impl ControllerState {
                     }
                     "dev.enabled" => item.checked = cfg.developer_mode,
                     "dev.launch-mode" => {
-                        let idx = LAUNCH_MODES
-                            .iter()
-                            .position(|m| *m == cfg.launch_mode)
-                            .unwrap_or(0);
+                        let norm = config::normalize_launch_mode(&cfg.launch_mode);
+                        let idx = LAUNCH_MODES.iter().position(|m| *m == norm).unwrap_or(0);
                         set_sel(
                             item,
                             &[
@@ -2319,7 +2332,6 @@ impl ControllerState {
         let prof_idx = match ov.console_profile.as_deref() {
             Some("series-s") => 1,
             Some("series-x") => 2,
-            Some("custom") => 3,
             _ => 0,
         };
         let scale_idx = match ov.render_scale {
@@ -2344,7 +2356,7 @@ impl ControllerState {
                 "ov.profile",
                 "Console profile override",
                 "Overrides global profile only for this title.",
-                &["Inherit", "Series S", "Series X", "Custom"],
+                &["Inherit", "Series S", "Series X"],
                 prof_idx,
             ),
             selector(
@@ -2832,7 +2844,9 @@ impl ControllerState {
 
     fn step_tune(&mut self, app: &BoxonApp, id: &str, delta: i32) -> bool {
         let mut cfg = self.core.config();
-        let mut customizes_locked = false;
+        // INVARIANT (#433): never overwrite `cfg.console_profile` with `"custom"` when a locked
+        // console setting changes — `console_profile` stays `"series-s"` or `"series-x"` while
+        // `cfg.locked_profile()` automatically returns `None` (Custom mode).
         match id {
             "tune.window-resolution" => {
                 let cur = WINDOW_RESOLUTION_VALUES
@@ -2841,7 +2855,6 @@ impl ControllerState {
                     .unwrap_or(2);
                 let next = wrap_step(cur, WINDOW_RESOLUTION_VALUES.len(), delta);
                 cfg.output_resolution = WINDOW_RESOLUTION_VALUES[next].to_owned();
-                customizes_locked = true;
             }
             "tune.display-mode" => {
                 let cur = match cfg.window_mode.as_str() {
@@ -2863,13 +2876,11 @@ impl ControllerState {
                 } else {
                     "sdr".to_owned()
                 };
-                customizes_locked = true;
             }
             "tune.peak-brightness" => {
                 let cur = nearest_u32_idx(&PEAK_NITS_VALUES, cfg.hdr_peak_nits);
                 let next = wrap_step(cur, PEAK_NITS_VALUES.len(), delta);
                 cfg.hdr_peak_nits = PEAK_NITS_VALUES[next];
-                customizes_locked = true;
             }
             "tune.console-profile" => {
                 let target = if cfg.console_profile == "series-x" {
@@ -2884,7 +2895,6 @@ impl ControllerState {
                 let cur = nearest_f32_idx(&RENDER_SCALE_VALUES, cfg.render_scale);
                 let next = wrap_step(cur, RENDER_SCALE_VALUES.len(), delta);
                 cfg.render_scale = RENDER_SCALE_VALUES[next];
-                customizes_locked = true;
             }
             "tune.scaling-filter" => {
                 let norm = config::normalize_scaling_filter(&cfg.scaling_filter);
@@ -2894,22 +2904,20 @@ impl ControllerState {
                     .unwrap_or(0);
                 let next = wrap_step(cur, SCALING_FILTER_VALUES.len(), delta);
                 cfg.scaling_filter = SCALING_FILTER_VALUES[next].to_owned();
-                customizes_locked = true;
             }
             "tune.dynamic-governor" => {
-                // INVARIANT (#211, Rule 8 & Rule 10): Never enable in PortWatch; stepping from a
-                // locked Series S/X profile transitions to Custom mode via `customizes_locked`.
+                // INVARIANT (#211, #433, Rule 8 & Rule 10): Never enable in PortWatch; setting
+                // `dynamic_profile != "off"` transitions `cfg.locked_profile()` to `None` (Custom)
+                // while preserving the base `console_profile` (`series-s` | `series-x`).
                 if is_portwatch_launch_mode(&cfg.launch_mode) {
                     return false;
                 }
                 let cur = dynamic_governor_index(&cfg.dynamic_profile);
                 let next = wrap_step(cur, DYNAMIC_GOVERNOR_VALUES.len(), delta);
                 cfg.dynamic_profile = DYNAMIC_GOVERNOR_VALUES[next].to_owned();
-                customizes_locked = true;
             }
             "tune.ray-tracing" => {
                 cfg.rt_enabled = !cfg.rt_enabled;
-                customizes_locked = true;
             }
             "tune.vsync" => {
                 let cur = VSYNC_VALUES
@@ -2926,19 +2934,16 @@ impl ControllerState {
                     .unwrap_or(0);
                 let next = wrap_step(cur, ANISO_VALUES.len(), delta);
                 cfg.aniso = ANISO_VALUES[next].to_owned();
-                customizes_locked = true;
             }
             "tune.sharpening" => {
                 let cur = nearest_f32_idx(&SHARPEN_VALUES, cfg.sharpen);
                 let next = wrap_step(cur, SHARPEN_VALUES.len(), delta);
                 cfg.sharpen = SHARPEN_VALUES[next];
-                customizes_locked = true;
             }
             "tune.shadow-quality" => {
                 let cur = usize::from(cfg.shadow_scale != "half");
                 let next = wrap_step(cur, SHADOW_VALUES.len(), delta);
                 cfg.shadow_scale = SHADOW_VALUES[next].to_owned();
-                customizes_locked = true;
             }
             "tune.vrs" => {
                 cfg.vrs_mode = if cfg.vrs_mode.eq_ignore_ascii_case("off") {
@@ -2946,12 +2951,8 @@ impl ControllerState {
                 } else {
                     "off".to_owned()
                 };
-                customizes_locked = true;
             }
             _ => return false,
-        }
-        if customizes_locked && matches!(cfg.console_profile.as_str(), "series-s" | "series-x") {
-            cfg.console_profile = "custom".to_owned();
         }
         if let Err(e) = self.core.save_and_sync_overlay(cfg) {
             self.show_toast(app, &format!("Could not save configuration: {e}"), None);
@@ -2966,7 +2967,6 @@ impl ControllerState {
         let mut cfg = self.core.config();
         let mut refresh_hw = false;
         let mut invalidate_nav = false;
-        let mut customizes_locked = false;
 
         match id {
             "system.layout" => {
@@ -3019,14 +3019,12 @@ impl ControllerState {
                 let cur = TRIGGER_VALUES.iter().position(|v| *v == norm).unwrap_or(2);
                 let next = wrap_step(cur, TRIGGER_VALUES.len(), delta);
                 cfg.trigger_haptics = TRIGGER_VALUES[next].to_owned();
-                customizes_locked = true;
             }
             "system.lightbar" => {
                 let norm = config::normalize_controller_lightbar(&cfg.controller_lightbar);
                 let cur = LIGHTBAR_VALUES.iter().position(|v| *v == norm).unwrap_or(0);
                 let next = wrap_step(cur, LIGHTBAR_VALUES.len(), delta);
                 cfg.controller_lightbar = LIGHTBAR_VALUES[next].to_owned();
-                customizes_locked = true;
             }
             "system.rumble-gain" => {
                 let cur = nearest_f32_idx(&RUMBLE_GAIN_VALUES, cfg.rumble_gain_db);
@@ -3035,7 +3033,6 @@ impl ControllerState {
             }
             "system.audio-reverb" => {
                 cfg.xdsp_reverb = !cfg.xdsp_reverb;
-                customizes_locked = true;
             }
             "updates.channel" => {
                 cfg.update_channel =
@@ -3051,10 +3048,8 @@ impl ControllerState {
                 invalidate_nav = true;
             }
             "dev.launch-mode" => {
-                let cur = LAUNCH_MODES
-                    .iter()
-                    .position(|m| *m == cfg.launch_mode)
-                    .unwrap_or(0);
+                let norm = config::normalize_launch_mode(&cfg.launch_mode);
+                let cur = LAUNCH_MODES.iter().position(|m| *m == norm).unwrap_or(0);
                 let next = wrap_step(cur, LAUNCH_MODES.len(), delta);
                 cfg.launch_mode = LAUNCH_MODES[next].to_owned();
             }
@@ -3083,14 +3078,10 @@ impl ControllerState {
             }
             "dev.lod-dither" => {
                 cfg.quad_sample_fades = !cfg.quad_sample_fades;
-                customizes_locked = true;
             }
             _ => return false,
         }
 
-        if customizes_locked && matches!(cfg.console_profile.as_str(), "series-s" | "series-x") {
-            cfg.console_profile = "custom".to_owned();
-        }
         if let Err(e) = self.core.save_and_sync_overlay(cfg) {
             self.show_toast(app, &format!("Could not save settings: {e}"), None);
             return true;
@@ -3120,14 +3111,12 @@ impl ControllerState {
                     let cur = match ov.console_profile.as_deref() {
                         Some("series-s") => 1,
                         Some("series-x") => 2,
-                        Some("custom") => 3,
                         _ => 0,
                     };
-                    let next = wrap_step(cur, 4, delta);
+                    let next = wrap_step(cur, 3, delta);
                     ov.console_profile = match next {
                         1 => Some("series-s".to_owned()),
                         2 => Some("series-x".to_owned()),
-                        3 => Some("custom".to_owned()),
                         _ => None,
                     };
                 }
@@ -3707,9 +3696,6 @@ impl ControllerState {
                         cfg.fps_title_native = fps == 0;
                         cfg.fps_limit = fps;
                     }
-                    if matches!(cfg.console_profile.as_str(), "series-s" | "series-x") {
-                        cfg.console_profile = "custom".to_owned();
-                    }
                     if let Err(e) = self.core.save_and_sync_overlay(cfg) {
                         self.show_toast(app, &format!("Could not save config: {e}"), None);
                         return;
@@ -3852,12 +3838,16 @@ impl ControllerState {
                         let _ = std::thread::Builder::new()
                             .name("boxon-save-io".to_owned())
                             .spawn(move || {
-                                let toast =
-                                    match saves::backup_all_dated(&data_dir, &backups_root, "slot")
-                                    {
-                                        Ok(snap) => format!("Backed up {} slots.", snap.slot_count),
-                                        Err(e) => format!("Backup failed: {e}"),
-                                    };
+                                let label = format!("slot-{container_owned}");
+                                let toast = match saves::backup_container_dated(
+                                    &data_dir,
+                                    &container_owned,
+                                    &backups_root,
+                                    &label,
+                                ) {
+                                    Ok(snap) => format!("Backed up {} slot.", snap.slot_count),
+                                    Err(e) => format!("Backup failed: {e}"),
+                                };
                                 let _ = tx.send(UiMsg::SaveOpDone {
                                     sync_saves: true,
                                     open_saves_sheet: false,
@@ -4015,7 +4005,7 @@ impl ControllerState {
                             }
                         }
                         s.set_sheet_body(SharedString::from(lines.join("\n")));
-                        self.pending_import_preset = Some(prev);
+                        self.pending_import_preset = Some((path_str.trim().to_owned(), prev));
                     }
                     Err(e) => {
                         self.pending_import_preset = None;
@@ -4042,7 +4032,7 @@ impl ControllerState {
                             plan.payload_len,
                             warn
                         )));
-                        self.pending_import_save = Some(plan);
+                        self.pending_import_save = Some((path_str.trim().to_owned(), plan));
                     }
                     Err(e) => {
                         self.pending_import_save = None;
@@ -4056,11 +4046,17 @@ impl ControllerState {
 
     fn commit_import(&mut self, app: &BoxonApp) {
         let s = app.global::<AppState>();
+        let current_input = s.get_input_text().trim().to_owned();
         if s.get_sheet() == SheetKind::PresetImport {
-            if self.pending_import_preset.is_none() {
+            if self
+                .pending_import_preset
+                .as_ref()
+                .is_none_or(|(src, _)| *src != current_input)
+            {
+                self.pending_import_preset = None;
                 self.preview_import(app);
             }
-            let Some(prev) = self.pending_import_preset.take() else {
+            let Some((_, prev)) = self.pending_import_preset.take() else {
                 return;
             };
             match presets::commit_imported_preset(&self.core.config_dir, &prev) {
@@ -4078,10 +4074,15 @@ impl ControllerState {
                 Err(e) => self.show_toast(app, &format!("Import failed: {e}"), None),
             }
         } else if s.get_sheet() == SheetKind::SaveImport {
-            if self.pending_import_save.is_none() {
+            if self
+                .pending_import_save
+                .as_ref()
+                .is_none_or(|(src, _)| *src != current_input)
+            {
+                self.pending_import_save = None;
                 self.preview_import(app);
             }
-            let Some(plan) = self.pending_import_save.take() else {
+            let Some((_, plan)) = self.pending_import_save.take() else {
                 return;
             };
             let data_dir = self.core.data_dir();
@@ -4295,6 +4296,13 @@ impl ControllerState {
             }
             "updates.whats-new" => self.open_sheet(app, SheetKind::WhatsNew),
             "updates.check-now" => {
+                let installed_restart = self
+                    .core
+                    .update_installed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|(_, r)| *r);
                 let can_install = self
                     .core
                     .update_check
@@ -4302,7 +4310,9 @@ impl ControllerState {
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .is_some_and(|d| d.update_available && !d.skipped && d.can_self_update);
-                if can_install {
+                if installed_restart {
+                    self.handle_update_banner_activate(app, "restart");
+                } else if can_install {
                     self.spawn_update_install(app);
                 } else if !self.headless_test_mode {
                     self.spawn_update_check(true, true);
@@ -4398,8 +4408,10 @@ impl ControllerState {
                     });
             }
             "paths.open-data" => {
-                if !self.headless_test_mode {
-                    let _ = desktop::open_in_file_manager(&self.core.data_dir());
+                if !self.headless_test_mode
+                    && let Err(e) = desktop::open_in_file_manager(&self.core.data_dir())
+                {
+                    self.show_toast(app, &format!("Could not open data folder: {e}"), None);
                 }
             }
             "dev.session-log" => {
@@ -6027,19 +6039,29 @@ mod tests {
             found.expect("tune.dynamic-governor row")
         };
 
-        // Default locked Series S profile starts Off and enabled (stepping switches to Custom).
+        // Start from a truly locked Series S profile (#211, #433).
+        let mut locked_s = core.config();
+        assert!(locked_s.apply_locked_profile("series-s"));
+        core.save_and_sync_overlay(locked_s).unwrap();
+        _ctrl.inner.borrow().sync_tune(&app);
+
         let row0 = find_gov();
         assert!(!row0.disabled);
         assert_eq!(row0.index, 0);
         assert_eq!(core.config().console_profile, "series-s");
+        assert_eq!(core.config().locked_profile(), Some("series-s"));
         assert_eq!(core.config().dynamic_profile, "off");
 
-        // Stepping enables 30 FPS target, transitions console_profile to Custom, and syncs overlay.conf.
+        // Stepping enables 30 FPS target, transitions locked_profile() to None (Custom) while
+        // preserving base console_profile == "series-s", and syncs overlay.conf (#211, #433).
         s.invoke_step(SharedString::from("tune.dynamic-governor"), 1);
-        assert_eq!(core.config().console_profile, "custom");
+        assert_eq!(core.config().console_profile, "series-s");
+        assert_eq!(core.config().locked_profile(), None);
         assert_eq!(core.config().dynamic_profile, "30");
         assert_eq!(find_gov().index, 1);
         let ov_text = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(ov_text.contains("console_profile = series-s\n"));
+        assert!(ov_text.contains("profile_mode = custom\n"));
         assert!(ov_text.contains("dynamic_profile = on\n"));
         assert!(ov_text.contains("dynamic_target_fps = 30\n"));
 
@@ -6068,5 +6090,182 @@ mod tests {
         assert!(row_pw.disabled);
         assert_eq!(row_pw.index, 0);
         assert!(!row_pw.disabled_reason.is_empty());
+    }
+
+    #[test]
+    fn dev_launch_mode_portwatch_wires_end_to_end_and_locks_governor_433() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().expect("BoxonApp");
+        let _ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+        let s = app.global::<AppState>();
+
+        // Step dev.launch-mode twice: normal (0) -> diagnostic (1) -> portwatch_rt_on (2).
+        s.invoke_step(SharedString::from("dev.launch-mode"), 1);
+        assert_eq!(core.config().launch_mode, "diagnostic");
+        s.invoke_step(SharedString::from("dev.launch-mode"), 1);
+        assert_eq!(core.config().launch_mode, "portwatch_rt_on");
+        assert!(is_portwatch_launch_mode(&core.config().launch_mode));
+
+        // Verify tune.dynamic-governor is locked off when dev.launch-mode selects PortWatch.
+        let mut gov_disabled = false;
+        for sec in s.get_tune_sections().iter() {
+            for item in sec.items.iter() {
+                if item.id.as_str() == "tune.dynamic-governor" {
+                    gov_disabled = item.disabled;
+                }
+            }
+        }
+        assert!(
+            gov_disabled,
+            "selecting PortWatch via dev.launch-mode must lock tune.dynamic-governor off (#433)"
+        );
+
+        // Verify LaunchPlan emits VKB_PORTWATCH_CSV for the GUI-selected PortWatch mode.
+        let rt = crate::runner::RuntimePaths {
+            boxon_bin: PathBuf::from("/tmp/boxon-release.exe"),
+            host_boxon_bin: None,
+            vk_store_bin: None,
+            umem_so: None,
+            runner_bin: Some(PathBuf::from("/usr/bin/wine")),
+            compat_data_path: None,
+            compat_client_path: None,
+        };
+        let eff = crate::config::EffectiveConfig::resolve(&core.config(), None);
+        let plan = crate::runner::LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            std::path::Path::new("/tmp/game.exe"),
+            None,
+            &eff,
+        );
+        assert!(
+            plan.env.iter().any(|(k, _)| k == "VKB_PORTWATCH_CSV"),
+            "GUI-selected PortWatch launch mode must emit VKB_PORTWATCH_CSV (#433)"
+        );
+
+        // Next step selects portwatch_rt_off (3).
+        s.invoke_step(SharedString::from("dev.launch-mode"), 1);
+        assert_eq!(core.config().launch_mode, "portwatch_rt_off");
+        assert!(is_portwatch_launch_mode(&core.config().launch_mode));
+    }
+
+    #[test]
+    fn launcher_per_card_backup_snapshots_only_selected_slot_433() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let mut cfg = core.config();
+        cfg.data_dir = data_dir.display().to_string();
+        core.save_and_sync_overlay(cfg).unwrap();
+
+        boxon_hle::modules::xgamesave::import_container_blob(
+            &data_dir,
+            "slot_a",
+            "Slot A",
+            "save.dat",
+            b"alpha",
+        )
+        .unwrap();
+        boxon_hle::modules::xgamesave::import_container_blob(
+            &data_dir,
+            "slot_b",
+            "Slot B",
+            "save.dat",
+            b"beta",
+        )
+        .unwrap();
+
+        let app = BoxonApp::new().expect("BoxonApp");
+        let ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+        let s = app.global::<AppState>();
+        s.invoke_activate(SharedString::from("saves.save.slot:slot_a.primary"));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            ctrl.inner.borrow_mut().drain_messages();
+            let baks = saves::list_backups(&data_dir.join("backups")).unwrap_or_default();
+            if !baks.is_empty() {
+                assert_eq!(
+                    baks[0].slot_count, 1,
+                    "per-card Back up in launcher must snapshot only the chosen slot (#433)"
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for per-card backup to complete");
+    }
+
+    #[test]
+    fn commit_import_repreviews_when_input_text_changes_after_preview_433() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().expect("BoxonApp");
+        let _ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+        let s = app.global::<AppState>();
+
+        let mut p_a = presets::built_in_presets()[0].clone();
+        p_a.id = "preset-a".to_owned();
+        p_a.name = "Preset A".to_owned();
+        p_a.render_scale = 0.75;
+        let path_a = dir.path().join("preset-a.boxon-preset.toml");
+        std::fs::write(&path_a, toml::to_string_pretty(&p_a).unwrap()).unwrap();
+
+        let mut p_b = p_a.clone();
+        p_b.id = "preset-b".to_owned();
+        p_b.name = "Preset B".to_owned();
+        p_b.render_scale = 0.90;
+        let path_b = dir.path().join("preset-b.boxon-preset.toml");
+        std::fs::write(&path_b, toml::to_string_pretty(&p_b).unwrap()).unwrap();
+
+        s.invoke_activate(SharedString::from("preset.import"));
+        s.set_input_text(SharedString::from(path_a.display().to_string()));
+        s.invoke_activate(SharedString::from("import.preview"));
+        assert!(s.get_sheet_body().as_str().contains("Preset A"));
+
+        // Edit input_text to path_b without re-clicking Preview, then click Import.
+        s.set_input_text(SharedString::from(path_b.display().to_string()));
+        s.invoke_activate(SharedString::from("import.submit"));
+        assert!(
+            (core.config().render_scale - 0.90).abs() < 0.001,
+            "commit_import must re-preview when input_text changed after Preview (#433)"
+        );
+    }
+
+    #[test]
+    fn updates_check_now_shows_restart_now_when_update_staged_433() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        *core
+            .update_installed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(("v9.9.9".to_owned(), true));
+        let app = BoxonApp::new().expect("BoxonApp");
+        let _ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+        let s = app.global::<AppState>();
+
+        let mut action_label = String::new();
+        for sec in s.get_system_sections().iter() {
+            for item in sec.items.iter() {
+                if item.id.as_str() == "updates.check-now" {
+                    action_label = item.action_label.to_string();
+                }
+            }
+        }
+        assert_eq!(action_label, "Restart now");
+        s.invoke_activate(SharedString::from("updates.check-now"));
+        assert!(
+            s.get_toast_message().as_str().contains("Restart queued"),
+            "activating updates.check-now with staged update must invoke restart (#433)"
+        );
     }
 }

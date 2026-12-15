@@ -261,6 +261,10 @@ impl GlobalConfig {
         self.update_channel = normalize_update_channel(&self.update_channel).to_owned();
         self.ui_nits = normalize_ui_nits(self.ui_nits);
         self.dynamic_profile = normalize_dynamic_profile(&self.dynamic_profile).to_owned();
+        // INVARIANT (#433): migrate legacy `"pw_rt_on"`/`"pw_rt_off"` launch modes and legacy
+        // `"custom"` console_profile values to canonical tokens so runtime and GUI never diverge.
+        self.launch_mode = normalize_launch_mode(&self.launch_mode).to_owned();
+        self.console_profile = normalize_console_profile(&self.console_profile).to_owned();
     }
 
     /// Folds the legacy `upscaler` / `present_filter` keys (read into [`Self::legacy_upscaler`] /
@@ -461,9 +465,12 @@ impl EffectiveConfig {
         };
         Self {
             backend: default_vulkan_backend(),
-            console_profile: ov
-                .console_profile
-                .unwrap_or_else(|| global.console_profile.clone()),
+            console_profile: normalize_console_profile(
+                ov.console_profile
+                    .as_deref()
+                    .unwrap_or(&global.console_profile),
+            )
+            .to_owned(),
             gpu_selector: global.gpu_selector.clone(),
             render_scale: ov
                 .render_scale
@@ -481,7 +488,7 @@ impl EffectiveConfig {
             diagnostic_log: global.diagnostic_log,
             use_gamescope: global.use_gamescope,
             window_mode: global.window_mode.clone(),
-            launch_mode: global.launch_mode.clone(),
+            launch_mode: normalize_launch_mode(&global.launch_mode).to_owned(),
             scaling_filter: global.resolved_scaling_filter().to_owned(),
             sharpen: global.sharpen,
             aniso: global.aniso.clone(),
@@ -598,6 +605,28 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
         }
     }
     out
+}
+
+/// Returns the canonical launch mode (`normal`, `diagnostic`, `portwatch_rt_on`,
+/// `portwatch_rt_off`), migrating legacy `"pw_rt_on"` / `"pw_rt_off"` spellings (`#433`).
+pub fn normalize_launch_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "diagnostic" => "diagnostic",
+        "portwatch_rt_on" | "pw_rt_on" => "portwatch_rt_on",
+        "portwatch_rt_off" | "pw_rt_off" => "portwatch_rt_off",
+        _ => "normal",
+    }
+}
+
+/// Returns the canonical console hardware target (`series-s` or `series-x`); `"custom"` is never
+/// a valid console target (locked vs Custom mode is determined by [`GlobalConfig::locked_profile`],
+/// `#433`).
+pub fn normalize_console_profile(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case("series-s") {
+        "series-s"
+    } else {
+        "series-x"
+    }
 }
 
 /// Returns the canonical dynamic-range mode (`auto`, `hdr10`, `sdr`); unknown values become `auto`
@@ -2223,5 +2252,27 @@ mod tests {
         let pw_eff = EffectiveConfig::resolve(&pw, None);
         let pw_ov = effective_overlay_config(&pw, &pw_eff);
         assert_eq!(pw_ov.dynamic_profile, "off");
+    }
+
+    #[test]
+    fn migrate_normalizes_legacy_portwatch_and_custom_console_profile_433() {
+        assert_eq!(normalize_launch_mode("pw_rt_on"), "portwatch_rt_on");
+        assert_eq!(normalize_launch_mode("pw_rt_off"), "portwatch_rt_off");
+        assert_eq!(normalize_launch_mode("portwatch_rt_on"), "portwatch_rt_on");
+        assert_eq!(normalize_launch_mode("diagnostic"), "diagnostic");
+        assert_eq!(normalize_launch_mode("bogus"), "normal");
+
+        assert_eq!(normalize_console_profile("series-s"), "series-s");
+        assert_eq!(normalize_console_profile("series-x"), "series-x");
+        assert_eq!(normalize_console_profile("custom"), "series-x");
+
+        let mut cfg = GlobalConfig {
+            launch_mode: "pw_rt_off".to_owned(),
+            console_profile: "custom".to_owned(),
+            ..Default::default()
+        };
+        cfg.migrate();
+        assert_eq!(cfg.launch_mode, "portwatch_rt_off");
+        assert_eq!(cfg.console_profile, "series-x");
     }
 }
