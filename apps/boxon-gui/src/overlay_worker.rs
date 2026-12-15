@@ -316,14 +316,19 @@ fn load_presets_for_overlay(core: &AppCore) -> Vec<PortablePreset> {
 
 /// Returns `true` when `launch_mode` is one of the locked PortWatch benchmark modes.
 pub(crate) fn is_portwatch_launch_mode(launch_mode: &str) -> bool {
-    launch_mode.eq_ignore_ascii_case("portwatch_rt_on")
-        || launch_mode.eq_ignore_ascii_case("portwatch_rt_off")
+    matches!(
+        crate::config::normalize_launch_mode(launch_mode),
+        "portwatch_rt_on" | "portwatch_rt_off"
+    )
 }
 
-/// Returns `true` when the active config locks the Dynamic Profile governor off (`#211`, Rule 8).
+/// Returns `true` when the active config locks the Dynamic Profile governor off (`#211`, `#433`,
+/// Rule 8).
+///
+/// INVARIANT (#433): locked vs Custom profile state is determined strictly by
+/// `cfg.locked_profile().is_some()`, never by `cfg.console_profile == "series-s" | "series-x"`.
 fn governor_locked_by_profile(cfg: &GlobalConfig) -> bool {
-    is_portwatch_launch_mode(&cfg.launch_mode)
-        || matches!(cfg.console_profile.as_str(), "series-s" | "series-x")
+    is_portwatch_launch_mode(&cfg.launch_mode) || cfg.locked_profile().is_some()
 }
 
 fn build_overlay_items(
@@ -1476,6 +1481,7 @@ fn run_overlay_worker(
             if !cur_report_open {
                 report_attach_armed_at.set(None);
                 last_shot_ready = false;
+                renderer.ui().global::<OverlayState>().set_report_attach(false);
                 AppCore::clear_diagnostic_capture();
             }
             last_report_open = cur_report_open;
@@ -1919,7 +1925,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let core = AppCore::new_with_dirs(dir.path().to_path_buf(), true);
 
-        // Default locked Series X profile keeps dynamic governor disabled (#211, Rule 8).
+        // Locked Series X profile keeps dynamic governor disabled (#211, #433, Rule 8).
+        let mut locked_cfg = core.config();
+        assert!(locked_cfg.apply_locked_profile("series-x"));
+        core.save_and_sync_overlay(locked_cfg).unwrap();
         let (sdr_items, _, _) = build_overlay_items(&core, false);
         let gov = sdr_items
             .iter()
@@ -1938,17 +1947,20 @@ mod tests {
         assert!(bright_sdr.disabled, "menu brightness must be disabled in SDR (#398)");
         assert_eq!(bright_sdr.disabled_reason.as_str(), "HDR only");
 
-        // Custom profile enables overlay dynamic governor (#211).
+        // Custom profile (even with console_profile == "series-s") enables overlay dynamic
+        // governor (#211, #433).
         let mut custom_cfg = core.config();
-        custom_cfg.console_profile = "custom".to_owned();
+        assert!(custom_cfg.apply_locked_profile("series-s"));
+        custom_cfg.render_scale = 0.75;
         custom_cfg.dynamic_profile = "45".to_owned();
+        assert!(custom_cfg.locked_profile().is_none());
         core.save_and_sync_overlay(custom_cfg).unwrap();
         let (custom_items, _, _) = build_overlay_items(&core, true);
         let gov_custom = custom_items
             .iter()
             .find(|i| i.id.as_str() == "overlay.dynamic-governor")
             .expect("governor row in custom");
-        assert!(!gov_custom.disabled, "custom profile must enable overlay dynamic governor (#211)");
+        assert!(!gov_custom.disabled, "custom profile must enable overlay dynamic governor (#211, #433)");
         assert_eq!(gov_custom.index, 2);
 
         // PortWatch locks dynamic governor off even when console_profile is custom (#211, Rule 8).
@@ -2036,7 +2048,10 @@ mod tests {
         let status_until = Cell::new(None);
         let sink: EventSink = Arc::new(|_| {});
 
-        // Locked Series X profile must reject live overlay steps (#211, Rule 8).
+        // Locked Series X profile must reject live overlay steps (#211, #433, Rule 8).
+        let mut locked_cfg = core.config();
+        assert!(locked_cfg.apply_locked_profile("series-x"));
+        core.save_and_sync_overlay(locked_cfg).unwrap();
         let epoch0 = shm.config_epoch();
         step_overlay_setting(
             renderer.ui(),
@@ -2051,9 +2066,11 @@ mod tests {
         assert_eq!(core.config().dynamic_profile, "off");
         assert_eq!(shm.config_epoch(), epoch0);
 
-        // Switching to Custom enables live stepping, writes overlay.conf, and bumps config_epoch.
+        // Switching to Custom (while keeping base console_profile = "series-s") enables live
+        // stepping, writes overlay.conf, and bumps config_epoch (#211, #433).
         let mut cfg = core.config();
-        cfg.console_profile = "custom".to_owned();
+        assert!(cfg.apply_locked_profile("series-s"));
+        cfg.render_scale = 0.75;
         core.save_and_sync_overlay(cfg).unwrap();
 
         step_overlay_setting(
@@ -2066,9 +2083,12 @@ mod tests {
             "overlay.dynamic-governor",
             1,
         );
+        assert_eq!(core.config().console_profile, "series-s");
         assert_eq!(core.config().dynamic_profile, "30");
         assert_eq!(shm.config_epoch(), epoch0 + 1);
         let ov_text = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(ov_text.contains("console_profile = series-s\n"));
+        assert!(ov_text.contains("profile_mode = custom\n"));
         assert!(ov_text.contains("dynamic_profile = on\n"));
         assert!(ov_text.contains("dynamic_target_fps = 30\n"));
     }

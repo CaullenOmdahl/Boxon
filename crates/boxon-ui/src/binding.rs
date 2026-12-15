@@ -124,6 +124,10 @@ impl NavHost for BoxonApp {
             .wrapping_add(u64::from(s.get_toast_undoable() && s.get_toast_shown()) << 3)
             .wrapping_add(u64::from(!s.get_autotune_suggestion().is_empty()) << 4)
             .wrapping_add((s.get_hero_shader() as u64) << 5)
+            // INVARIANT (#433): include Linux preflight banner visibility and copy-fix button
+            // presence so hiding the banner after background hardware refresh rebuilds NavEngine.
+            .wrapping_add(u64::from(s.get_preflight_visible()) << 7)
+            .wrapping_add(u64::from(!s.get_preflight_copy_label().is_empty()) << 8)
     }
     fn publish_hints(&self, hints: Vec<ActionHint>) {
         self.global::<AppState>()

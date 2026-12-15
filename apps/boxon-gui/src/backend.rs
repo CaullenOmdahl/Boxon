@@ -97,7 +97,7 @@ pub fn block_on_http<F: Future>(fut: F) -> Result<F::Output, String> {
     Ok(rt.block_on(fut))
 }
 
-/// Cache key for [`AppCore::is_title_shader_ready`] preserving Rule 10 `WarmStamp` parity (#377).
+/// Cache key for [`AppCore::is_title_shader_ready`] preserving Rule 10 `WarmStamp` parity (#377, #433).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ShaderReadyCacheKey {
     root_dir: PathBuf,
@@ -107,8 +107,13 @@ struct ShaderReadyCacheKey {
     backend: String,
     aniso: String,
     rt_enabled: bool,
+    hw_rt: bool,
     gpu_selector: String,
     cache_dir: String,
+    shader_store: String,
+    pipeline_cache: String,
+    translate_dir_override: String,
+    dxil_probe_override: String,
     stamp_mtime_secs: Option<u64>,
     stamp_len: Option<u64>,
 }
@@ -345,6 +350,9 @@ impl AppCore {
         let overlay_cfg = effective_overlay_config(&cfg, &eff);
         let stamp_path = warm_stamp_path(&self.config_dir, &title.title_id, overlay_cfg.rt_enabled);
         let stamp_meta = std::fs::metadata(&stamp_path).ok();
+        // INVARIANT (#433, Rule 10): derive `hw_rt` and `VKB_*` overrides identically to
+        // `LaunchPlan::build_warm_and_run_commands` so Library readiness matches warm/launch.
+        let (hw_rt, plan_env) = crate::runner::warm_stamp_env_overrides();
         let key = ShaderReadyCacheKey {
             root_dir: title.root_dir.clone(),
             runtime_path: cfg.runtime_path.clone(),
@@ -353,8 +361,13 @@ impl AppCore {
             backend: eff.backend.clone(),
             aniso: overlay_cfg.aniso.clone(),
             rt_enabled: overlay_cfg.rt_enabled,
+            hw_rt,
             gpu_selector: cfg.gpu_selector.clone(),
             cache_dir: eff.cache_dir.clone(),
+            shader_store: env_override_value(&plan_env, "VKB_SHADER_STORE"),
+            pipeline_cache: env_override_value(&plan_env, "VKB_PIPELINE_CACHE"),
+            translate_dir_override: env_override_value(&plan_env, "VKB_TRANSLATE_DIR"),
+            dxil_probe_override: env_override_value(&plan_env, "VKB_DXIL_PROBE"),
             stamp_mtime_secs: stamp_meta
                 .as_ref()
                 .and_then(|m| m.modified().ok())
@@ -390,10 +403,10 @@ impl AppCore {
             &eff.backend,
             &overlay_cfg.aniso,
             overlay_cfg.rt_enabled,
-            false,
+            hw_rt,
             &cfg.gpu_selector,
             &eff.cache_dir,
-            &[],
+            &plan_env,
         );
         let ready = is_warm_stamp_current(&self.config_dir, &title.title_id, &stamp);
         self.shader_ready_cache

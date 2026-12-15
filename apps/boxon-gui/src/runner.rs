@@ -369,6 +369,43 @@ fn find_baseline_flags_file() -> Option<PathBuf> {
     find_baseline_flags_file_from(std::env::var_os("BOXON_FLAGS_FILE").as_deref())
 }
 
+/// Pure helper for [`warm_stamp_env_overrides`] so unit tests can verify `BOXON_HW_RT` and
+/// `BOXON_FLAGS_FILE` resolution without mutating process-global environment variables (`#433`).
+pub(crate) fn warm_stamp_env_overrides_from(
+    vkb_hw_rt: Option<&str>,
+    boxon_hw_rt: Option<&str>,
+    flags_file: Option<&Path>,
+) -> (bool, Vec<(String, String)>) {
+    let hw_rt = hw_rt_env_value(vkb_hw_rt, boxon_hw_rt) == "1";
+    let mut env = vec![(
+        "BOXON_HW_RT".to_owned(),
+        if hw_rt { "1" } else { "0" }.to_owned(),
+    )];
+    if let Some(flags_path) = flags_file
+        && let Ok(text) = std::fs::read_to_string(flags_path)
+    {
+        for (k, v) in parse_env_defaults(&text) {
+            if !env.iter().any(|(ek, _)| ek == &k) && std::env::var_os(&k).is_none() {
+                env.push((k, v));
+            }
+        }
+    }
+    (hw_rt, env)
+}
+
+/// Resolves the `WarmStamp`-relevant environment overrides (`BOXON_HW_RT` and any
+/// `BOXON_FLAGS_FILE` entries not overridden by the process environment) so
+/// `AppCore::is_title_shader_ready` computes the exact same `WarmStamp` as
+/// `LaunchPlan::build_warm_and_run_commands` (`#433`, Rule 10).
+pub(crate) fn warm_stamp_env_overrides() -> (bool, Vec<(String, String)>) {
+    let flags = find_baseline_flags_file();
+    warm_stamp_env_overrides_from(
+        std::env::var("VKB_HW_RT").ok().as_deref(),
+        std::env::var("BOXON_HW_RT").ok().as_deref(),
+        flags.as_deref(),
+    )
+}
+
 fn find_env_proton(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
     let val = std::env::var_os("BOXON_PROTON").filter(|v| !v.is_empty())?;
     let p = PathBuf::from(val);
@@ -1518,14 +1555,17 @@ impl LaunchPlan {
         }
         wine_prefix.push(runtime.boxon_bin.display().to_string());
 
-        let is_diag = cfg.launch_mode.eq_ignore_ascii_case("diagnostic");
-        let is_pw_on = cfg.launch_mode.eq_ignore_ascii_case("portwatch_rt_on");
-        let is_pw_off = cfg.launch_mode.eq_ignore_ascii_case("portwatch_rt_off");
+        let launch_mode = crate::config::normalize_launch_mode(&cfg.launch_mode);
+        let is_diag = launch_mode == "diagnostic";
+        let is_pw_on = launch_mode == "portwatch_rt_on";
+        let is_pw_off = launch_mode == "portwatch_rt_off";
         let is_pw = is_pw_on || is_pw_off;
+        // INVARIANT (#433): always pass canonical `"series-s"` or `"series-x"` to `--console` and
+        // `BOXON_CONSOLE` (never `"custom"`).
         let console = if is_pw {
             "series-x"
         } else {
-            cfg.console_profile.as_str()
+            crate::config::normalize_console_profile(&cfg.console_profile)
         };
         let output_res = if is_pw {
             "3840x2160"
@@ -2350,6 +2390,33 @@ mod tests {
         }
         assert_eq!(hw_rt_env_value(Some("0"), Some("1")), "0", "an explicit off wins");
         assert_eq!(hw_rt_env_value(Some("1"), Some("off")), "0");
+    }
+
+    #[test]
+    fn warm_stamp_env_overrides_tracks_hw_rt_and_flags_file_433() {
+        let dir = tempfile::tempdir().unwrap();
+        let flags = dir.path().join("flags.env");
+        std::fs::write(
+            &flags,
+            "VKB_SHADER_STORE=/tmp/custom-store.sqlite\nVKB_PIPELINE_CACHE=/tmp/custom-pipes.bin\n",
+        )
+        .unwrap();
+
+        let (hw_rt, env) = warm_stamp_env_overrides_from(None, Some("1"), Some(&flags));
+        assert!(hw_rt);
+        assert!(env.iter().any(|(k, v)| k == "BOXON_HW_RT" && v == "1"));
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "VKB_SHADER_STORE" && v == "/tmp/custom-store.sqlite")
+        );
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "VKB_PIPELINE_CACHE" && v == "/tmp/custom-pipes.bin")
+        );
+
+        let (hw_off, env_off) = warm_stamp_env_overrides_from(Some("0"), Some("1"), None);
+        assert!(!hw_off);
+        assert!(env_off.iter().any(|(k, v)| k == "BOXON_HW_RT" && v == "0"));
     }
 
     #[test]

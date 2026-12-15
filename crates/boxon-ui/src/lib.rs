@@ -1606,4 +1606,123 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn save_card_hides_empty_secondary_button_preflight_rebuilds_nav_and_hold_ids_unique_433() {
+        use slint::ComponentHandle;
+        use slint::private_unstable_api::re_exports::{
+            AccessibleStringProperty, ItemRc, WindowInner,
+        };
+
+        assert!(install_headless_platform());
+        let (app, window) = headless_window(BoxonApp::new).expect("instantiate BoxonApp headless");
+        let state = app.global::<AppState>();
+        state.set_hero_title("Sample Title".into());
+        state.set_library_titles(model(vec![LibraryTitle {
+            id: "t1".into(),
+            title: "Sample Title".into(),
+            status: "Ready".into(),
+            selected: true,
+            cover: slint::Image::default(),
+            has_cover: false,
+        }]));
+        state.set_system_sections(model(model::system_sections(
+            model::SystemOptions::default(),
+        )));
+
+        let nav: SharedNav = Rc::new(RefCell::new(NavEngine::new()));
+        let binding = NavBinding::wire(&app, nav.clone());
+        window.set_size(slint::PhysicalSize::new(1280, 720));
+        app.show().expect("show");
+
+        // (1) Preflight banner visibility changes must trigger a NavEngine rebuild via
+        // `BoxonApp::structure_signature` so hidden banner nodes never remain orphaned.
+        state.set_preflight_visible(true);
+        state.set_preflight_title("Low map count".into());
+        state.set_preflight_copy_label("Copy fix".into());
+        for _ in 0..3 {
+            binding.pump(&app, Duration::from_millis(16));
+            render_app(&window, 1280, 720);
+        }
+        assert!(binding.engine().borrow().node("preflight.dismiss").is_some());
+        assert!(binding.engine().borrow().node("preflight.copy-fix").is_some());
+
+        state.set_preflight_visible(false);
+        for _ in 0..3 {
+            binding.pump(&app, Duration::from_millis(16));
+            render_app(&window, 1280, 720);
+        }
+        assert!(
+            binding.engine().borrow().node("preflight.dismiss").is_none(),
+            "hiding preflight banner must rebuild NavEngine and drop preflight.dismiss (#433)"
+        );
+
+        // (2) Backup SaveCards with empty secondary_label must not mount a ghost `.secondary` node.
+        state.set_saves(model(vec![
+            SaveItem {
+                id: "slot:s1".into(),
+                title: "Slot 1".into(),
+                when: "Just now".into(),
+                meta: "10 KB".into(),
+                primary_label: "Back up".into(),
+                secondary_label: "Export".into(),
+                can_delete: true,
+            },
+            SaveItem {
+                id: "bak:b1".into(),
+                title: "Backup 1".into(),
+                when: "Just now".into(),
+                meta: "1 slot".into(),
+                primary_label: "Restore".into(),
+                secondary_label: "".into(),
+                can_delete: true,
+            },
+        ]));
+        state.set_sheet(SheetKind::Saves);
+        for _ in 0..3 {
+            binding.pump(&app, Duration::from_millis(16));
+            render_app(&window, 1280, 720);
+        }
+        assert!(
+            binding.engine().borrow().node("saves.save.slot:s1.secondary").is_some(),
+            "slot card with secondary_label must expose .secondary node"
+        );
+        assert!(
+            binding.engine().borrow().node("saves.save.bak:b1.secondary").is_none(),
+            "backup card with empty secondary_label must not mount ghost .secondary node (#433)"
+        );
+
+        // (3) SettingRow + embedded HoldButton must never emit duplicate non-empty accessible-id.
+        state.set_sheet(SheetKind::None);
+        state.set_route(UiRoute::System);
+        for _ in 0..3 {
+            binding.pump(&app, Duration::from_millis(16));
+            render_app(&window, 1280, 720);
+        }
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut duplicates = Vec::new();
+        let mut visit = |item: ItemRc| {
+            let mut stack = vec![item];
+            while let Some(cur) = stack.pop() {
+                if let Some(id) = cur.accessible_string_property(AccessibleStringProperty::Id)
+                    && !id.is_empty()
+                    && !seen_ids.insert(id.to_string())
+                {
+                    duplicates.push(id.to_string());
+                }
+                let mut child = cur.first_child();
+                while let Some(c) = child {
+                    let next = c.next_sibling();
+                    stack.push(c);
+                    child = next;
+                }
+            }
+        };
+        let root_tree = WindowInner::from_pub(app.window()).component();
+        visit(ItemRc::new(root_tree, 0));
+        assert!(
+            duplicates.is_empty(),
+            "AccessKit tree must not contain duplicate non-empty accessible-ids, got {duplicates:?} (#433)"
+        );
+    }
 }

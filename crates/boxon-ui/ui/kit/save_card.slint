@@ -79,7 +79,9 @@ export component SaveCard inherits Rectangle {
                 active: root.active;
                 clicked => { root.primary(); }
             }
-            BoxonButton {
+            // INVARIANT (#433): only mount the secondary action button when a label is provided
+            // so backup cards (secondary-label == "") never create a ghost focus stop or empty button.
+            if root.secondary-label != "": BoxonButton {
                 label: root.secondary-label;
                 a11y-label: root.secondary-label + " " + root.title;
                 kind: ButtonKind.quiet;

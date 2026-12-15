@@ -16,13 +16,15 @@ export component HoldButton inherits Rectangle {
     in property <bool> active: true;
     callback held();
 
-    // INVARIANT (#386): expose button role, hold label, and default action so assistive tech can
-    // activate destructive actions without requiring a timed pointer hold.
+    // INVARIANT (#386, #433): expose button role, hold label, and default action so assistive tech
+    // can activate destructive actions without requiring a timed pointer hold. Suppress
+    // `accessible-id` when embedded inside `SettingRow` (`active: false`) so AccessKit never sees
+    // duplicate non-empty IDs on parent row + child button.
     accessible-role: button;
     accessible-label: root.a11y-label != "" ? root.a11y-label : "Hold to " + root.label;
     accessible-description: "Destructive action";
     accessible-enabled: !root.disabled;
-    accessible-id: root.node-id;
+    accessible-id: root.active ? root.node-id : "";
     accessible-action-default => {
         if (!root.disabled) {
             Focus.current = root.node-id;
