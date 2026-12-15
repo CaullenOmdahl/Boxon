@@ -61,6 +61,9 @@ impl Memory {
             let avail = instance.enumerate_device_extension_properties(pdev)?;
             let has = |n: &std::ffi::CStr| avail.iter().any(|e| e.extension_name_as_c_str().map(|x| x == n).unwrap_or(false));
             let mut exts = vec![];
+            // INVARIANT (#480): External memory extensions enabled here must stay in lockstep with
+            // `gpusel::Caps::missing` and `os_unix.rs`/`os_win.rs`: Unix uses fd + dma-buf, Windows
+            // uses `VK_EXT_external_memory_host`.
             #[cfg(unix)]
             {
                 for need in [ash::khr::external_memory_fd::NAME, ash::ext::external_memory_dma_buf::NAME] {
