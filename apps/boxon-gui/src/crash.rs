@@ -28,6 +28,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -115,10 +116,10 @@ pub fn active_session_path(data_dir: &Path) -> PathBuf {
 }
 
 struct BoundedFileWriter {
+    path: PathBuf,
     file: File,
     written: usize,
     max_bytes: usize,
-    truncated_noted: bool,
 }
 
 impl BoundedFileWriter {
@@ -133,11 +134,55 @@ impl BoundedFileWriter {
             .open(path)
             .ok()?;
         Some(Self {
+            path: path.to_path_buf(),
             file,
             written: 0,
             max_bytes,
-            truncated_noted: false,
         })
+    }
+
+    /// Compacts the backing log file to keep its trailing half so long sessions always retain
+    /// their crash-time tail without exceeding `max_bytes` (#478).
+    fn compact_tail(&mut self, incoming_len: usize) {
+        let _ = self.file.flush();
+        let marker = b"[boxon-gui] ... rolled older log output ...\n";
+        let keep_budget = (self.max_bytes / 2)
+            .min(self.max_bytes.saturating_sub(marker.len() + incoming_len));
+        let existing = std::fs::read(&self.path).unwrap_or_default();
+        let tail: &[u8] = if existing.len() > keep_budget && keep_budget > 0 {
+            let start = existing.len() - keep_budget;
+            match existing[start..].iter().position(|&b| b == b'\n') {
+                Some(nl) if start + nl + 1 < existing.len() => &existing[start + nl + 1..],
+                _ => {
+                    let mut idx = start;
+                    while idx < existing.len() && (existing[idx] & 0xC0) == 0x80 {
+                        idx += 1;
+                    }
+                    &existing[idx..]
+                }
+            }
+        } else if keep_budget == 0 {
+            &[]
+        } else {
+            &existing
+        };
+        if let Ok(mut fresh) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)
+        {
+            let mut total = 0usize;
+            if fresh.write_all(marker).is_ok() {
+                total += marker.len();
+            }
+            if !tail.is_empty() && fresh.write_all(tail).is_ok() {
+                total += tail.len();
+            }
+            let _ = fresh.flush();
+            self.file = fresh;
+            self.written = total;
+        }
     }
 
     fn write_line(&mut self, line: &str) {
@@ -145,18 +190,28 @@ impl BoundedFileWriter {
         if trimmed.is_empty() {
             return;
         }
+        // INVARIANT (#478): Roll older lines instead of stopping at the cap so crash-time output
+        // at the end of a long Wine/Proton session is always preserved in `last-session.log`.
         let need = trimmed.len() + 1;
         if self.written.saturating_add(need) > self.max_bytes {
-            if !self.truncated_noted {
-                let _ = writeln!(
-                    self.file,
-                    "[boxon-gui] log truncated at {} bytes",
-                    self.max_bytes
-                );
-                let _ = self.file.flush();
-                self.truncated_noted = true;
+            self.compact_tail(need);
+            if self.written.saturating_add(need) > self.max_bytes {
+                // Single line larger than the remaining budget: keep its trailing slice on a char boundary.
+                let avail = self.max_bytes.saturating_sub(self.written + 1);
+                if avail == 0 {
+                    return;
+                }
+                let mut start = trimmed.len().saturating_sub(avail);
+                while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+                    start += 1;
+                }
+                let slice = &trimmed[start..];
+                if writeln!(self.file, "{slice}").is_ok() {
+                    self.written += slice.len() + 1;
+                    let _ = self.file.flush();
+                }
+                return;
             }
-            return;
         }
         if writeln!(self.file, "{trimmed}").is_ok() {
             self.written += need;
@@ -275,12 +330,19 @@ pub fn build_panic_breadcrumb(
     }
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static SESSION_GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SENTINEL_IO_LOCK: Mutex<()> = Mutex::new(());
+
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    // INVARIANT (#478): Include a per-process monotonic sequence number in the temp path so
+    // concurrent writers in the same process never collide on the same `.tmp` file.
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, path).is_ok() {
         return Ok(());
     }
@@ -357,6 +419,7 @@ pub fn install_panic_hook(data_dir: PathBuf) {
 
 /// Writes or updates `<data_dir>/crash/active-session.json` for the current process (#474).
 pub fn write_active_session_sentinel(data_dir: &Path, phase: &str) {
+    let _lock = SENTINEL_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let sentinel = ActiveSessionSentinel {
         pid: std::process::id(),
         started_at: now_iso_utc(),
@@ -367,8 +430,18 @@ pub fn write_active_session_sentinel(data_dir: &Path, phase: &str) {
 }
 
 /// Updates the `phase` field of `<data_dir>/crash/active-session.json` if the sentinel already
-/// exists and belongs to the current PID (#474).
+/// exists, belongs to the current PID, and `ActiveSessionGuard` has not begun clean-exit teardown
+/// (#474, #478).
 pub fn update_active_session_phase_if_owned(data_dir: &Path, phase: &str) {
+    // INVARIANT (#478): Serialize phase updates with `ActiveSessionGuard::drop` so detached
+    // warm/launch threads cannot resurrect `active-session.json` after clean-exit removal.
+    if !SESSION_GUARD_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let _lock = SENTINEL_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !SESSION_GUARD_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     let path = active_session_path(data_dir);
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return;
@@ -384,6 +457,7 @@ pub fn update_active_session_phase_if_owned(data_dir: &Path, phase: &str) {
 /// Removes `<data_dir>/crash/active-session.json` on clean exit if it belongs to the current PID
 /// (or is unreadable) (#474).
 pub fn remove_active_session_sentinel(data_dir: &Path) {
+    let _lock = SENTINEL_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = active_session_path(data_dir);
     let owned_by_self = match std::fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str::<ActiveSessionSentinel>(&raw)
@@ -404,7 +478,17 @@ pub struct ActiveSessionGuard {
 impl ActiveSessionGuard {
     /// Marks this launcher process as active in `<data_dir>/crash/active-session.json`.
     pub fn enter(data_dir: PathBuf) -> Self {
-        write_active_session_sentinel(&data_dir, "launcher");
+        {
+            let _lock = SENTINEL_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            SESSION_GUARD_ACTIVE.store(true, Ordering::Release);
+            let sentinel = ActiveSessionSentinel {
+                pid: std::process::id(),
+                started_at: now_iso_utc(),
+                app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                phase: "launcher".to_owned(),
+            };
+            let _ = write_json_atomic(&active_session_path(&data_dir), &sentinel);
+        }
         Self { data_dir }
     }
 }
@@ -412,22 +496,38 @@ impl ActiveSessionGuard {
 impl Drop for ActiveSessionGuard {
     fn drop(&mut self) {
         log_launcher_line("boxon-gui exiting cleanly");
-        remove_active_session_sentinel(&self.data_dir);
+        let _lock = SENTINEL_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        SESSION_GUARD_ACTIVE.store(false, Ordering::Release);
+        let path = active_session_path(&self.data_dir);
+        let owned_by_self = match std::fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str::<ActiveSessionSentinel>(&raw)
+                .map(|s| s.pid == std::process::id())
+                .unwrap_or(true),
+            Err(_) => false,
+        };
+        if owned_by_self {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
-/// Returns `true` if `pid` currently refers to a live OS process (#474).
+/// Returns `true` if `pid` currently refers to a live OS process (#474, #478).
 pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    if pid == std::process::id() {
-        return true;
-    }
     #[cfg(unix)]
     {
-        // SAFETY: `kill(pid, 0)` performs existence/permission check without delivering a signal.
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        // INVARIANT (#478): Reject `pid > i32::MAX` so casting to `libc::pid_t` never wraps
+        // negative (e.g. `kill(-1, 0)` probing all signalable processes).
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if raw_pid <= 0 {
+            return false;
+        }
+        // SAFETY: `kill(raw_pid, 0)` with `raw_pid > 0` checks existence without delivering a signal.
+        let rc = unsafe { libc::kill(raw_pid, 0) };
         if rc == 0 {
             return true;
         }
@@ -542,7 +642,10 @@ where
         let sraw = sentinel_raw?;
         match serde_json::from_str::<ActiveSessionSentinel>(&sraw) {
             Ok(sentinel) => {
-                if pid_alive(sentinel.pid) {
+                // INVARIANT (#478): Startup salvage runs before `ActiveSessionGuard::enter`, so
+                // a sentinel bearing our own PID can only be OS PID reuse from a crashed prior
+                // instance — never a live sibling launcher.
+                if sentinel.pid != std::process::id() && pid_alive(sentinel.pid) {
                     // Another live `boxon-gui` instance owns this sentinel — do not salvage.
                     return None;
                 }
@@ -573,28 +676,68 @@ where
     let extras = telemetry::collect_redaction_tokens(snap);
 
     let launcher_tail =
-        telemetry::read_tail_text(&launcher_log_path(data_dir), MAX_SESSION_LOG_BYTES / 2);
+        telemetry::read_tail_text(&launcher_log_path(data_dir), 24 * 1024);
     let last_session_tail =
         telemetry::read_tail_text(&last_session_log_path(data_dir), MAX_SESSION_LOG_BYTES);
 
+    // INVARIANT (#478): Budget salvaged sections explicitly so a large `last-session.log` never
+    // truncates the leading panic/sentinel `crash_header` or `launcher.log` out of `session_log`.
+    let clean_header_full = telemetry::sanitize_telemetry_text(
+        &crash_header,
+        home.as_deref(),
+        user.as_deref(),
+        &extras,
+    );
+    let header_cap = MAX_SESSION_LOG_BYTES / 2;
+    let clean_header = if clean_header_full.len() > header_cap {
+        let mut end = header_cap;
+        while end > 0 && !clean_header_full.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}\n... [header truncated]", &clean_header_full[..end])
+    } else {
+        clean_header_full
+    };
+
     let mut sections = Vec::new();
-    sections.push(crash_header);
+    let mut used = clean_header.len();
+    sections.push(clean_header);
+
     if let Some(ref llog) = launcher_tail
         && !llog.trim().is_empty()
     {
-        sections.push(format!("=== launcher.log ===\n{}", llog.trim_end()));
+        let clean_llog = telemetry::sanitize_telemetry_text(
+            llog.trim_end(),
+            home.as_deref(),
+            user.as_deref(),
+            &extras,
+        );
+        let llog_budget = (24 * 1024).min(MAX_SESSION_LOG_BYTES.saturating_sub(used + 32));
+        if llog_budget > 0 {
+            let trimmed = telemetry::truncate_tail_bytes(&clean_llog, llog_budget);
+            let block = format!("=== launcher.log ===\n{trimmed}");
+            used = used.saturating_add(block.len() + 2);
+            sections.push(block);
+        }
     }
+
     if let Some(ref slog) = last_session_tail
         && !slog.trim().is_empty()
     {
-        sections.push(format!("=== last-session.log ===\n{}", slog.trim_end()));
+        let clean_slog = telemetry::sanitize_telemetry_text(
+            slog.trim_end(),
+            home.as_deref(),
+            user.as_deref(),
+            &extras,
+        );
+        let slog_budget = MAX_SESSION_LOG_BYTES.saturating_sub(used + 32);
+        if slog_budget > 0 {
+            let trimmed = telemetry::truncate_tail_bytes(&clean_slog, slog_budget);
+            sections.push(format!("=== last-session.log ===\n{trimmed}"));
+        }
     }
 
-    let combined_raw = sections.join("\n\n");
-    let combined_clean = telemetry::truncate_tail_bytes(
-        &telemetry::sanitize_telemetry_text(&combined_raw, home.as_deref(), user.as_deref(), &extras),
-        MAX_SESSION_LOG_BYTES,
-    );
+    let combined_clean = sections.join("\n\n");
 
     let mut report = telemetry::build_report_from_snapshot_in(
         snap,
@@ -829,6 +972,158 @@ mod tests {
         assert!(
             !active_session_path(&data_dir).exists(),
             "sentinel must be removed on clean guard drop"
+        );
+    }
+
+    #[test]
+    fn salvage_preserves_crash_header_and_launcher_log_when_last_session_exceeds_128kib_478() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let live_dir = tmp.path().join("live");
+        std::fs::create_dir_all(logs_dir(&data_dir)).unwrap();
+        std::fs::create_dir_all(&live_dir).unwrap();
+
+        std::fs::write(
+            launcher_log_path(&data_dir),
+            "[2026-12-15T10:00:00Z] launcher important marker\n",
+        )
+        .unwrap();
+        // Write >200 KiB of last-session.log (exceeding MAX_SESSION_LOG_BYTES = 128 KiB).
+        let big_line = format!("[boxon] {}\n", "x".repeat(200));
+        let mut big_session = big_line.repeat(1100);
+        big_session.push_str("[boxon] FINAL_SESSION_CRASH_LINE\n");
+        std::fs::write(last_session_log_path(&data_dir), &big_session).unwrap();
+
+        let crumb = build_panic_breadcrumb(
+            "ui-main",
+            Some("apps/boxon-gui/src/main.rs:42:1"),
+            "UNIQUE_PANIC_HEADER_478",
+            "0: boxon_gui::unique_bt_frame_478",
+            None,
+            None,
+            &[],
+        );
+        write_pending_crash(&data_dir, &crumb).unwrap();
+
+        let snap = test_snapshot(&data_dir);
+        let salvaged =
+            salvage_pending_crash_with(&snap, &data_dir, &live_dir, "stable", |_| false)
+                .expect("panic salvage");
+        let saved =
+            telemetry::load_local_report(&telemetry::reports_dir(&data_dir), &salvaged.report_id)
+                .expect("load salvaged");
+        let sess = saved.logs.session_log.as_deref().unwrap_or("");
+        assert!(sess.contains("UNIQUE_PANIC_HEADER_478"), "crash header dropped!");
+        assert!(sess.contains("unique_bt_frame_478"), "backtrace dropped!");
+        assert!(sess.contains("launcher important marker"), "launcher.log dropped!");
+        assert!(sess.contains("FINAL_SESSION_CRASH_LINE"), "last-session.log tail dropped!");
+        assert!(sess.len() <= MAX_SESSION_LOG_BYTES + 256);
+    }
+
+    #[test]
+    fn bounded_writer_rolls_tail_and_preserves_crash_end_478() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("last-session.log");
+        let mut w = BoundedFileWriter::create(&path, 512).expect("writer");
+        for i in 0..80 {
+            w.write_line(&format!("line-{i:03} padding-payload-0123456789"));
+        }
+        w.write_line("FINAL_FATAL_ABORT_MARKER_478");
+        drop(w);
+        let text = std::fs::read_to_string(&path).expect("read rolled log");
+        assert!(text.len() <= 512, "rolled log exceeded cap: {}", text.len());
+        assert!(
+            text.contains("FINAL_FATAL_ABORT_MARKER_478"),
+            "crash-time tail must survive rolling: {text}"
+        );
+        assert!(
+            !text.contains("line-000"),
+            "oldest lines should have been rolled out"
+        );
+    }
+
+    #[test]
+    fn sentinel_pid_reuse_and_invalid_pid_and_drop_no_resurrect_478() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let live_dir = tmp.path().join("live");
+        std::fs::create_dir_all(&live_dir).unwrap();
+
+        // 1. `is_pid_alive` rejects 0 and > i32::MAX without wrapping to negative pid_t.
+        assert!(!is_pid_alive(0));
+        #[cfg(unix)]
+        assert!(!is_pid_alive(u32::MAX));
+
+        // 2. Stale sentinel bearing std::process::id() (OS PID reuse) MUST still be salvaged.
+        let reused = ActiveSessionSentinel {
+            pid: std::process::id(),
+            started_at: "2026-12-15T00:00:00Z".to_owned(),
+            app_version: "0.16.4".to_owned(),
+            phase: "launch".to_owned(),
+        };
+        write_json_atomic(&active_session_path(&data_dir), &reused).unwrap();
+        let snap = test_snapshot(&data_dir);
+        let salvaged =
+            salvage_pending_crash_with(&snap, &data_dir, &live_dir, "stable", |_| true)
+                .expect("PID-reused sentinel must be salvaged before ActiveSessionGuard::enter");
+        assert!(!salvaged.is_panic);
+        assert!(!active_session_path(&data_dir).exists());
+
+        // 3. After ActiveSessionGuard drops, detached phase updates must not resurrect sentinel.
+        {
+            let _guard = ActiveSessionGuard::enter(data_dir.clone());
+            update_active_session_phase_if_owned(&data_dir, "warm");
+            let raw = std::fs::read_to_string(active_session_path(&data_dir)).unwrap();
+            assert!(raw.contains("\"warm\""));
+        }
+        assert!(!active_session_path(&data_dir).exists());
+        update_active_session_phase_if_owned(&data_dir, "launch");
+        assert!(
+            !active_session_path(&data_dir).exists(),
+            "phase update after clean guard drop must not resurrect active-session.json"
+        );
+    }
+
+    #[test]
+    fn deferred_salvage_redacts_library_child_folder_and_resanitizes_on_load_478() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let live_dir = tmp.path().join("live");
+        let lib_root = tmp.path().join("MyLibrary");
+        let title_dir = lib_root.join("SecretSampleTitleFolder");
+        std::fs::create_dir_all(&title_dir).unwrap();
+        std::fs::create_dir_all(logs_dir(&data_dir)).unwrap();
+        std::fs::create_dir_all(&live_dir).unwrap();
+
+        std::fs::write(
+            last_session_log_path(&data_dir),
+            format!("[boxon] cmd: {}/game.exe\n", title_dir.display()),
+        )
+        .unwrap();
+        let crumb = build_panic_breadcrumb(
+            "main",
+            None,
+            "boom in SecretSampleTitleFolder",
+            "",
+            None,
+            None,
+            &[],
+        );
+        write_pending_crash(&data_dir, &crumb).unwrap();
+
+        // Snapshot with empty `library.entries` (matching `AppCore::new_deferred`).
+        let mut snap = test_snapshot(&data_dir);
+        snap.cfg.library_root = lib_root.display().to_string();
+        let salvaged =
+            salvage_pending_crash_with(&snap, &data_dir, &live_dir, "stable", |_| false)
+                .expect("salvage");
+        let saved =
+            telemetry::load_local_report(&telemetry::reports_dir(&data_dir), &salvaged.report_id)
+                .expect("load salvaged");
+        let sess = saved.logs.session_log.as_deref().unwrap_or("");
+        assert!(
+            !sess.contains("SecretSampleTitleFolder"),
+            "child folder under library_root leaked into salvaged report: {sess}"
         );
     }
 }

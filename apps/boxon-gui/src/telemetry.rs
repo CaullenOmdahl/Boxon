@@ -519,6 +519,21 @@ pub(crate) fn collect_redaction_tokens(snap: &CaptureSnapshot) -> Vec<String> {
     let mut set = BTreeSet::<String>::new();
     insert_path_redaction_variants(&mut set, &snap.cfg.library_root);
     insert_path_redaction_variants(&mut set, &snap.cfg.data_dir);
+    // INVARIANT (#478, Rule #1): During deferred startup salvage (`AppCore::new_deferred`),
+    // `snap.library.entries` is still empty. Scan immediate child folder names under
+    // `cfg.library_root` so title folder names are redacted even before async discovery completes.
+    if snap.library.entries.is_empty() && !snap.cfg.library_root.trim().is_empty() {
+        let root = Path::new(snap.cfg.library_root.trim());
+        if let Ok(rd) = std::fs::read_dir(root) {
+            for ent in rd.flatten().take(256) {
+                if let Ok(name) = ent.file_name().into_string()
+                    && name.trim().len() >= 3
+                {
+                    set.insert(name.trim().to_owned());
+                }
+            }
+        }
+    }
     for entry in &snap.library.entries {
         if entry.display_name.trim().len() >= 3 {
             set.insert(entry.display_name.trim().to_owned());
@@ -566,6 +581,30 @@ pub(crate) fn active_user_name() -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
+/// Re-sanitizes a saved local report against the current snapshot's redaction tokens (e.g.
+/// library title/folder tokens discovered after deferred startup crash salvage) (#478, Rule #1).
+fn resanitize_loaded_report(
+    report: &mut TelemetryReport,
+    home: Option<&str>,
+    user: Option<&str>,
+    extras: &[String],
+) {
+    report.summary = truncate_chars(
+        &sanitize_telemetry_text(&report.summary, home, user, extras),
+        2000,
+    );
+    report.user_notes = truncate_chars(
+        &sanitize_telemetry_text(&report.user_notes, home, user, extras),
+        8000,
+    );
+    if let Some(ref s) = report.logs.session_log {
+        report.logs.session_log = Some(sanitize_telemetry_text(s, home, user, extras));
+    }
+    if let Some(ref v) = report.logs.vk_log {
+        report.logs.vk_log = Some(sanitize_telemetry_text(v, home, user, extras));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_draft_sync(
     snap: &CaptureSnapshot,
@@ -578,9 +617,13 @@ fn build_draft_sync(
     include_session_log: bool,
     local_report_id: Option<&str>,
 ) -> Result<ReportDraftDto, String> {
+    let home = active_user_home();
+    let user = active_user_name();
     let extras = collect_redaction_tokens(snap);
     let mut report = if let Some(id) = local_report_id.map(str::trim).filter(|s| !s.is_empty()) {
-        load_local_report(&reports_dir(data_dir), id)?
+        let mut loaded = load_local_report(&reports_dir(data_dir), id)?;
+        resanitize_loaded_report(&mut loaded, home.as_deref(), user.as_deref(), &extras);
+        loaded
     } else {
         let default_kind = kind_opt
             .map(normalize_kind)
@@ -606,8 +649,6 @@ fn build_draft_sync(
     if let Some(k) = kind_opt {
         report.kind = normalize_kind(k);
     }
-    let home = active_user_home();
-    let user = active_user_name();
     if let Some(s) = summary_opt {
         let clean = sanitize_telemetry_text(s.trim(), home.as_deref(), user.as_deref(), &extras);
         if !clean.is_empty() {
@@ -653,7 +694,9 @@ fn finalize_report_sync(
     let user = active_user_name();
     let extras = collect_redaction_tokens(snap);
     let mut report = if let Some(id) = local_report_id.map(str::trim).filter(|s| !s.is_empty()) {
-        load_local_report(&reports_dir(data_dir), id)?
+        let mut loaded = load_local_report(&reports_dir(data_dir), id)?;
+        resanitize_loaded_report(&mut loaded, home.as_deref(), user.as_deref(), &extras);
+        loaded
     } else {
         build_report_from_snapshot(
             snap,

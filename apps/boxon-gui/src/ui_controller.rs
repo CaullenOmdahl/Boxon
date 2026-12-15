@@ -466,8 +466,11 @@ impl GuiController {
             let mut st = state.borrow_mut();
             st.pending_local_report_id = Some(salvaged.report_id);
             let s = app.global::<AppState>();
+            // INVARIANT (#478): Keep `salvaged.reason` on line 1 (matching `GameFinished`
+            // auto-prompt) so `default_report_summary` preserves the real panic/sentinel reason
+            // in `report.summary` and GitHub issue titles instead of static boilerplate.
             s.set_report_text(SharedString::from(format!(
-                "[Crash] Boxon closed unexpectedly during the previous session.\n{}\n\n\
+                "{}\n\nBoxon closed unexpectedly during the previous session. \
                  Would you like to send the salvaged crash log to help fix this? \
                  Click Send report below, or close this panel to dismiss.\n\n\
                  Optional notes about what happened:",
@@ -4054,6 +4057,9 @@ impl ControllerState {
                             let _ = slint::quit_event_loop();
                         }
                         Err(e) => {
+                            // INVARIANT (#478): Restore the active-session sentinel if relaunch
+                            // fails so the still-running launcher remains protected by crash salvage.
+                            crate::crash::write_active_session_sentinel(&self.core.data_dir(), "launcher");
                             self.show_toast(app, &format!("Could not relaunch: {e}"), None);
                         }
                     }
@@ -6957,6 +6963,16 @@ mod tests {
             s.get_sheet_title().as_str().contains("Crash recovered"),
             "unexpected sheet title: {:?}",
             s.get_sheet_title()
+        );
+        assert!(
+            s.get_report_text()
+                .as_str()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .contains("simulated launcher panic"),
+            "line 1 of report_text must carry salvaged.reason so default_report_summary preserves it: {:?}",
+            s.get_report_text()
         );
         assert!(
             s.get_report_text().as_str().contains("send the salvaged crash log"),
