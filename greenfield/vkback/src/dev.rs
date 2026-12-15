@@ -483,18 +483,30 @@ impl Dev {
 
     pub fn alloc(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags, bda: bool) -> Result<vk::DeviceMemory, String> {
         let ty = self.find_mem(req.memory_type_bits, want).ok_or("no memory type")?;
-        let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         // INVARIANT (#453): Tag dedicated device-local buffers/images (descriptors, RTAS, targets)
         // at priority 0.9 when VK_EXT_memory_priority is active so kernel/TTM keeps them resident
         // ahead of cold streamed texture blocks (0.3).
         let is_pure_vram = want.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
             && !want.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
-        let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(0.9);
+        self.alloc_mem_type(req, ty, bda, is_pure_vram.then_some(0.9))
+    }
+
+    /// Allocates `req.size` bytes on explicit memory type `ty`, optionally enabling device address
+    /// and `VK_EXT_memory_priority` (`#453`, `#503` Phase 5 own-memory GTT target demotion).
+    pub(crate) fn alloc_mem_type(
+        &self,
+        req: vk::MemoryRequirements,
+        ty: u32,
+        bda: bool,
+        priority: Option<f32>,
+    ) -> Result<vk::DeviceMemory, String> {
+        let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(priority.unwrap_or(0.5));
         let mut ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
         if bda {
             ai = ai.push_next(&mut fl);
         }
-        if self.memory_priority && is_pure_vram {
+        if self.memory_priority && priority.is_some() {
             ai = ai.push_next(&mut prio);
         }
         unsafe { self.dev.allocate_memory(&ai, None).map_err(|e| format!("allocate_memory {} B: {e}", req.size)) }
