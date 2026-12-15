@@ -23,6 +23,8 @@ mod crash;
 mod desktop;
 mod gamepad;
 mod gpu;
+mod gpu_bench;
+mod gpu_bench_spv;
 mod keys;
 mod library;
 mod overlay_worker;

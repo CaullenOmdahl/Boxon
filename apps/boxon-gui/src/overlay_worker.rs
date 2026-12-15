@@ -2152,10 +2152,23 @@ mod tests {
     #[test]
     #[ignore = "requires live Vulkan ICD and /tmp/boxon-smoke-gate.lock"]
     fn live_gpu_probe_and_overlay_shm_snapshot() {
-        let probe = crate::gpu::probe_gpu_throughput(None);
+        let mut stages = Vec::new();
+        let probe = crate::gpu::probe_gpu_throughput_with_progress(None, |msg| {
+            stages.push(msg.to_owned());
+        });
+        eprintln!("LIVE BENCHMARK BREAKDOWN: {}", crate::gpu::format_probe_breakdown(&probe));
+        eprintln!("STAGES: {stages:?}");
         assert!(probe.measured, "live Vulkan GPU probe must measure real device throughput");
+        assert!(probe.used_gpu_timestamps, "live Vulkan GPU probe must use GPU timestamps (#483)");
         assert!(probe.compute_gflops > 0.0, "expected positive compute GFLOP/s");
-        assert!(probe.bandwidth_gbps > 0.0, "expected positive bandwidth GB/s");
+        assert!(probe.bandwidth_gbps > 0.0, "expected positive true VRAM bandwidth GB/s");
+        assert!(probe.vram_bench_mb >= 128, "expected LLC-exceeding VRAM working set (#483)");
+        assert!(probe.raster_gpix_s > 0.0, "expected positive raster/texture fillrate GPix/s (#483)");
+        assert!(probe.upload_gbps > 0.0, "expected positive host->GPU upload GB/s (#483)");
+        if probe.rt_supported {
+            assert!(probe.rt_grays_s > 0.0, "expected positive RT BVH traversal GRays/s when RT supported (#483)");
+        }
+        assert!(stages.len() >= 4, "expected per-stage progress updates (#483)");
 
         if let Ok(out_path) = std::env::var("BOXON_LIVE_SHM_OUT")
             && !out_path.trim().is_empty()

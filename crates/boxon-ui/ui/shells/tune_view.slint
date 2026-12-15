@@ -171,7 +171,7 @@ export component TuneView inherits Rectangle {
                     node-id: "autotune.mode";
                     active: root.active;
                     label: "Auto-Tune goal";
-                    consequence: "Plays a short measured session, then suggests settings that hold your target.";
+                    consequence: "Runs a multi-stage headless Vulkan GPU benchmark (compute, VRAM, raster, RT, upload) or a fast hardware quick-check.";
                     kind: SettingKind.selector;
                     value-label: AppState.autotune-index == 0 ? "Smoothness (60 FPS)" : "Visuals (30 FPS)";
                     current-index: AppState.autotune-index;
@@ -187,12 +187,58 @@ export component TuneView inherits Rectangle {
                         spacing: Scale.gap;
                         alignment: start;
                         BoxonButton {
-                            label: AppState.autotune-running ? "Measuring…" : "Run Auto-Tune";
+                            label: AppState.autotune-running ? "Benchmarking…" : "Run Full Benchmark";
                             kind: ButtonKind.primary;
                             disabled: AppState.autotune-running;
                             node-id: "autotune.run";
                             active: root.active;
                             clicked => { AppState.activate("autotune.run"); }
+                        }
+                        BoxonButton {
+                            label: "Hardware Quick-Check";
+                            kind: ButtonKind.quiet;
+                            disabled: AppState.autotune-running;
+                            node-id: "autotune.quick";
+                            active: root.active;
+                            clicked => { AppState.activate("autotune.quick"); }
+                        }
+                    }
+                }
+
+                if AppState.autotune-running && AppState.autotune-progress != "": Rectangle {
+                    preferred-height: prog-box.preferred-height;
+                    background: Surface.well;
+                    prog-box := HorizontalLayout {
+                        padding-left: Scale.u * 4;
+                        padding-right: Scale.u * 4;
+                        padding-top: Scale.u * 2;
+                        padding-bottom: Scale.u * 2;
+                        Text {
+                            text: AppState.autotune-progress;
+                            color: Surface.ink;
+                            font-family: Scale.f-mono;
+                            font-size: Scale.t-caption;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if !AppState.autotune-running && AppState.autotune-summary != "": Rectangle {
+                    preferred-height: sum-box.preferred-height;
+                    background: Surface.well;
+                    sum-box := HorizontalLayout {
+                        padding-left: Scale.u * 4;
+                        padding-right: Scale.u * 4;
+                        padding-top: Scale.u * 2;
+                        padding-bottom: Scale.u * 2;
+                        Text {
+                            text: AppState.autotune-summary;
+                            color: Surface.muted;
+                            font-family: Scale.f-mono;
+                            font-size: Scale.t-caption;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
                         }
                     }
                 }

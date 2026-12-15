@@ -152,6 +152,7 @@ enum PathPickKind {
 
 enum UiMsg {
     Session(SessionEvent),
+    AutoTuneProgress(String),
     AutoTuneDone(Box<Result<(AutoTuneReport, MeasuredGpuProbe, PortablePreset), String>>),
     UpdateChecked {
         result: Result<UpdateCheckDto, String>,
@@ -987,8 +988,14 @@ impl ControllerState {
                 self.core.invalidate_shader_ready_cache();
                 sync.all = true;
             }
+            UiMsg::AutoTuneProgress(msg) => {
+                app.global::<AppState>()
+                    .set_autotune_progress(SharedString::from(msg));
+            }
             UiMsg::AutoTuneDone(res) => {
-                app.global::<AppState>().set_autotune_running(false);
+                let s = app.global::<AppState>();
+                s.set_autotune_running(false);
+                s.set_autotune_progress(SharedString::default());
                 match *res {
                     Ok((report, probe, preset)) => {
                         let fps_note = if report.config.fps_title_native {
@@ -998,19 +1005,22 @@ impl ControllerState {
                         } else {
                             format!("{} FPS", report.config.fps_limit)
                         };
-                        let measured_str = if probe.measured {
+                        let breakdown = gpu::format_probe_breakdown(&probe);
+                        s.set_autotune_summary(SharedString::from(breakdown));
+                        let summary_tag = if probe.measured {
                             format!(
-                                "{:.0} GFLOP/s · {:.0} GB/s measured",
-                                probe.compute_gflops, probe.bandwidth_gbps
+                                "{:.1} TFLOP/s · {:.0} GB/s VRAM measured",
+                                probe.compute_gflops / 1000.0,
+                                probe.bandwidth_gbps
                             )
                         } else {
-                            "capability-estimated".to_owned()
+                            "hardware quick-check heuristic".to_owned()
                         };
                         sync.all = true;
                         self.show_toast(
                             app,
                             &format!(
-                                "Measured Auto-Tune ({measured_str}) saved {}: {:.0}% · {fps_note}.",
+                                "Auto-Tune ({summary_tag}) saved {}: {:.0}% · {fps_note}.",
                                 preset.name,
                                 report.config.render_scale * 100.0
                             ),
@@ -1768,6 +1778,16 @@ impl ControllerState {
             .map(|sug| format!("{} — {}", sug.title, sug.detail))
             .unwrap_or_default();
         s.set_autotune_suggestion(SharedString::from(suggestion_txt));
+
+        let summary_txt = self
+            .core
+            .measured_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(gpu::format_probe_breakdown)
+            .unwrap_or_default();
+        s.set_autotune_summary(SharedString::from(summary_txt));
 
         let sections = self.build_live_tune_sections(&cfg);
         s.set_tune_sections(ModelRc::new(VecModel::from(sections)));
@@ -3934,6 +3954,7 @@ impl ControllerState {
                     TuneGoal::Smoothness60
                 };
                 s.set_autotune_running(true);
+                s.set_autotune_progress(SharedString::from("Starting multi-stage GPU benchmark…"));
                 if self.headless_test_mode {
                     let prof = gpu::probe_system_profile(
                         &self
@@ -3953,10 +3974,26 @@ impl ControllerState {
                 let spawn_res = std::thread::Builder::new()
                     .name("boxon-autotune".to_owned())
                     .spawn(move || {
-                        let res = core.run_measured_auto_tune(goal, None);
+                        let tx_prog = tx.clone();
+                        let res = core.run_measured_auto_tune_with_progress(goal, None, move |msg| {
+                            let _ = tx_prog.send(UiMsg::AutoTuneProgress(msg.to_owned()));
+                        });
                         let _ = tx.send(UiMsg::AutoTuneDone(Box::new(res)));
                     });
                 self.finish_autotune_spawn(app, spawn_res);
+            }
+            "quick" => {
+                let s = app.global::<AppState>();
+                if s.get_autotune_running() {
+                    return;
+                }
+                let goal = if s.get_autotune_index() == 1 {
+                    TuneGoal::Visuals30
+                } else {
+                    TuneGoal::Smoothness60
+                };
+                let res = self.core.run_hardware_quick_check(goal, None);
+                let _ = self.tx.send(UiMsg::AutoTuneDone(Box::new(res)));
             }
             "apply" => {
                 let sug = self
@@ -5044,7 +5081,9 @@ impl ControllerState {
     // surface a toast so Auto-Tune and update actions cannot get stuck in an in-progress state.
     fn finish_autotune_spawn<T>(&mut self, app: &BoxonApp, res: std::io::Result<T>) {
         if let Err(e) = res {
-            app.global::<AppState>().set_autotune_running(false);
+            let s = app.global::<AppState>();
+            s.set_autotune_running(false);
+            s.set_autotune_progress(SharedString::default());
             self.show_toast(app, &format!("Could not start Auto-Tune: {e}"), None);
         }
     }

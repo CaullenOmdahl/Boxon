@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 arboard = "3"
+ash = "=0.38.0"
 boxon-core.workspace = true
 boxon-formats.workspace = true
 boxon-game.workspace = true
