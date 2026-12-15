@@ -334,9 +334,36 @@ impl BenchCtx {
 
             // SAFETY: Vulkan instance/device and referenced child handles are live and satisfy spec preconditions.
             let props = unsafe { instance.get_physical_device_properties(phys) };
-            let name_lower = cstr_from_i8(&props.device_name).to_ascii_lowercase();
+            // SAFETY: Vulkan instance/device and referenced child handles are live and satisfy spec preconditions.
+            let exts = unsafe { instance.enumerate_device_extension_properties(phys) }
+                .unwrap_or_default();
+            let has_ext = |target: &CStr| {
+                exts.iter().any(|e| {
+                    // SAFETY: Vulkan guarantees `extension_name` is a NUL-terminated ASCII C string.
+                    unsafe { CStr::from_ptr(e.extension_name.as_ptr()) }
+                        .to_bytes()
+                        == target.to_bytes()
+                })
+            };
+            // INVARIANT (#500): `cfg.gpu_selector` stores PCI bus IDs (e.g. `0000:0c:00.0`) from
+            // Linux DRM sysfs / dxil-probe alongside optional name substrings. Query
+            // `VK_EXT_pci_bus_info` before ranking so multi-GPU selections match the chosen adapter.
+            let pci_bus = if instance_api >= vk::API_VERSION_1_1
+                && props.api_version >= vk::API_VERSION_1_1
+                && has_ext(ash::ext::pci_bus_info::NAME)
+            {
+                let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pci);
+                // SAFETY: `props2` and `pci` are valid for the duration of the Vulkan 1.1+ call,
+                // and `VK_EXT_pci_bus_info` is advertised by `phys`.
+                unsafe { instance.get_physical_device_properties2(phys, &mut props2) };
+                Some((pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function))
+            } else {
+                None
+            };
+            let device_name = cstr_from_i8(&props.device_name);
             let rank = if let Some(ref sel) = selector_norm {
-                if name_lower == *sel || name_lower.contains(sel.as_str()) {
+                if selector_matches_device(sel, &device_name, pci_bus) {
                     3
                 } else if props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
                     2
@@ -353,17 +380,6 @@ impl BenchCtx {
                 continue;
             }
 
-            // SAFETY: Vulkan instance/device and referenced child handles are live and satisfy spec preconditions.
-            let exts = unsafe { instance.enumerate_device_extension_properties(phys) }
-                .unwrap_or_default();
-            let has_ext = |target: &CStr| {
-                exts.iter().any(|e| {
-                    // SAFETY: Vulkan guarantees `extension_name` is a NUL-terminated ASCII C string.
-                    unsafe { CStr::from_ptr(e.extension_name.as_ptr()) }
-                        .to_bytes()
-                        == target.to_bytes()
-                })
-            };
             let has_accel = has_ext(ash::khr::acceleration_structure::NAME);
             let has_ray_query = has_ext(ash::khr::ray_query::NAME);
             let has_rt_pipe = has_ext(ash::khr::ray_tracing_pipeline::NAME);
@@ -2403,9 +2419,69 @@ pub(crate) fn run_vulkan_benchmark(
     })
 }
 
+/// Returns `true` when a normalized (trimmed, lowercase) `gpu_selector` matches either the
+/// adapter's Vulkan device name or its `VK_EXT_pci_bus_info` address (`dddd:bb:dd.f` or `bb:dd.f`).
+fn selector_matches_device(
+    selector_norm: &str,
+    device_name: &str,
+    pci_bus: Option<(u32, u32, u32, u32)>,
+) -> bool {
+    let sel = selector_norm.trim().to_ascii_lowercase();
+    if sel.is_empty() {
+        return false;
+    }
+    let name_lower = device_name.to_ascii_lowercase();
+    if name_lower == sel || name_lower.contains(sel.as_str()) {
+        return true;
+    }
+    if let Some((domain, bus, device, function)) = pci_bus {
+        let full = format!("{domain:04x}:{bus:02x}:{device:02x}.{function:x}");
+        let short = format!("{bus:02x}:{device:02x}.{function:x}");
+        if sel == full || sel == short {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_selector_matches_pci_bus_id_and_device_name_500() {
+        let pci = Some((0u32, 0x0c, 0x00, 0));
+        assert!(selector_matches_device(
+            "0000:0c:00.0",
+            "AMD Radeon RX 6800 (RADV NAVI21)",
+            pci,
+        ));
+        assert!(selector_matches_device(
+            "0000:0C:00.0",
+            "AMD Radeon RX 6800 (RADV NAVI21)",
+            pci,
+        ));
+        assert!(selector_matches_device(
+            "0c:00.0",
+            "AMD Radeon RX 6800 (RADV NAVI21)",
+            pci,
+        ));
+        assert!(selector_matches_device(
+            "rx 6800",
+            "AMD Radeon RX 6800 (RADV NAVI21)",
+            None,
+        ));
+        assert!(!selector_matches_device(
+            "0000:03:00.0",
+            "AMD Radeon RX 6800 (RADV NAVI21)",
+            pci,
+        ));
+        assert!(!selector_matches_device(
+            "",
+            "AMD Radeon RX 6800 (RADV NAVI21)",
+            pci,
+        ));
+    }
 
     #[test]
     fn vram_bench_working_set_exceeds_llc_on_discrete_gpus_483() {

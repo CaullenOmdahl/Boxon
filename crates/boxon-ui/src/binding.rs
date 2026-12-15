@@ -292,13 +292,18 @@ fn finish<H: NavHost>(shared: &Shared, ui: &H, outcome: &NavOutcome) {
 
 /// Keeps the engine in step with the host: context changes, structural model changes and the
 /// second "resettle" pass that evicts anchors Slint destroyed after the first re-report.
-fn maintain<H: NavHost>(shared: &Shared, ui: &H) {
+///
+/// INVARIANT (#500): `allow_resettle` must be `false` inside synchronous input dispatch
+/// (`dispatch_with_source`). Clearing `engine` nodes via `begin_rebuild()` right before
+/// `engine.handle(input)` leaves the node table empty until Slint's next `draw_if_needed()` pass,
+/// silently dropping the user's navigation input immediately after an overlay open or model refresh.
+fn maintain<H: NavHost>(shared: &Shared, ui: &H, allow_resettle: bool) {
     let (route, sheet) = ui.context();
     let signature = ui.structure_signature();
     let mut rebuilt = false;
     let context_changed = {
         let mut engine = shared.nav.borrow_mut();
-        if shared.resettle.replace(false) {
+        if allow_resettle && shared.resettle.replace(false) {
             engine.begin_rebuild();
             rebuilt = true;
         }
@@ -408,7 +413,7 @@ impl NavBinding {
     }
 
     fn pump_shared<H: NavHost>(shared: &Shared, ui: &H, dt: Duration) -> NavOutcome {
-        maintain(shared, ui);
+        maintain(shared, ui, true);
         let outcome = shared.nav.borrow_mut().tick(dt);
         finish(shared, ui, &outcome);
         outcome
@@ -423,7 +428,7 @@ impl NavBinding {
         let mode = ui.mode();
         mode.set_keyboard_nav(true);
         mode.set_gamepad_nav(gamepad);
-        maintain(shared, ui);
+        maintain(shared, ui, false);
         // INVARIANT (#375): Back / Escape while a `TextField` owns focus exits text editing
         // and restores root `FocusScope` focus rather than immediately closing the enclosing sheet.
         if input == NavInput::Back && !ui.focus().get_editing_field().is_empty() {

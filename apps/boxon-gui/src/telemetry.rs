@@ -644,9 +644,15 @@ fn build_draft_sync(
             &extras,
         )
     };
+    let loaded_from_local = local_report_id.map(str::trim).is_some_and(|s| !s.is_empty());
     // INVARIANT (#339, Rule #1): New drafts always start with `screenshot_png_b64 = None`.
     report.screenshot_png_b64 = None;
-    if let Some(k) = kind_opt {
+    // INVARIANT (#500): When drafting from a locally saved report (e.g. a startup-salvaged crash
+    // with `kind = "crash"`), a fallback `"manual"` kind from untagged notes must not downgrade
+    // the persisted `report.kind` to `"bug"`.
+    if let Some(k) = kind_opt
+        && !(loaded_from_local && k.trim().eq_ignore_ascii_case("manual"))
+    {
         report.kind = normalize_kind(k);
     }
     if let Some(s) = summary_opt {
@@ -710,8 +716,13 @@ fn finalize_report_sync(
             &extras,
         )
     };
+    let loaded_from_local = local_report_id.map(str::trim).is_some_and(|s| !s.is_empty());
     report.screenshot_png_b64 = None;
-    report.kind = normalize_kind(kind);
+    // INVARIANT (#500): Preserve the persisted `kind` of a loaded local report (e.g. `"crash"`)
+    // when the caller only inferred the default `"manual"` kind.
+    if !(loaded_from_local && kind.trim().eq_ignore_ascii_case("manual")) {
+        report.kind = normalize_kind(kind);
+    }
     let clean_summary = sanitize_telemetry_text(summary.trim(), home.as_deref(), user.as_deref(), &extras);
     if !clean_summary.is_empty() {
         report.summary = truncate_chars(&clean_summary, 2000);
@@ -2352,5 +2363,84 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
             &[],
         );
         assert!(!mixed.to_ascii_lowercase().contains("alicedev"), "mixed={mixed}");
+    }
+
+    #[test]
+    fn local_crash_report_preserves_crash_kind_on_manual_draft_and_finalize_500() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let snap = CaptureSnapshot {
+            cfg: GlobalConfig::default(),
+            library: DiscoveryReport::default(),
+            hw: HardwareReport {
+                gpus: Vec::new(),
+                selected_gpu: None,
+                checks: Vec::new(),
+                hdr10: None,
+            },
+            launch_status: LaunchStatus::Idle,
+            session_logs: Vec::new(),
+            connected_controllers: Vec::new(),
+        };
+        let mut saved = build_report_from_snapshot(
+            &snap,
+            "stable",
+            "crash",
+            "Previous launcher panic",
+            "panic at boxon_gui::main",
+            false,
+            false,
+            false,
+            &[],
+        );
+        saved.kind = "crash".to_owned();
+        let report_id = saved.local_id.clone();
+        save_local_report(&data_dir, &saved).unwrap();
+
+        let draft = build_report_draft(
+            &snap,
+            &data_dir,
+            "stable",
+            Some("manual"),
+            Some("User edited notes without tag"),
+            Some("Happened right after launch"),
+            true,
+            true,
+            Some(&report_id),
+        )
+        .unwrap();
+        assert_eq!(draft.report.kind, "crash");
+        assert!(draft.pretty_json.contains("\"kind\": \"crash\""));
+        assert!(draft.github_issue_url.contains("crash"));
+
+        let finalized = finalize_report_sync(
+            &snap,
+            &data_dir,
+            "stable",
+            "manual",
+            "User edited notes without tag",
+            "Happened right after launch",
+            true,
+            true,
+            Some(&report_id),
+        )
+        .unwrap();
+        assert_eq!(finalized.kind, "crash");
+
+        // Explicit non-manual tag still overrides when requested.
+        let overridden = finalize_report_sync(
+            &snap,
+            &data_dir,
+            "stable",
+            "perf",
+            "Perf note",
+            "[Perf] actually a stutter",
+            true,
+            true,
+            Some(&report_id),
+        )
+        .unwrap();
+        assert_eq!(overridden.kind, "perf");
     }
 }
