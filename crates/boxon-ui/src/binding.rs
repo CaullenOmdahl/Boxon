@@ -128,6 +128,11 @@ impl NavHost for BoxonApp {
             // presence so hiding the banner after background hardware refresh rebuilds NavEngine.
             .wrapping_add(u64::from(s.get_preflight_visible()) << 7)
             .wrapping_add(u64::from(!s.get_preflight_copy_label().is_empty()) << 8)
+            // INVARIANT (#373): include managed runtime banner visibility/installing/missing bits
+            // so switching between Install/Cancel or hiding the banner rebuilds NavEngine.
+            .wrapping_add(u64::from(s.get_runtime_visible()) << 9)
+            .wrapping_add(u64::from(s.get_runtime_installing()) << 10)
+            .wrapping_add(u64::from(s.get_runtime_missing()) << 11)
     }
     fn publish_hints(&self, hints: Vec<ActionHint>) {
         self.global::<AppState>()

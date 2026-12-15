@@ -29,6 +29,17 @@ export global AppState {
     in property <string> preflight-detail;
     in property <string> preflight-copy-label;
 
+    // Managed Linux Wine/Proton runtime banner (Library, #373): shown when no Wine/Proton runner
+    // is discovered on Linux (blocking Play with a 1-click install CTA) or while installing.
+    in property <bool> runtime-visible: false;
+    in property <bool> runtime-missing: false;
+    in property <bool> runtime-installing: false;
+    in property <float> runtime-progress: 0.0;
+    in property <string> runtime-tag: "RUNTIME";
+    in property <string> runtime-title;
+    in property <string> runtime-detail;
+    in property <string> runtime-action-label: "Install Recommended Runtime";
+
     // Library hero plate
     in property <string> hero-title;
     in property <string> hero-preset;

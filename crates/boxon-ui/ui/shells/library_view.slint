@@ -16,6 +16,7 @@ import { UiRoute, SheetKind, ShaderState, LibraryTitle } from "../model/types.sl
 import { AppState } from "../model/state.slint";
 import { Scroller } from "scroller.slint";
 import { PreflightBanner } from "preflight_banner.slint";
+import { RuntimeBanner } from "runtime_banner.slint";
 import { UpdateBanner } from "update_banner.slint";
 
 component TitleTile inherits Rectangle {
@@ -157,6 +158,10 @@ export component LibraryView inherits Rectangle {
             spacing: Scale.u * 4;
 
             if AppState.preflight-visible: PreflightBanner {
+                active: root.active;
+            }
+
+            if AppState.runtime-visible: RuntimeBanner {
                 active: root.active;
             }
 
@@ -315,17 +320,21 @@ export component LibraryView inherits Rectangle {
                             padding-top: Scale.u * 4;
 
                             BoxonButton {
-                                label: AppState.hero-shader == ShaderState.needed ? "Prepare shaders"
-                                    : (AppState.hero-shader == ShaderState.preparing ? "Skip to launch" : "Continue");
+                                label: AppState.runtime-missing
+                                    ? (AppState.runtime-installing ? "Installing runtime..." : "Install Recommended Runtime")
+                                    : (AppState.hero-shader == ShaderState.needed ? "Prepare shaders"
+                                        : (AppState.hero-shader == ShaderState.preparing ? "Skip to launch" : "Continue"));
                                 kind: ButtonKind.primary;
+                                disabled: AppState.runtime-missing && AppState.runtime-installing;
                                 node-id: "library.primary";
                                 active: root.active;
                                 clicked => {
-                                    AppState.activate(AppState.hero-shader == ShaderState.needed ? "library.prepare"
-                                        : (AppState.hero-shader == ShaderState.preparing ? "library.skip" : "library.continue"));
+                                    AppState.activate(AppState.runtime-missing ? "runtime.install"
+                                        : (AppState.hero-shader == ShaderState.needed ? "library.prepare"
+                                            : (AppState.hero-shader == ShaderState.preparing ? "library.skip" : "library.continue")));
                                 }
                             }
-                            if AppState.hero-shader == ShaderState.needed: BoxonButton {
+                            if !AppState.runtime-missing && AppState.hero-shader == ShaderState.needed: BoxonButton {
                                 label: "Continue";
                                 node-id: "library.continue";
                                 active: root.active;

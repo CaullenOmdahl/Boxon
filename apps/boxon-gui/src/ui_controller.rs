@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use boxon_core::controller::remap::{PlayerLeds, UNBOUND};
@@ -55,6 +56,9 @@ use crate::overlay_worker::{
 };
 use crate::presets::{self, PortablePreset, PresetImportPreview, PresetOrigin};
 use crate::runner::{LaunchStatus, ensure_live_log_dir, live_log_dir};
+use crate::runtime_installer::{
+    ManagedRuntimeStatus, RuntimeInstallPhase, RuntimeInstallProgress,
+};
 use crate::saves::{self, IncomingSavePlan};
 use crate::telemetry;
 use crate::updater::{
@@ -155,6 +159,10 @@ enum UiMsg {
     },
     UpdateProgress(UpdateProgressEvent),
     UpdateInstalled(Result<InstallUpdateResult, String>),
+    /// Streaming download/extraction progress for the managed Linux runtime installer (#373).
+    RuntimeInstallProgress(RuntimeInstallProgress),
+    /// Completion result for the managed Linux runtime installer (#373).
+    RuntimeInstalled(Result<(String, PathBuf), String>),
     /// Background hardware probe completed (#376).
     HardwareRefreshed {
         generation: u64,
@@ -222,6 +230,7 @@ struct PendingSync {
     system: bool,
     updates_banner: bool,
     preflight_banner: bool,
+    runtime_banner: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -320,6 +329,7 @@ struct ControllerState {
     report_sending: bool,
     picker_busy: bool,
     preflight_dismissed_ids: std::collections::HashSet<String>,
+    runtime_progress: Option<RuntimeInstallProgress>,
     // INVARIANT (#384): Keep a single `arboard::Clipboard` alive for the controller's lifetime so
     // X11/Wayland clipboard selection ownership persists after copying without a clipboard manager.
     clipboard: Option<arboard::Clipboard>,
@@ -426,6 +436,7 @@ impl GuiController {
             report_sending: false,
             picker_busy: false,
             preflight_dismissed_ids: std::collections::HashSet::new(),
+            runtime_progress: None,
             clipboard: None,
             cover_cache: RefCell::new(std::collections::HashMap::new()),
             #[cfg(test)]
@@ -851,6 +862,10 @@ impl ControllerState {
                 self.sync_preflight_banner(&app);
                 self.binding.invalidate();
             }
+            if sync.runtime_banner {
+                self.sync_runtime_banner(&app);
+                self.binding.invalidate();
+            }
         }
     }
 
@@ -1054,11 +1069,36 @@ impl ControllerState {
                     }
                 }
             }
+            UiMsg::RuntimeInstallProgress(ev) => {
+                self.runtime_progress = Some(ev);
+                sync.runtime_banner = true;
+                sync.system = true;
+            }
+            UiMsg::RuntimeInstalled(res) => {
+                self.runtime_progress = None;
+                sync.runtime_banner = true;
+                sync.preflight_banner = true;
+                sync.system = true;
+                sync.tune = true;
+                match res {
+                    Ok((tag, _proton)) => {
+                        self.show_toast(
+                            app,
+                            &format!("Boxon runtime {tag} installed and ready."),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        self.show_toast(app, &format!("Runtime install: {e}"), None);
+                    }
+                }
+            }
             UiMsg::HardwareRefreshed { generation } => {
                 if generation == self.hw_refresh_gen {
                     sync.system = true;
                     sync.tune = true;
                     sync.preflight_banner = true;
+                    sync.runtime_banner = true;
                 }
             }
             UiMsg::LibraryRescanned { result, silent } => {
@@ -1316,6 +1356,7 @@ impl ControllerState {
         self.sync_mode(app);
         self.sync_library(app);
         self.sync_preflight_banner(app);
+        self.sync_runtime_banner(app);
         self.sync_updates_banner(app);
         self.sync_tune(app);
         self.sync_system(app);
@@ -1582,6 +1623,51 @@ impl ControllerState {
         } else {
             s.set_preflight_visible(false);
             s.set_preflight_copy_label(SharedString::default());
+        }
+    }
+
+    fn sync_runtime_banner(&self, app: &BoxonApp) {
+        let status = self
+            .core
+            .runtime_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let installing = self.core.runtime_installing.load(Ordering::Acquire)
+            || self
+                .runtime_progress
+                .as_ref()
+                .is_some_and(|p| p.phase != RuntimeInstallPhase::Complete);
+        let s = app.global::<AppState>();
+        let missing = matches!(status, ManagedRuntimeStatus::Missing);
+        s.set_runtime_missing(missing);
+        s.set_runtime_installing(installing);
+
+        if installing {
+            let (frac, detail) = match self.runtime_progress.as_ref() {
+                Some(p) => (p.fraction.clamp(0.0, 1.0), p.message.as_str()),
+                None => (0.02, "Preparing Boxon runtime download..."),
+            };
+            s.set_runtime_visible(true);
+            s.set_runtime_tag(SharedString::from("RUNTIME"));
+            s.set_runtime_title(SharedString::from("Installing recommended Boxon runtime"));
+            s.set_runtime_detail(SharedString::from(detail));
+            s.set_runtime_progress(frac);
+            s.set_runtime_action_label(SharedString::from("Install Recommended Runtime"));
+        } else if missing {
+            s.set_runtime_visible(true);
+            s.set_runtime_tag(SharedString::from("RUNTIME REQUIRED"));
+            s.set_runtime_title(SharedString::from(
+                "No Wine or Proton runtime found on this Linux system",
+            ));
+            s.set_runtime_detail(SharedString::from(
+                "Install the recommended Boxon Proton runtime in one click to launch titles.",
+            ));
+            s.set_runtime_progress(0.0);
+            s.set_runtime_action_label(SharedString::from("Install Recommended Runtime"));
+        } else {
+            s.set_runtime_visible(false);
+            s.set_runtime_progress(0.0);
         }
     }
 
@@ -2053,7 +2139,78 @@ impl ControllerState {
                         }
                     }
                     "support.vulkan" => apply_hw_check(item, &hw.checks, "graphics"),
-                    "support.wine" => apply_hw_check(item, &hw.checks, "runtime"),
+                    "support.wine" => {
+                        apply_hw_check(item, &hw.checks, "runtime");
+                        let rt_status = self
+                            .core
+                            .runtime_status
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let ManagedRuntimeStatus::ManagedBoxon { version, .. } = rt_status {
+                            item.value_label = SharedString::from(match version {
+                                Some(v) => format!("Boxon Runtime ({v})"),
+                                None => "Boxon Runtime".to_owned(),
+                            });
+                            item.tone = StatusTone::Ok;
+                        }
+                    }
+                    "support.runtime-install" => {
+                        let rt_status = self
+                            .core
+                            .runtime_status
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let installing = self.core.runtime_installing.load(Ordering::Acquire)
+                            || self.runtime_progress.is_some();
+                        if installing {
+                            item.action_label = SharedString::from("Cancel");
+                            if let Some(ref p) = self.runtime_progress {
+                                item.consequence = SharedString::from(p.message.as_str());
+                            }
+                        } else {
+                            match rt_status {
+                                ManagedRuntimeStatus::NotApplicable => {
+                                    item.disabled = true;
+                                    item.disabled_reason = SharedString::from(
+                                        "Native Windows runs titles directly without Wine or Proton.",
+                                    );
+                                    item.action_label = SharedString::from("Not needed");
+                                }
+                                ManagedRuntimeStatus::Missing => {
+                                    item.action_label =
+                                        SharedString::from("Install Recommended Runtime");
+                                    item.consequence = SharedString::from(
+                                        "No Wine or Proton runner found. Downloads and installs ~/.local/share/boxon-proton/proton-custom/.",
+                                    );
+                                }
+                                ManagedRuntimeStatus::StockOrUnpatched { runner_path } => {
+                                    item.action_label = SharedString::from(
+                                        "Upgrade to Recommended Boxon Runtime",
+                                    );
+                                    item.consequence = SharedString::from(format!(
+                                        "Currently using {}. Upgrade to Boxon's patched Proton runtime without blocking Play.",
+                                        runner_path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("stock runner")
+                                    ));
+                                }
+                                ManagedRuntimeStatus::ManagedBoxon { version, .. } => {
+                                    item.action_label = SharedString::from("Reinstall");
+                                    item.consequence = SharedString::from(match version {
+                                        Some(v) => {
+                                            format!("Managed Boxon Proton runtime ({v}) is active.")
+                                        }
+                                        None => {
+                                            "Managed Boxon Proton runtime is active.".to_owned()
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
                     "support.gamepad" => {
                         if let Some(p) = self.gamepad.connected_pads().first() {
                             let bus_tag = match p.wireless {
@@ -3425,6 +3582,11 @@ impl ControllerState {
             return;
         }
 
+        if let Some(rest) = id.strip_prefix("runtime.") {
+            self.handle_runtime_banner_activate(&app, rest);
+            return;
+        }
+
         if id.starts_with("saves.") || id.starts_with("import.") {
             self.handle_saves_or_import_activate(&app, id);
             return;
@@ -4355,6 +4517,16 @@ impl ControllerState {
                 s.set_report_text(SharedString::from(next));
                 self.open_sheet(app, SheetKind::ReportProblem);
             }
+            "support.runtime-install" => {
+                if self.core.runtime_installing.load(Ordering::Acquire)
+                    || self.runtime_progress.is_some()
+                {
+                    self.core.cancel_runtime_install();
+                    self.show_toast(app, "Cancelling runtime installation...", None);
+                } else {
+                    self.spawn_runtime_install(app);
+                }
+            }
             "updates.whats-new" => self.open_sheet(app, SheetKind::WhatsNew),
             "updates.check-now" => {
                 let installed_restart = self
@@ -4853,6 +5025,51 @@ impl ControllerState {
                 let _ = tx.send(UiMsg::UpdateInstalled(result));
             });
         self.finish_update_install_spawn(app, spawn_res);
+    }
+
+    fn handle_runtime_banner_activate(&mut self, app: &BoxonApp, action: &str) {
+        match action {
+            "install" => self.spawn_runtime_install(app),
+            "cancel" => {
+                self.core.cancel_runtime_install();
+                self.show_toast(app, "Cancelling runtime installation...", None);
+            }
+            _ => {}
+        }
+    }
+
+    fn spawn_runtime_install(&mut self, app: &BoxonApp) {
+        if self.headless_test_mode {
+            self.show_toast(app, "Runtime install skipped in headless test mode.", None);
+            return;
+        }
+        let core = Arc::clone(&self.core);
+        let tx = self.tx.clone();
+        self.runtime_progress = Some(RuntimeInstallProgress {
+            phase: RuntimeInstallPhase::Checking,
+            fraction: 0.02,
+            message: "Checking latest Boxon runtime release...".to_owned(),
+        });
+        self.sync_runtime_banner(app);
+        self.sync_system(app);
+        let spawn_res = std::thread::Builder::new()
+            .name("boxon-runtime-install".to_owned())
+            .spawn(move || {
+                let progress_tx = tx.clone();
+                let result = core.install_managed_runtime_sync(move |ev| {
+                    let _ = progress_tx.send(UiMsg::RuntimeInstallProgress(ev));
+                });
+                let _ = tx.send(UiMsg::RuntimeInstalled(result));
+            });
+        match spawn_res {
+            Ok(_) => self.show_toast(app, "Downloading verified Boxon runtime...", None),
+            Err(e) => {
+                self.runtime_progress = None;
+                self.sync_runtime_banner(app);
+                self.sync_system(app);
+                self.show_toast(app, &format!("Could not start runtime install: {e}"), None);
+            }
+        }
     }
 }
 
@@ -6457,5 +6674,72 @@ mod tests {
             "preset.measured-auto.delete",
             "measured preset Y-action must focus its delete HoldButton (#445)"
         );
+    }
+
+    #[test]
+    fn runtime_banner_and_system_upgrade_action_reflect_runtime_status_373() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().expect("BoxonApp");
+        let ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+        let s = app.global::<AppState>();
+
+        // 1. Missing Linux runtime -> prominent blocking banner + Install Recommended Runtime CTA.
+        *core.runtime_status.lock().unwrap() = ManagedRuntimeStatus::Missing;
+        ctrl.inner.borrow().sync_runtime_banner(&app);
+        ctrl.inner.borrow().sync_system(&app);
+        assert!(s.get_runtime_visible());
+        assert!(s.get_runtime_missing());
+        assert!(!s.get_runtime_installing());
+        assert_eq!(
+            s.get_runtime_action_label().as_str(),
+            "Install Recommended Runtime"
+        );
+
+        // 2. Stock Wine / unpatched Proton -> non-blocking (banner hidden), Settings offers upgrade.
+        *core.runtime_status.lock().unwrap() = ManagedRuntimeStatus::StockOrUnpatched {
+            runner_path: PathBuf::from("/usr/bin/wine64"),
+        };
+        ctrl.inner.borrow().sync_runtime_banner(&app);
+        ctrl.inner.borrow().sync_system(&app);
+        assert!(!s.get_runtime_visible());
+        assert!(!s.get_runtime_missing());
+        let sys_secs = s.get_system_sections();
+        let install_btn = (0..sys_secs.row_count())
+            .filter_map(|i| sys_secs.row_data(i))
+            .flat_map(|sec| {
+                (0..sec.items.row_count())
+                    .filter_map(move |j| sec.items.row_data(j))
+            })
+            .find(|item| item.id.as_str() == "support.runtime-install")
+            .expect("support.runtime-install button must exist");
+        assert_eq!(
+            install_btn.action_label.as_str(),
+            "Upgrade to Recommended Boxon Runtime"
+        );
+
+        // 3. Streaming install progress shows banner + progress bar even when upgrading from stock.
+        ctrl.inner.borrow_mut().runtime_progress = Some(RuntimeInstallProgress {
+            phase: RuntimeInstallPhase::Downloading,
+            fraction: 0.42,
+            message: "Downloading Boxon runtime v0.1.0-r24 (240 / 561 MB)...".to_owned(),
+        });
+        ctrl.inner.borrow().sync_runtime_banner(&app);
+        assert!(s.get_runtime_visible());
+        assert!(s.get_runtime_installing());
+        assert!((s.get_runtime_progress() - 0.42).abs() < 0.01);
+
+        // 4. Managed Boxon runtime active -> banner hidden, Settings displays active version.
+        ctrl.inner.borrow_mut().runtime_progress = None;
+        *core.runtime_status.lock().unwrap() = ManagedRuntimeStatus::ManagedBoxon {
+            runner_path: PathBuf::from("/home/u/.local/share/boxon-proton/proton-custom/proton"),
+            version: Some("v0.1.0-r24".to_owned()),
+        };
+        ctrl.inner.borrow().sync_runtime_banner(&app);
+        ctrl.inner.borrow().sync_system(&app);
+        assert!(!s.get_runtime_visible());
+        assert!(!s.get_runtime_missing());
     }
 }

@@ -416,6 +416,16 @@ fn find_env_proton(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
 fn find_boxon_proton(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
     let home = PathBuf::from(home);
+    find_boxon_proton_from(&home, searched)
+}
+
+/// Searches `<home>/.local/share/boxon-proton/` for Boxon's managed Proton entrypoint (`#373`).
+///
+/// INVARIANT (#373): Both [`RuntimeProbe::find_runtime_for_mode`] and
+/// [`crate::runtime_installer`] resolve the managed runtime through this exact path order so an
+/// atomic install into `~/.local/share/boxon-proton/proton-custom/` is discovered immediately on
+/// the next probe without restarting `boxon-gui`.
+pub(crate) fn find_boxon_proton_from(home: &Path, searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
     let roots = [home.join(".local/share/boxon-proton")];
     for dir in &roots {
         for rel in ["proton-custom/proton", "proton-patched/proton"] {
@@ -427,6 +437,22 @@ fn find_boxon_proton(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
         }
     }
     find_proton_under_roots(&roots, searched)
+}
+
+/// Discovers the active Unix Wine/Proton runner without requiring `boxon-release.exe` to exist
+/// (`#373`), mirroring the exact precedence of [`RuntimeProbe::find_runtime_for_mode`].
+pub(crate) fn discover_wine_runner_only(override_wine: Option<&Path>) -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
+    if let Some(explicit_w) = override_wine.filter(|p| !p.as_os_str().is_empty()) {
+        return explicit_w.is_file().then(|| explicit_w.to_path_buf());
+    }
+    let mut searched = Vec::new();
+    find_env_proton(&mut searched)
+        .or_else(|| find_boxon_proton(&mut searched))
+        .or_else(|| find_steam_proton(&mut searched))
+        .or_else(|| find_in_path(&["proton", "wine64", "wine"], &mut searched))
 }
 
 fn find_umem_so(boxon_bin: &Path) -> Option<PathBuf> {
