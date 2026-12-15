@@ -776,7 +776,19 @@ pub(in crate::emit) fn meeting_mode() -> u32 {
 /// barrier as before. What that cannot order is a write and a read inside one region (blocks
 /// joined without an all-lane block between them): refused.
 /// shortcut: two writes in one region are taken not to hit the same dword from both halves.
-pub(in crate::emit) fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option<Vec<(bool, bool)>> {
+/// For a console wave64 program split into host waves of 32 with LDS in lane branches: whether
+/// the host waves can meet around those branches (at their edges, where every lane runs) without
+/// needing barriers inside them. Returns, per IR block, `(meet_at_start, meet_before_exit)`
+/// when every connected lane-branch region either only reads LDS, only writes LDS, or only
+/// raises flags ([`lds_flags::only_raises_flags`]). When `relaxed` is `true` (last-resort
+/// `LOCAL_ANY` fallback on `host_max_wave() == 32`), skips the read+write rejection so boundary
+/// barriers are still emitted and `[WaveSize(64)]` is never leaked onto a 32-lane host.
+pub(in crate::emit) fn lds_meetings(
+    p: &crate::ir::Program,
+    st: &Structured,
+    all: &[bool],
+    relaxed: bool,
+) -> Option<Vec<(bool, bool)>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
         match st.exits[b] {
@@ -824,13 +836,17 @@ pub(in crate::emit) fn lds_meetings(p: &crate::ir::Program, st: &Structured, all
     }
     // A region that reads and writes LDS is still taken when it only raises flags
     // ([`lds_flags::only_raises_flags`]): a read that misses the other host wave's write
-    // changes nothing the region leaves behind.
-    let unflagged = (0..n).filter(|&r| reads[r] && writes[r]).any(|r| {
-        let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
-        !lds_flags::only_raises_flags(p, st, &blocks)
-    });
-    if unflagged {
-        return None;
+    // changes nothing the region leaves behind. In the last-resort `relaxed` (`LOCAL_ANY`)
+    // pass on 32-lane hosts, still emit the deadlock-free boundary barriers rather than
+    // leaving `[WaveSize(64)]` unlowered.
+    if !relaxed {
+        let unflagged = (0..n).filter(|&r| reads[r] && writes[r]).any(|r| {
+            let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
+            !lds_flags::only_raises_flags(p, st, &blocks)
+        });
+        if unflagged {
+            return None;
+        }
     }
     let mut meet = vec![(false, false); n];
     for b in 0..n {

@@ -674,6 +674,14 @@ impl<'a> Lower<'a> {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
+                    // INVARIANT (#497): In exact passes (`!LOCAL_ANY`), `lds_meetings` rejects
+                    // lane-branch regions that both read and write LDS (recording `need(b)` so
+                    // `without_early_outs` / `without_skips` / `widen` can produce an exact
+                    // Wave32 lowering). In the last-resort `LOCAL_ANY` pass on 32-lane hosts,
+                    // `relaxed = true` still emits deadlock-free boundary barriers (`lds_meet`)
+                    // and lowers to `wave = 32` so `[WaveSize(64)]` is never emitted when
+                    // `host_max_wave() == 32`.
+                    let relaxed = LOCAL_ANY.get();
                     if let Some(all) = all_lane_blocks(x.st) {
                         let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
                             blk.insts.iter().all(|inst| {
@@ -681,7 +689,7 @@ impl<'a> Lower<'a> {
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
-                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all) {
+                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all, relaxed) {
                             lds_meet = Some((all.clone(), meet));
                             lds_ok = true;
                         }
@@ -712,6 +720,10 @@ impl<'a> Lower<'a> {
                                 s.lds_dwords += exchange_banks * stride;
                             }
                         }
+                    } else if relaxed {
+                        // Last-resort Wave32 fallback when an indirect exit prevents
+                        // `all_lane_blocks`: never emit `[WaveSize(64)]` on a 32-lane host.
+                        wave = 32;
                     }
                 }
                 // `BOXON_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
@@ -743,7 +755,7 @@ impl<'a> Lower<'a> {
                         why.push("LDS in a group over 32");
                         match all_lane_blocks(x.st) {
                             None => why.push("an indirect exit"),
-                            Some(all) if lds_meetings(p, x.st, &all).is_none() => {
+                            Some(all) if lds_meetings(p, x.st, &all, false).is_none() => {
                                 why.push("an LDS read and write in one lane-branch region")
                             }
                             Some(_) => {}
@@ -974,6 +986,13 @@ impl<'a> Lower<'a> {
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
+            // INVARIANT (#497): Non-CS stages never set `s.wave_size` (never emit
+            // `[WaveSize(64)]`). `PS`/`VS` use `MaskData::Host` (host-width ballots,
+            // `waveGetLaneIndex()`, computed host lanes for `v_readlane_b32`, and reject
+            // constant-lane `v_readlane`/`v_writelane`). `MS` uses `MaskData::None` with
+            // `lane_index() = flattenedThreadIdInGroup & (wave - 1)` for `v_mbcnt`,
+            // wave-size-independent `Min`/`Max` reductions, quad-local `ds_swizzle`, and
+            // explicit `s_barrier` ordering for LDS.
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,

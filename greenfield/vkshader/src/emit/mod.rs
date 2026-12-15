@@ -1196,7 +1196,11 @@ fn emit_program(
     });
     let why = crate::env_var_os("BOXON_WAVE_WHY").is_some();
     match again {
-        Ok((shader, Some(w))) if w <= *wave => {
+        // INVARIANT (#497): Only accept the `host_wide` loop retry when it does not still
+        // require 64-lane waves (`w < 64`). When `first` returned `Some(64)` with `needs`
+        // recorded for `widen()`, accepting another `Some(64)` result and clearing `needs`
+        // prevents `widen()` from widening the lane branches around LDS accesses.
+        Ok((shader, Some(w))) if w <= *wave && w < 64 => {
             if why {
                 eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
             }
@@ -3522,5 +3526,339 @@ mod barycentric_tests {
                 );
             }
         }
+    }
+
+    fn psv_wave_size(dxil: &[u8]) -> (u32, u32) {
+        let c = Container::parse(dxil).unwrap();
+        let psv = c.part(FourCC::PSV0).unwrap().data;
+        let min = u32::from_le_bytes(psv[20..24].try_into().unwrap());
+        let max = u32::from_le_bytes(psv[24..28].try_into().unwrap());
+        (min, max)
+    }
+
+    fn validate_with_dxil_probe_and_spirv_val(tag: &str, dxil: &[u8]) {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let probe = std::path::PathBuf::from(home).join(".cache/boxon-vulkan/bin/dxil-probe");
+        if !probe.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("boxon-w32-test-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let in_dxil = dir.join("shader.dxil");
+        let out_spv = dir.join("shader.spv");
+        std::fs::write(&in_dxil, dxil).unwrap();
+        let out = std::process::Command::new(&probe)
+            .arg(&in_dxil)
+            .arg(&out_spv)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{tag}: dxil-probe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if let Ok(val) = std::process::Command::new("spirv-val")
+            .arg("--target-env")
+            .arg("vulkan1.3")
+            .arg(&out_spv)
+            .output()
+        {
+            assert!(
+                val.status.success(),
+                "{tag}: spirv-val failed: {}",
+                String::from_utf8_lossy(&val.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn with_host_wave_and_rdna<R>(lanes: u32, rdna: u32, f: impl FnOnce() -> R) -> R {
+        let prev_w = lower::TEST_HOST_WAVE.replace(Some(lanes));
+        let prev_r = lower::TEST_RDNA.replace(Some(rdna));
+        let out = f();
+        lower::TEST_HOST_WAVE.set(prev_w);
+        lower::TEST_RDNA.set(prev_r);
+        out
+    }
+
+    #[test]
+    fn wave32_cs_lds_read_write_in_lane_branch_never_emits_wavesize_64() {
+        use crate::native::{ComputeIo, StageIo};
+        // Native Wave64 CS with group=128, LDS read+write in a lane-branch region, and v_mbcnt.
+        // Under host_max_wave=32, relaxed lds_meetings under LOCAL_ANY must lower to WaveSize(32)
+        // (never leak WaveSize(64)). Under host_max_wave=64, it must keep WaveSize(64) unchanged.
+        let words = [
+            0xD765_0001u32,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0x3404_0282, // v_lshlrev_b32 v2, 2, v1
+            0x7D88_0290, // v_cmp_gt_u32 vcc, 16, v1
+            0xBE94_246A, // s_and_saveexec_b64 s[20:21], vcc
+            0xBF88_0004, // s_cbranch_execz +4 -> end
+            0xD834_0000,
+            0x0000_0102, // ds_write_b32 v2, v1
+            0xD8D8_0000,
+            0x0300_0002, // ds_read_b32 v3, v2
+            // end:
+            0x88FE_147E, // s_or_b64 exec, exec, s[20:21]
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15, // 1 LDS block (512 bytes)
+                threads: [128, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let container = crate::dxbc::build(&[]);
+        let c = Container::parse(&container).unwrap();
+
+        let w32 = with_host_wave_and_rdna(32, 0, || emit(&c, &native, &p, &st, &io, &res).unwrap());
+        assert_eq!(psv_wave_size(&w32.dxil), (32, 32));
+        validate(&w32);
+        validate_with_dxil_probe_and_spirv_val("cs-lds-128", &w32.dxil);
+
+        let w64 = with_host_wave_and_rdna(64, super::rdna::ALL, || {
+            emit(&c, &native, &p, &st, &io, &res).unwrap()
+        });
+        assert_eq!(psv_wave_size(&w64.dxil), (64, 64));
+    }
+
+    #[test]
+    fn wave32_cs_widen_preserves_needs_across_wave_loops_retry() {
+        use crate::native::{ComputeIo, StageIo};
+        // Native Wave64 CS with group=64, a lane loop (triggers WAVE-LOOPS in emit_program),
+        // a scalar_splits branch (triggers widen()), and an LDS read+write in a lane branch.
+        // emit_program must preserve `needs` when WAVE-LOOPS still requires WaveSize(64) so
+        // widen() widens the LDS branch and lowers cleanly to WaveSize(32) with kept_per_lane=None.
+        let words = [
+            0x7E04_0280u32, // v_mov_b32 v2, 0
+            0xBE96_0380,    // s_mov_b32 s22, 0
+            0xBE8A_0380,    // s_mov_b32 s10, 0
+            // scalar_splits branch: v0 < 16 writes s22 = 1
+            0x7D88_0090,    // v_cmp_gt_u32 vcc, 16, v0
+            0xBE94_246A,    // s_and_saveexec_b64 s[20:21], vcc
+            0xBF88_0001,    // s_cbranch_execz +1
+            0xBE96_0381,    // s_mov_b32 s22, 1
+            0x88FE_147E,    // s_or_b64 exec, exec, s[20:21]
+            // simple lane loop (triggers WAVE-LOOPS):
+            0xBE8E_047E,    // s_mov_b64 s[14:15], exec
+            // loop_head (word 9):
+            0x4A04_0481,    // v_add_nc_u32 v2, 1, v2
+            0x7D88_0484,    // v_cmp_gt_u32 vcc, 4, v2
+            0x87FE_6A7E,    // s_and_b64 exec, exec, vcc
+            0xBF89_FFFC,    // s_cbranch_execnz loop_head (-4 words)
+            0xBEFE_040E,    // s_mov_b64 exec, s[14:15]
+            // LDS read+write in a lane branch:
+            0x3406_0082,    // v_lshlrev_b32 v3, 2, v0
+            0x7D88_0090,    // v_cmp_gt_u32 vcc, 16, v0
+            0xBE94_246A,    // s_and_saveexec_b64 s[20:21], vcc
+            0xBF88_0004,    // s_cbranch_execz +4
+            0xD834_0000,
+            0x0000_0203,    // ds_write_b32 v3, v2
+            0xD8D8_0000,
+            0x0400_0003,    // ds_read_b32 v4, v3
+            0x88FE_147E,    // s_or_b64 exec, exec, s[20:21]
+            // keep s22 live via v5 = s22
+            0x7E0A_0216,    // v_mov_b32 v5, s22
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let container = crate::dxbc::build(&[]);
+        let c = Container::parse(&container).unwrap();
+
+        let w32 = with_host_wave_and_rdna(32, 0, || emit(&c, &native, &p, &st, &io, &res).unwrap());
+        assert_eq!(psv_wave_size(&w32.dxil), (32, 32));
+        assert_eq!(w32.kept_per_lane, None);
+        validate(&w32);
+        validate_with_dxil_probe_and_spirv_val("cs-widen-loops-64", &w32.dxil);
+    }
+
+    #[test]
+    fn wave32_non_cs_stages_never_emit_wavesize_64_and_validate() {
+        use crate::native::{MeshIo, StageIo};
+        // 1. Native Wave64 MS (128 threads, v_mbcnt_lo + v_mbcnt_hi + LDS + s_barrier).
+        let [x, y] = [4.0f32.to_bits(), 2.0f32.to_bits()];
+        let ms_words = [
+            0xD765_0001u32,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0xD766_0001,
+            0x0405_00C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+            0x3410_0282, // v_lshlrev_b32 v8, 2, v1
+            0xD834_0000,
+            0x0000_0108, // ds_write_b32 v8, v1
+            0xBF8A_0000, // s_barrier
+            0xD8D8_0000,
+            0x0100_0008, // ds_read_b32 v1, v8
+            0x3604_0281, // v_and_b32 v2, 1, v1
+            0x3606_0282, // v_and_b32 v3, 2, v1
+            0x7E04_0D02, // v_cvt_f32_u32 v2, v2
+            0x7E06_0D03, // v_cvt_f32_u32 v3, v3
+            0x1008_04FF,
+            x,
+            0x0608_08F3,
+            0x100A_06FF,
+            y,
+            0x060A_0AF3,
+            0x7E0C_02F0,
+            0x7E0E_02F2,
+            0x7E12_0280, // v_mov_b32 v9, 0
+            0xF800_0941,
+            0x0000_0009, // exp prim v9 done
+            0xF800_08CF,
+            0x0706_0504, // exp pos0 v4, v5, v6, v7 done
+            S_ENDPGM,
+        ];
+        let ms_native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 10,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ms(MeshIo {
+                outputs: vec![],
+                clip_cntl: 0,
+                threads: 128,
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+                lds_bytes: 512,
+            }),
+            code: ms_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let pos = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let osg1 = container::signature(std::slice::from_ref(&pos), false);
+        let ms_bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let ms_c = Container::parse(&ms_bytes).unwrap();
+        let ms_p = ir::build(&ms_native.patched_code(), ms_native.wave64, ms_native.vgprs).unwrap();
+        let ms_st = structure::structure(&ms_p).unwrap();
+        let ms_res = resource::track(&ms_p, &ms_native.layout, ms_native.stage, Some(&ms_st)).unwrap();
+        let ms_io = io::raise(&ms_p, &ms_native).unwrap();
+        let ms_out = with_host_wave_and_rdna(32, 0, || {
+            emit(&ms_c, &ms_native, &ms_p, &ms_st, &ms_io, &ms_res).unwrap()
+        });
+        assert_eq!(psv_wave_size(&ms_out.dxil), (0, u32::MAX));
+        validate(&ms_out);
+        validate_with_dxil_probe_and_spirv_val("ms-w32", &ms_out.dxil);
+
+        // 2. Native Wave64 PS with v_mbcnt_lo/hi + ballot + computed-lane v_readlane_b32.
+        let ps_words = [
+            0xD765_0000u32,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+            0xD766_0000,
+            0x0401_00C1, // v_mbcnt_hi_u32_b32 v0, -1, v0
+            0xBE86_137E, // s_ff1_i32_b64 s6, exec
+            0xD760_0006,
+            (6 << 9) | 256, // v_readlane_b32 s6, v0, s6
+            0x7E02_0206, // v_mov_b32 v1, s6
+            0x7E02_0D01, // v_cvt_f32_u32 v1, v1
+            0xF800_180F,
+            0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+            S_ENDPGM,
+        ];
+        let ps_native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: true,
+            vgprs: 4,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: ps_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut target = element("SV_Target", 16, 0);
+        target.usage = 15;
+        let ps_osg1 = container::signature(&[target], false);
+        let ps_bytes = crate::dxbc::build(&[(FourCC::OSG1, &ps_osg1)]);
+        let ps_c = Container::parse(&ps_bytes).unwrap();
+        let ps_p = ir::build(&ps_native.patched_code(), ps_native.wave64, ps_native.vgprs).unwrap();
+        let ps_st = structure::structure(&ps_p).unwrap();
+        let ps_res = resource::track(&ps_p, &ps_native.layout, ps_native.stage, Some(&ps_st)).unwrap();
+        let ps_io = io::raise(&ps_p, &ps_native).unwrap();
+        let ps_out = with_host_wave_and_rdna(32, 0, || {
+            emit(&ps_c, &ps_native, &ps_p, &ps_st, &ps_io, &ps_res).unwrap()
+        });
+        assert_eq!(psv_wave_size(&ps_out.dxil), (0, u32::MAX));
+        validate(&ps_out);
+        validate_with_dxil_probe_and_spirv_val("ps-w32", &ps_out.dxil);
+
+        // 3. Native Wave64 VS with v_mbcnt_lo/hi + ballot + computed-lane v_readlane_b32.
+        let vs_words = [
+            0xD765_0001u32,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0xD766_0001,
+            0x0405_00C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+            0xBE86_137E, // s_ff1_i32_b64 s6, exec
+            0xD760_0006,
+            (6 << 9) | (256 + 1), // v_readlane_b32 s6, v1, s6
+            0x7E04_0206, // v_mov_b32 v2, s6
+            0x7E04_0D02, // v_cvt_f32_u32 v2, v2
+            0x7E06_02F2, // v_mov_b32 v3, 1.0
+            0xF800_08CF,
+            0x0303_0202, // exp pos0 v2, v2, v3, v3 done
+            S_ENDPGM,
+        ];
+        let vs_native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: true,
+            vgprs: 4,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Vs {
+                inputs: vec![],
+                outputs: vec![],
+            },
+            code: vs_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let vs_bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let vs_c = Container::parse(&vs_bytes).unwrap();
+        let vs_p = ir::build(&vs_native.patched_code(), vs_native.wave64, vs_native.vgprs).unwrap();
+        let vs_st = structure::structure(&vs_p).unwrap();
+        let vs_res = resource::track(&vs_p, &vs_native.layout, vs_native.stage, Some(&vs_st)).unwrap();
+        let vs_io = io::raise(&vs_p, &vs_native).unwrap();
+        let vs_out = with_host_wave_and_rdna(32, 0, || {
+            emit(&vs_c, &vs_native, &vs_p, &vs_st, &vs_io, &vs_res).unwrap()
+        });
+        assert_eq!(psv_wave_size(&vs_out.dxil), (0, u32::MAX));
+        validate(&vs_out);
+        validate_with_dxil_probe_and_spirv_val("vs-w32", &vs_out.dxil);
     }
 }
