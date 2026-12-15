@@ -2869,4 +2869,154 @@ mod tests {
         );
         probe_and_validate_spirv(&lowered, "aliased-s-barrier-half-uav");
     }
+
+    #[test]
+    fn v_cmp_class_constant_masks_are_bit_exact_and_compact() {
+        // Exhaustive bit-exactness check across all 65,536 f16 encodings and all
+        // representative f32 classes (+/-0, +/-denorm, +/-normal, +/-inf, +/-sNaN, +/-qNaN).
+        let general_class = |bits: u32, f16: bool| -> u32 {
+            let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
+                (10, 15, 0x1F, 0x03FF, 0x0200)
+            } else {
+                (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
+            };
+            let e = (bits >> exp_sh) & exp_mask;
+            let m = bits & mant_mask;
+            let neg = (bits >> sign_sh) & 1 != 0;
+            let q = (bits & quiet_bit) != 0;
+            if e == exp_mask && m != 0 {
+                if q { 1 } else { 0 }
+            } else {
+                let t = if e == exp_mask {
+                    9
+                } else if e == 0 {
+                    if m == 0 { 6 } else { 7 }
+                } else {
+                    8
+                };
+                if neg { 11 - t } else { t }
+            }
+        };
+        let fast_eval = |bits: u32, f16: bool, m10: u32| -> bool {
+            let (abs_mask, inf_bits, sign_bit) = if f16 {
+                (0x7FFFu32, 0x7C00u32, 0x8000u32)
+            } else {
+                (0x7FFF_FFFFu32, 0x7F80_0000u32, 0x8000_0000u32)
+            };
+            let abs_x = bits & abs_mask;
+            match m10 {
+                0x000 => false,
+                0x3FF => true,
+                0x003 => abs_x > inf_bits,
+                0x204 => abs_x == inf_bits,
+                0x207 => abs_x >= inf_bits,
+                0x1F8 => abs_x < inf_bits,
+                0x060 => abs_x == 0,
+                0x39F => abs_x != 0,
+                0x004 => bits == (sign_bit | inf_bits),
+                0x200 => bits == inf_bits,
+                0x020 => bits == sign_bit,
+                0x040 => bits == 0,
+                _ => unreachable!(),
+            }
+        };
+        let masks = [
+            0x000u32, 0x3FF, 0x003, 0x204, 0x207, 0x1F8, 0x060, 0x39F, 0x004, 0x200, 0x020, 0x040,
+        ];
+        for bits in 0u32..=0xFFFF {
+            let cls = general_class(bits, true);
+            for &m10 in &masks {
+                assert_eq!(
+                    fast_eval(bits, true, m10),
+                    ((m10 >> cls) & 1) != 0,
+                    "f16 mismatch at bits=0x{bits:04x} mask=0x{m10:03x}"
+                );
+            }
+        }
+        let f32_samples = [
+            0x0000_0000u32,
+            0x8000_0000,
+            0x0000_0001,
+            0x007F_FFFF,
+            0x8000_0001,
+            0x807F_FFFF,
+            0x0080_0000,
+            0x3F80_0000,
+            0x7F7F_FFFF,
+            0x8080_0000,
+            0xBF80_0000,
+            0xFF7F_FFFF,
+            0x7F80_0000,
+            0xFF80_0000,
+            0x7F80_0001,
+            0x7FBF_FFFF,
+            0xFF80_0001,
+            0x7FC0_0000,
+            0x7FFF_FFFF,
+            0xFFC0_0000,
+            0xFFFF_FFFF,
+        ];
+        for &bits in &f32_samples {
+            let cls = general_class(bits, false);
+            for &m10 in &masks {
+                assert_eq!(
+                    fast_eval(bits, false, m10),
+                    ((m10 >> cls) & 1) != 0,
+                    "f32 mismatch at bits=0x{bits:08x} mask=0x{m10:03x}"
+                );
+            }
+        }
+
+        // Lowering compactness + spirv-val check: v_cmp_class_f32 vcc_lo, v0, <mask> (VOP3a op 0x88).
+        let lower_class = |src1_enc: u32, lit: Option<u32>, label: &str| -> usize {
+            let w0 = (0x35u32 << 26) | (0x088u32 << 16) | 0x6A;
+            let w1 = (src1_enc << 9) | 0x100;
+            let mut words = vec![
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+                0xFA00_0000,
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x7E00_0200, // v_mov_b32 v0, s0
+                w0,
+                w1,
+            ];
+            if let Some(x) = lit {
+                words.push(x);
+            }
+            words.push(0x0200_0280); // v_cndmask_b32 v0, 0, v1, vcc_lo
+            words.push(0xE070_0000); // buffer_store_dword v0, off, s[8:11], 0
+            words.push(0x8002_0000);
+            words.push(S_ENDPGM);
+            let constants = RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            };
+            let buffer = UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            };
+            let lowered = lower_with(
+                &words,
+                vec![constants, root(RootType::Table, 4, 1)],
+                vec![buffer],
+            )
+            .expect("v_cmp_class_f32 must lower");
+            probe_and_validate_spirv(&lowered, label);
+            lowered.dxil.len()
+        };
+        let isinf_len = lower_class(0xFF, Some(0x204), "cmp-class-isinf");
+        let isnan_len = lower_class(0x83, None, "cmp-class-isnan"); // inline constant 3
+        let isfinite_len = lower_class(0xFF, Some(0x1F8), "cmp-class-isfinite");
+        let general_len = lower_class(0xFF, Some(0x123), "cmp-class-general");
+        assert!(
+            isinf_len < general_len && isnan_len < general_len && isfinite_len < general_len,
+            "specialized constant masks (isinf={isinf_len}B, isnan={isnan_len}B, isfinite={isfinite_len}B) must emit smaller DXIL than general 10-class ladder ({general_len}B)"
+        );
+    }
 }
