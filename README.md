@@ -12,7 +12,7 @@
   <a href="docs/roadmap.md"><kbd>ROADMAP</kbd></a>
 </p>
 
-**Boxon** is a clean-room **Custom Software Runtime** for the **D3D12.X / unified-memory / RDNA2 shader framework** (`vkback` + `umem` under Wine/Proton + Mesa RADV). It implements a PE64 loader, `umem` sparse `dma-buf` unified-memory allocator, GDK OS shims, `D3D12.X` command/descriptor translator, RDNA2/DXIL → SPIR-V compiler, and `vkback` Vulkan 1.3 backend without modifying user-supplied binaries.
+**Boxon** is a clean-room **Custom Software Runtime** for the **D3D12.X / unified-memory / RDNA2 shader framework** (`vkback` + `umem`, running under Wine/Proton + Mesa RADV on Linux and natively on Windows Vulkan 1.3). It implements a PE64 loader, `umem` sparse `dma-buf` / `VirtualAlloc2` unified-memory allocator, GDK OS shims, `D3D12.X` command/descriptor translator, RDNA2/DXIL → SPIR-V compiler, and `vkback` Vulkan 1.3 backend without modifying user-supplied binaries.
 
 > [!IMPORTANT]
 > **Zero proprietary assets, keys, executables, downloads, or third-party artwork are included.** Supply your own homebrew workloads or user-owned D3D12.X binaries. Boxon is an independent open-source project and is not affiliated with or endorsed by any hardware manufacturer or software publisher.
@@ -29,10 +29,11 @@
 
 | Preset | Mean | Median (p50) | p95 | p99 | 1% Low | VRAM |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Bare** | **`32.1 FPS`** (`31.2 ms`) | **`32.2 FPS`** (`31.0 ms`) | `38.3 ms` | `41.3 ms` | **`22.0 FPS`** (`45.5 ms`) | `7.9 / 14.2 GB` |
-| **Series S** | **`32.4 FPS`** (`30.9 ms`) | **`32.6 FPS`** (`30.6 ms`) | `37.9 ms` | `42.1 ms` | **`22.6 FPS`** (`44.2 ms`) | `8.7 / 14.2 GB` |
-| **Series X** | **`25.6 FPS`** (`39.1 ms`) | **`25.8 FPS`** (`38.8 ms`) | `45.7 ms` | `49.3 ms` | **`19.6 FPS`** (`51.1 ms`) | `11.6 / 14.2 GB` |
-| **Max** | **`25.2 FPS`** (`39.7 ms`) | **`25.2 FPS`** (`39.6 ms`) | `46.9 ms` | `49.9 ms` | **`19.0 FPS`** (`52.6 ms`) | `11.8 / 14.2 GB` |
+| **Bare** | **`32.6 FPS`** (`30.7 ms`) | **`33.0 FPS`** (`30.3 ms`) | `36.7 ms` | `42.6 ms` | **`22.6 FPS`** (`44.2 ms`) | `7.0 / 13.6 GB` |
+| **Whiskey** | **`32.6 FPS`** (`30.7 ms`) | **`32.6 FPS`** (`30.7 ms`) | `35.8 ms` | `39.1 ms` | **`24.5 FPS`** (`40.8 ms`) | `7.3 / 13.6 GB` |
+| **Series S** | **`32.1 FPS`** (`31.2 ms`) | **`32.3 FPS`** (`31.0 ms`) | `38.6 ms` | `44.1 ms` | **`21.6 FPS`** (`46.3 ms`) | `7.9 / 13.6 GB` |
+| **Series X** | **`25.1 FPS`** (`39.8 ms`) | **`25.1 FPS`** (`39.8 ms`) | `45.9 ms` | `49.4 ms` | **`19.8 FPS`** (`50.5 ms`) | `11.1 / 13.6 GB` |
+| **Max** | **`25.2 FPS`** (`39.7 ms`) | **`25.3 FPS`** (`39.5 ms`) | `45.8 ms` | `55.2 ms` | **`16.9 FPS`** (`59.2 ms`) | `10.8 / 13.6 GB` |
 
 `0.0 s` warm shader stalls · `0` GPUVM faults · `0` dropped lists
 
@@ -40,32 +41,33 @@
 
 ```mermaid
 xychart-beta
-    title "Steady 60-Frame Budget (39.0 ms/f median)"
+    title "Steady 60-Frame Budget (39.8 ms/f median)"
     x-axis ["Descriptor Slots", "GPU / Sync", "List Recording", "Texture Refills", "Present / Signal"]
     y-axis "ms per frame" 0 --> 25
-    bar [8.4, 20.2, 5.2, 1.3, 3.9]
+    bar [10.0, 20.3, 5.2, 1.6, 2.8]
 ```
 
 | Stage | ms / frame | Share | Subsystem |
 | :--- | :--- | :--- | :--- |
-| **GPU / Sync / Title** | **`20.2 ms`** | `51.8%` | RADV GPU execution & frame pacing |
-| **Descriptor Slots** | **`8.4 ms`** | `21.5%` | `SlotPrepPool` prep, `commit`, `fast_parallel` |
-| **List Recording** | **`5.2 ms`** | `13.3%` | `execpar` Stage 1–3 list translation |
-| **Present / Signal / Other** | **`3.9 ms`** | `10.0%` | Swapchain blit, `vkQueuePresent`, `Signal`, submit |
-| **Texture Refills** | **`1.3 ms`** | `3.3%` | `TexWatch` write-watch + `refresh_dirty` |
+| **GPU / Sync / Title** | **`20.3 ms`** | `51.0%` | RADV GPU execution & frame pacing |
+| **Descriptor Slots** | **`10.0 ms`** | `25.1%` | `SlotPrepPool` prep, `commit`, `fast_parallel` |
+| **List Recording** | **`5.2 ms`** | `13.1%` | `execpar` Stage 1–3 list translation |
+| **Present / Signal / Other** | **`2.8 ms`** | `7.0%` | Swapchain blit, `vkQueuePresent`, `Signal`, submit |
+| **Texture Refills** | **`1.6 ms`** | `4.0%` | `TexWatch` write-watch + `refresh_dirty` |
 
-Overlapped off-thread work (outside `vkback-live` critical path): `liststage` `7.8 ms/f` · `descjob` `8.1 ms/f` · `tape` replay `1.8 ms/f`
+Overlapped off-thread work (outside `vkback-live` critical path): `liststage` `8.3 ms/f` · `descjob` `7.4 ms/f` · `tape` replay `1.9 ms/f`
 
 ### Benchmark Preset Standards
 
 | Preset | Console | Output / `render_scale` | `rt_enabled` | `mip_drop` | `shadow_scale` | `streaming_budget_mb` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Bare** | `series-s` | `1920×1080` @ `0.50×` | `false` | `2` | `half` | `1024` |
+| **Whiskey** | `series-s` | `1920×1080` @ `0.50×` | `false` | `1` | `half` | `auto` |
 | **Series S** | `series-s` | `1920×1080` @ `0.67×` | `true` | `0` | `native` | `auto` |
 | **Series X** | `series-x` | `3840×2160` @ `0.67×` | `true` | `0` | `native` | `auto` |
 | **Max** | `series-x` | `3840×2160` @ `1.00×` | `true` | `0` | `native` | `auto` |
 
-`streaming_budget_mb = auto` is sized from the card's real VRAM heap at launch (an idle-texture pool floor of `1800 MiB` below `6200 MiB`, `2048 MiB` above; no change on 12 GiB and larger cards); a number overrides it. See [docs/release-benchmark-policy.md](docs/release-benchmark-policy.md#streaming_budget_mb--auto-272). Title ray tracing (`rt_enabled`) is on in every preset except Bare, and runs through software BVH traversal by default; hardware ray query / RTAS is opt-in with `BOXON_HW_RT=1` (default `0` since v0.9.0, see `greenfield/vkback/README.md`). All presets run uncapped (`fps_limit = 0`) on Direct Vulkan (`vkback` + `umem`) with a warmed PSO cache. All presets run Variable Rate Shading `native` (`vrs_mode = native`, `VKB_VRS_MODE`); `off` (force 1x1) is a Custom-profile choice for A/B only. · See [docs/release-benchmark-policy.md](docs/release-benchmark-policy.md) for pre-release gate criteria.
+`Whiskey` is the built-in non-1:1 max-FPS profile (`present_filter = blit`, `present_mode = immediate`, `quad_sample_fades = off`, `xdsp_reverb = false`, uncapped), while `Series S` and `Series X` remain locked 1:1 console profiles. `streaming_budget_mb = auto` is sized from the card's real VRAM heap at launch (an idle-texture pool floor of `1800 MiB` below `6200 MiB`, `2048 MiB` above; no change on 12 GiB and larger cards); a number overrides it. See [docs/release-benchmark-policy.md](docs/release-benchmark-policy.md#streaming_budget_mb--auto-272). Title ray tracing (`rt_enabled`) is on in every preset except Bare and Whiskey, and runs through software BVH traversal by default; hardware ray query / RTAS is opt-in with `BOXON_HW_RT=1` (default `0` since v0.9.0, see `greenfield/vkback/README.md`). All presets run uncapped (`fps_limit = 0`) on Direct Vulkan (`vkback` + `umem`) with a warmed PSO cache. All presets run Variable Rate Shading `native` (`vrs_mode = native`, `VKB_VRS_MODE`); `off` (force 1x1) is a Custom-profile choice for A/B only. · See [docs/release-benchmark-policy.md](docs/release-benchmark-policy.md) for pre-release gate criteria.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="brand/readme/divider-dark.svg">
@@ -153,8 +155,8 @@ Each package installs `/usr/bin/{boxon,boxon-gui,boxon-bench,boxon-save-tool}`, 
 
 **2. Wine / Proton runtime**
 
-- **Stock Wine or Steam Proton (zero-config):** `boxon-gui` automatically detects installed Steam / UMU Proton builds and system Wine (`8/9/10+`), wiring the bundled universal `boxon_vkback.dll` unixlib fallback automatically.
-- **Custom runtime (optional, lowest overhead):** For minimum frame-time overhead (`vm_prot_stripes`, lockless `PAGEMAP_SCAN`, `VK_EXT_map_memory_placed`), install the custom build from [`boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) into `~/.local/share/boxon-proton/proton-custom/` (or select its runner binary in `boxon-gui` → **System → Developer options**).
+- **Recommended Boxon runtime (one-click in `boxon-gui`):** For minimum frame-time overhead (`vm_prot_stripes`, lockless `PAGEMAP_SCAN`, `VK_EXT_map_memory_placed`), `boxon-gui` includes a built-in one-click installer that downloads and SHA-256–verifies the latest [`boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) release directly into `~/.local/share/boxon-proton/proton-custom/` (**Install Recommended Runtime** on first run, or **Upgrade to Recommended Boxon Runtime** under **System → Support**).
+- **Stock Wine or Steam Proton (zero-config fallback):** `boxon-gui` also automatically detects installed Steam / UMU Proton builds and system Wine (`8/9/10+`), wiring the bundled universal `boxon_vkback.dll` unixlib fallback automatically.
 
 **3. Distro prerequisites**
 
@@ -167,14 +169,14 @@ Each package installs `/usr/bin/{boxon,boxon-gui,boxon-bench,boxon-save-tool}`, 
 
 **4. Launch & first-run shader prep**
 
-Run **`boxon-gui`** (or pass `--leanback` for the 10-foot TV/controller shell), select your library folder containing a user-supplied D3D12.X executable, pick a preset (`Series S`, `Series X`, or `Custom`) or run **Auto-Tune**, and click **Prepare shaders** / **Continue**.
+Run **`boxon-gui`** (or pass `--leanback` for the 10-foot TV/controller shell), select your library folder containing a user-supplied D3D12.X executable, pick a preset (`Series S`, `Series X`, `Whiskey`, or `Custom`) or run **Auto-Tune**, and click **Prepare shaders** / **Continue**.
 
 - **First-run shader warming:** On first launch (or after a translator update), `boxon-gui` translates the title's shaders and bakes the Vulkan pipeline cache once (~1–2 minutes depending on CPU). Every subsequent launch loads the warmed cache in `< 0.5 s` with `0.0 s` in-game shader compilation stalls.
 
 ### Windows (Native)
 
 1. Download **`boxon-windows-x86_64.zip`** from the [GitHub Releases](https://github.com/CaullenOmdahl/Boxon/releases) page and extract the entire folder somewhere writable (for example `C:\Boxon\`). The archive includes `boxon-gui.exe`, `boxon.exe`, and the Windows shader toolchain (`vk-store.exe`, `translate-dir.exe`, `rect-gs.exe`, `dxil-probe.exe`, `dxil-spirv-c-shared.dll`) side-by-side so no manual placement is required.
-2. Ensure you have a current **Vulkan 1.3** GPU driver installed (AMD Adrenalin, NVIDIA GeForce, or Intel Arc / Xe) and the Microsoft Visual C++ Redistributable (x64).
+2. Ensure you have a current **AMD RDNA2 or newer** GPU with **AMD Adrenalin Vulkan 1.3** drivers installed and the Microsoft Visual C++ Redistributable (x64).
 3. Launch **`boxon-gui.exe`**, point it at your user-supplied D3D12.X executable, pick a preset (or run **Auto-Tune**), and click **Continue**.
 
 Boxon runs natively on Windows (`os_win` Vulkan backend + `Windows.Gaming.Input` / HID controller support, no Wine required).
