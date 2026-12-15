@@ -978,6 +978,11 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // INVARIANT (#513): Flip the process-ending flag *before* `before_process_end()` /
+    // `unixgate::close()` so still-running title threads hitting refused `umem` calls or
+    // shutdown-window exceptions park or exit `0` instead of emitting false `0x80000003`
+    // crash reports.
+    boxon_core::live_config::mark_shutting_down();
     super::before_process_end();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };

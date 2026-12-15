@@ -611,12 +611,35 @@ pub(crate) fn pool_show_gpu_only(offset: u64, len: usize, at: usize) -> bool {
     pool_view(offset, len, at, false, true)
 }
 
+/// Returns `true` when intentional process shutdown is active (#513).
+#[inline]
+fn shutdown_in_progress(live_shutting_down: bool, gate_closed: bool) -> bool {
+    live_shutting_down || gate_closed
+}
+
+/// Parks a still-running title thread quietly during intentional process shutdown (#513) so it
+/// never observes a refused `unixgate` call (`ERROR_INVALID_HANDLE`) and trips `int3`
+/// (`0x80000003`) while `lifecycle::end()` finishes draining and calls `TerminateProcess(0)`.
+fn park_if_shutting_down() {
+    // INVARIANT (#513): Paired with `lifecycle::end()` -> `mark_shutting_down()` +
+    // `unixgate::close()` and `boxon-loader/src/crash.rs`.
+    if shutdown_in_progress(
+        boxon_core::live_config::is_shutting_down(),
+        boxon_gpu_vk::unixgate::closed(),
+    ) {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+}
+
 /// Applies a batch of GPU-only pool ops (`offset == u64::MAX`: unview `[at, at + len)`;
 /// otherwise view `[offset, offset + len)` at `at`) in a single Wine->Unix call.
 pub(crate) fn pool_gpu_only_batch(ops: &[codes::GpuPoolOp]) -> bool {
     if ops.is_empty() {
         return true;
     }
+    park_if_shutting_down();
     let (Some(p), Some(Some(c))) = (POOL.get().and_then(Option::as_ref), CLIENT.get()) else { return false };
     let r = call(c, OP_POOL_VIEW, &[p.id, ops.as_ptr() as u64, ops.len() as u64, 0, 0, codes::POOL_VIEW_GPU_ONLY_BATCH]);
     let n_unmaps = ops.iter().filter(|op| op.offset == u64::MAX).count() as u64;
@@ -625,6 +648,7 @@ pub(crate) fn pool_gpu_only_batch(ops: &[codes::GpuPoolOp]) -> bool {
         POOL_HIDDEN.fetch_add(n_unmaps, Ordering::Relaxed);
     }
     if r.ret != 0 {
+        park_if_shutting_down();
         POOL_ERRORS.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(count = ops.len(), ret = r.ret, error = %last_error(c), "umem: pool GPU-only batch failed");
         return false;
@@ -667,6 +691,7 @@ fn pool_cpu_batch_with(ops: &[codes::GpuPoolOp], own: bool, cpu_only: bool) -> b
     if ops.is_empty() {
         return true;
     }
+    park_if_shutting_down();
     let (Some(p), Some(Some(c))) = (POOL.get().and_then(Option::as_ref), CLIENT.get()) else { return false };
     let flags = codes::POOL_VIEW_CPU_BATCH
         | if own { codes::POOL_VIEW_HOST_RANGE } else { 0 }
@@ -678,6 +703,7 @@ fn pool_cpu_batch_with(ops: &[codes::GpuPoolOp], own: bool, cpu_only: bool) -> b
         POOL_HIDDEN.fetch_add(n_unmaps, Ordering::Relaxed);
     }
     if r.ret != 0 {
+        park_if_shutting_down();
         POOL_ERRORS.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(count = ops.len(), ret = r.ret, error = %last_error(c), "umem: pool CPU batch failed");
         return false;
@@ -742,6 +768,7 @@ pub(crate) fn gpu_only_unmap_op(at: usize, len: usize) -> codes::GpuPoolOp {
 /// [`pool_show`]; `own`: `at` is in our window ([`pool_window`]), never a title address, so umem does
 /// not take a view there past the title window for a rule-32 error (umem `host_range`).
 fn pool_view(offset: u64, len: usize, at: usize, own: bool, gpu_only: bool) -> bool {
+    park_if_shutting_down();
     let (Some(p), Some(Some(c))) = (POOL.get().and_then(Option::as_ref), CLIENT.get()) else { return false };
     let class = super::viewspace::class_at(at);
     // Placed by space (`BOXON_UMEM_POOL_PLACE=space`, [`TITLE_VRAM_DYNAMIC`]): a chunk first shown through a write-combined space is backed in VRAM
@@ -766,6 +793,7 @@ fn pool_view(offset: u64, len: usize, at: usize, own: bool, gpu_only: bool) -> b
         }
     }
     if r.ret != 0 {
+        park_if_shutting_down();
         POOL_ERRORS.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(at = format_args!("{at:#x}"), offset, len, ret = r.ret, error = %last_error(c), "umem: pool view failed");
         return false;
@@ -777,9 +805,11 @@ fn pool_view(offset: u64, len: usize, at: usize, own: bool, gpu_only: bool) -> b
 /// `[at, at + len)` shows pool pages no more (before Wine unmaps the view there): an
 /// inaccessible reservation, as Wine leaves it.
 pub(crate) fn pool_hide(at: usize, len: usize) {
+    park_if_shutting_down();
     let Some(Some(c)) = CLIENT.get() else { return };
     let r = call(c, OP_UNVIEW, &[at as u64, len as u64]);
     if r.ret != 0 {
+        park_if_shutting_down();
         POOL_ERRORS.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(at = format_args!("{at:#x}"), len, ret = r.ret, error = %last_error(c), "umem: pool unview failed");
     }
@@ -1013,6 +1043,14 @@ mod tests {
         for p in 0..total_pages {
             assert_ne!(bitmap[p / 64].load(Ordering::Acquire) & (1u64 << (p % 64)), 0);
         }
+    }
+
+    #[test]
+    fn shutdown_in_progress_triggers_on_shutdown_flag_or_closed_unixgate_513() {
+        assert!(!shutdown_in_progress(false, false));
+        assert!(shutdown_in_progress(true, false));
+        assert!(shutdown_in_progress(false, true));
+        assert!(shutdown_in_progress(true, true));
     }
 }
 
