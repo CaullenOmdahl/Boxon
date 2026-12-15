@@ -13,7 +13,7 @@
 //! is committed. shaderdb.rs names the thread of every database access.
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use umem::derivatives::ComputeDerivatives;
+use umem::derivatives::{ComputeDerivatives, HostShaderProfile};
 
 #[derive(Clone, Debug)]
 pub struct UserWord {
@@ -231,12 +231,26 @@ pub(crate) fn apply_rt_env(cmd: &mut Command) {
 /// before it). There is no key to fall back on that would not share a folder between translators,
 /// so the callers refuse to start.
 ///
-/// INVARIANT (#266): `host` (the GPU's compute-derivative support) changes what `dxil-probe`
-/// emits, so it is part of the key; a GPU with all of it adds nothing to the key.
+/// INVARIANT (#266, #497): `host` (the GPU's compute-derivative support) and the host wave/RDNA
+/// profile (`cache_folder_for_profile`) change what `translate-dir` and `dxil-probe` emit, so both
+/// are part of the key; an AMD RDNA2+ Wave64 GPU with full derivatives adds nothing to the key
+/// (keeping Wave64 cache keys byte-for-byte identical).
 pub fn cache_folder(translate_dir: &Path, probe: &Path, host: ComputeDerivatives) -> Result<(String, String), String> {
+    cache_folder_for_profile(translate_dir, probe, HostShaderProfile { derivatives: host, ..HostShaderProfile::RDNA })
+}
+
+/// [`cache_folder`] parameterized by the full [`HostShaderProfile`] (`derivatives`, `subgroup`,
+/// `is_rdna`) so Wave32 and Wave64 caches never collide while AMD RDNA2+ Wave64 keeps an identical
+/// cache key (`#497`).
+///
+/// // INVARIANT (#497): When `profile == HostShaderProfile::RDNA` (64-lane + RDNA + all
+/// // derivatives), `translate_host_args`, `derivative_args`, and `subgroup_probe_args` are all
+/// // empty, so the BLAKE3 input is byte-for-byte identical to the pre-#497 Wave64 key.
+pub fn cache_folder_for_profile(translate_dir: &Path, probe: &Path, profile: HostShaderProfile) -> Result<(String, String), String> {
     let build = tools_fingerprint(translate_dir, probe).ok_or_else(|| format!("{} or {} cannot be read", translate_dir.display(), probe.display()))?;
     let mut cmd = Command::new(translate_dir);
     cmd.arg("--fingerprint");
+    cmd.args(translate_host_args(profile));
     apply_rt_env(&mut cmd);
     let o = cmd.output().map_err(|e| format!("{} --fingerprint: {e}", translate_dir.display()))?;
     let said = String::from_utf8_lossy(&o.stdout).trim().to_owned();
@@ -246,10 +260,42 @@ pub fn cache_folder(translate_dir: &Path, probe: &Path, host: ComputeDerivatives
     let mut h = blake3::Hasher::new();
     h.update(said.as_bytes());
     h.update(build.as_bytes());
-    for arg in derivative_args(host) {
+    for arg in derivative_args(profile.derivatives) {
+        h.update(arg.as_bytes());
+    }
+    for arg in subgroup_probe_args(profile) {
         h.update(arg.as_bytes());
     }
     Ok((format!("tr-{}", &h.finalize().to_hex()[..16]), build))
+}
+
+/// The `translate-dir` arguments for `profile`: empty on AMD RDNA2+ Wave64 (`64` + `is_rdna`),
+/// `--host-max-wave 32` on 32-lane GPUs, and `--no-rdna` on non-AMD GPUs (`#497`).
+///
+/// // INVARIANT (#497): Must match the host settings applied in `Tools` (`apply_inprocess_host`)
+/// // and `translate-dir` (`translate/src/main.rs`) so subprocess and in-process translations
+/// // produce byte-identical fingerprints and DXIL.
+pub fn translate_host_args(profile: HostShaderProfile) -> Vec<&'static str> {
+    let mut args = Vec::new();
+    if profile.host_max_wave() <= umem::gpusel::ENGINE_SUBGROUP_WAVE32 {
+        args.push("--host-max-wave");
+        args.push("32");
+    }
+    if !profile.is_rdna {
+        args.push("--no-rdna");
+    }
+    args
+}
+
+/// The `dxil-probe` subgroup arguments for `profile`: empty on 64-lane hosts (`(32, 64)`, the
+/// probe's default), or `["--subgroup-size", "<min>,<max>"]` on 32-lane hosts (`#497`).
+pub fn subgroup_probe_args(profile: HostShaderProfile) -> Vec<String> {
+    let (min, max) = profile.probe_subgroup_range();
+    if (min, max) == (32, 64) {
+        Vec::new()
+    } else {
+        vec!["--subgroup-size".into(), format!("{min},{max}")]
+    }
 }
 
 /// The `dxil-probe` arguments for a GPU with `host` of `VK_KHR_compute_shader_derivatives`: none
@@ -267,17 +313,25 @@ pub fn derivative_args(host: ComputeDerivatives) -> &'static [&'static str] {
     }
 }
 
+/// Full [`HostShaderProfile`] for a tool that translates before it has a device: the GPU a run
+/// would open (`umem::derivatives::profile_of_selected_gpu`, asked once). A machine where it
+/// cannot be asked (no usable GPU: no run either) translates for [`HostShaderProfile::RDNA`], and
+/// says so.
+pub fn selected_gpu_profile() -> HostShaderProfile {
+    static HOST: std::sync::OnceLock<HostShaderProfile> = std::sync::OnceLock::new();
+    *HOST.get_or_init(|| {
+        umem::derivatives::profile_of_selected_gpu().unwrap_or_else(|e| {
+            eprintln!("vkback: host shader profile: cannot ask the GPU ({e}); translating for default Wave64 RDNA");
+            HostShaderProfile::RDNA
+        })
+    })
+}
+
 /// `host` for a tool that translates before it has a device: the GPU a run would open
 /// (`umem::derivatives::of_selected_gpu`, asked once). A machine where it cannot be asked (no
 /// usable GPU: no run either) translates for a GPU with all of it, and says so.
 pub fn selected_gpu_derivatives() -> ComputeDerivatives {
-    static HOST: std::sync::OnceLock<ComputeDerivatives> = std::sync::OnceLock::new();
-    *HOST.get_or_init(|| {
-        umem::derivatives::of_selected_gpu().unwrap_or_else(|e| {
-            eprintln!("vkback: compute derivatives: cannot ask the GPU ({e}); translating for one that has them");
-            ComputeDerivatives::ALL
-        })
-    })
+    selected_gpu_profile().derivatives
 }
 
 /// A translation's interface from its meta (`spirv` empty). `Err`: the meta is not JSON of the

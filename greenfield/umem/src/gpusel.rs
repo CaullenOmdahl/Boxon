@@ -9,9 +9,10 @@
 //! that rule with a warning; one that picks a device unable to run the engine is an error naming
 //! what it lacks.
 //!
-//! Preflight is honest about what the engine really needs: 64-lane required subgroups on the compute
-//! and mesh/task stages ([`SubgroupLimits`], so a 32-lane NVIDIA or Intel GPU is `missing` it instead of
-//! black-screening), OS-appropriate title-memory sharing (`VK_KHR_external_memory_fd` +
+//! Preflight is honest about what the engine really needs: 32- or 64-lane required subgroups on the
+//! compute and mesh/task stages ([`SubgroupLimits`], preferring native 64-lane waves on AMD RDNA2+
+//! and accepting 32-lane GPUs such as NVIDIA and Intel while rejecting `< 32`-lane or non-controllable
+//! devices), OS-appropriate title-memory sharing (`VK_KHR_external_memory_fd` +
 //! `VK_EXT_external_memory_dma_buf` + CPU `mmap` probe `Caps::dmabuf_mmap` on Unix;
 //! `VK_EXT_external_memory_host` on Windows), and, as a non-fatal warning, resizable BAR (`Caps::rebar`,
 //! [`GpuInfo::warnings`]).
@@ -90,9 +91,13 @@ impl Needs {
     pub const RENDERER: Needs = Needs { title_memory: false, renderer: true };
 }
 
-/// The subgroup size the engine requires of every compute, task and mesh stage (`pipejob::stage_size`:
+/// The preferred subgroup size the engine uses on hardware that supports it (`pipejob::stage_size`:
 /// mesh/task always, compute by default; the console ran 64-lane waves).
 pub const ENGINE_SUBGROUP: u32 = 64;
+/// The minimum subgroup size the engine accepts on 32-lane GPUs (NVIDIA / Intel; `#497`).
+pub const ENGINE_SUBGROUP_WAVE32: u32 = 32;
+/// PCI vendor ID for AMD (`0x1002`), used to gate RDNA-specific translator shortcuts (`#497`).
+pub const VENDOR_AMD: u32 = 0x1002;
 
 /// `VkPhysicalDeviceSubgroupSizeControlProperties`: the sizes a stage may require and the stages that
 /// may require one. All zero when the device does not report them (Vulkan older than 1.3).
@@ -140,23 +145,61 @@ impl SubgroupLimits {
         Some(lanes.clamp(self.min, self.max).next_power_of_two().min(self.max))
     }
 
-    /// Why this device cannot give every engine stage [`ENGINE_SUBGROUP`] lanes, as a message for
-    /// [`Caps::missing`]; `None` when it can.
+    /// Returns the engine wave size supported across all [`ENGINE_STAGES`](Self::ENGINE_STAGES):
+    /// prefers [`ENGINE_SUBGROUP`] (`64`) over [`ENGINE_SUBGROUP_WAVE32`] (`32`) so AMD RDNA2+
+    /// keeps native Wave64 100% untouched, while accepting 32-lane NVIDIA and Intel GPUs (`#497`).
+    /// Returns `None` when the device cannot require either `64` or `32` lanes on every engine stage.
+    ///
+    /// // INVARIANT (#497): Always check `64` before `32` so any GPU supporting 64-lane subgroups
+    /// // across `COMPUTE | TASK_EXT | MESH_EXT` stays on the untouched Wave64 path.
+    pub fn engine_wave_size(&self) -> Option<u32> {
+        let stages = [
+            vk::ShaderStageFlags::COMPUTE,
+            vk::ShaderStageFlags::TASK_EXT,
+            vk::ShaderStageFlags::MESH_EXT,
+        ];
+        if stages.iter().all(|&st| self.allows(st, ENGINE_SUBGROUP)) {
+            Some(ENGINE_SUBGROUP)
+        } else if stages.iter().all(|&st| self.allows(st, ENGINE_SUBGROUP_WAVE32)) {
+            Some(ENGINE_SUBGROUP_WAVE32)
+        } else {
+            None
+        }
+    }
+
+    /// Why this device cannot give every engine stage `32`- or `64`-lane required subgroups, as a
+    /// message for [`Caps::missing`]; `None` when [`Self::engine_wave_size`] is `Some(_)`.
     pub fn why_not_engine(&self) -> Option<String> {
-        const WHO: &str = "AMD RDNA2+ RADV required";
-        let n = ENGINE_SUBGROUP;
+        if self.engine_wave_size().is_some() {
+            return None;
+        }
         if self.max == 0 {
-            return Some(format!("{n}-lane subgroups ({WHO}; the device reports no subgroup size control)"));
+            return Some("32- or 64-lane subgroups (the device reports no subgroup size control)".into());
         }
-        if self.max < n {
-            return Some(format!("{n}-lane subgroups ({WHO}; device max is {})", self.max));
+        if self.max < ENGINE_SUBGROUP_WAVE32 {
+            return Some(format!("32- or 64-lane subgroups (device max is {})", self.max));
         }
-        if self.min > n {
-            return Some(format!("{n}-lane subgroups ({WHO}; device min is {})", self.min));
+        if self.min > ENGINE_SUBGROUP {
+            return Some(format!("32- or 64-lane subgroups (device min is {})", self.min));
         }
-        let lacking: Vec<&str> = [(vk::ShaderStageFlags::COMPUTE, "compute"), (vk::ShaderStageFlags::TASK_EXT, "task"), (vk::ShaderStageFlags::MESH_EXT, "mesh")]
-            .into_iter().filter(|&(st, _)| !self.stages.contains(st) || !self.allows(st, n)).map(|(_, name)| name).collect();
-        (!lacking.is_empty()).then(|| format!("{n}-lane subgroups on the {} stage(s) ({WHO}; the device cannot require a size there)", lacking.join("/")))
+        let lacking: Vec<&str> = [
+            (vk::ShaderStageFlags::COMPUTE, "compute"),
+            (vk::ShaderStageFlags::TASK_EXT, "task"),
+            (vk::ShaderStageFlags::MESH_EXT, "mesh"),
+        ]
+        .into_iter()
+        .filter(|&(st, _)| {
+            !self.stages.contains(st)
+                || (!self.allows(st, ENGINE_SUBGROUP) && !self.allows(st, ENGINE_SUBGROUP_WAVE32))
+        })
+        .map(|(_, name)| name)
+        .collect();
+        (!lacking.is_empty()).then(|| {
+            format!(
+                "32- or 64-lane subgroups on the {} stage(s) (the device cannot require a size there)",
+                lacking.join("/")
+            )
+        })
     }
 }
 
@@ -182,7 +225,7 @@ pub struct Caps {
     pub descriptor_buffer: bool,
     pub robustness2: bool,
     pub mesh_shader: bool,
-    /// Required-subgroup-size range and stages (the renderer needs 64 lanes on compute, task and mesh).
+    /// Required-subgroup-size range and stages (the renderer needs 32 or 64 lanes on compute, task and mesh).
     pub subgroup: SubgroupLimits,
     /// Whether exporting a small Vulkan buffer's dma-buf and mapping it on the CPU worked (`probe_dmabuf_mmap`):
     /// `None` when not probed (software device, missing extensions, no probe on this OS, or the probe
@@ -206,10 +249,11 @@ impl Caps {
 
     /// What `needs` requires that this device lacks, by name; empty when it can run the engine.
     ///
-    /// INVARIANT (#gpu-preflight): the 64-lane subgroup and dma-buf `mmap` entries are what keep a 32-lane
-    /// GPU (NVIDIA, Intel) and a driver whose exported dma-bufs cannot be mapped out of the engine's device
-    /// list: without them the setup wizard showed them green and the title black-screened (invalid
-    /// required-subgroup-size usage; a failed `mmap` of every title chunk).
+    /// INVARIANT (#gpu-preflight, #497): the subgroup-size (`32` or `64` lanes across compute,
+    /// task, and mesh) and dma-buf `mmap` entries keep devices without subgroup size control
+    /// (or `< 32`-lane GPUs) and drivers whose exported dma-bufs cannot be mapped out of the
+    /// engine's device list, while admitting 32-lane NVIDIA/Intel GPUs and preserving native
+    /// 64-lane preference on AMD RDNA2+.
     ///
     /// INVARIANT (#480): title-memory external-memory requirements are OS-specific and must stay in
     /// lockstep with `device.rs` and `os_unix.rs`/`os_win.rs`: Unix requires
@@ -1208,22 +1252,42 @@ mod tests {
     }
     const NVIDIA: Caps = lanes(32, 32);
 
-    /// INVARIANT (#gpu-preflight): the renderer needs 64-lane required subgroups; a 32-lane GPU is `missing`
-    /// them with the reason the setup wizard shows, never green.
+    /// INVARIANT (#gpu-preflight, #497): the renderer accepts 32-lane GPUs (NVIDIA `32..=32`,
+    /// Intel `8..=32`) with `engine_wave_size() == Some(32)` and prefers native 64-lane waves on
+    /// AMD RDNA2+ (`Some(64)`), while still rejecting `< 32`-lane GPUs.
     #[test]
-    fn a_32_lane_gpu_lacks_64_lane_subgroups_and_is_not_chosen() {
-        let want = "64-lane subgroups (AMD RDNA2+ RADV required; device max is 32)";
-        assert_eq!(NVIDIA.missing(LIVE), [want]);
-        assert_eq!(lanes(8, 32).missing(Needs::RENDERER), [want]);
-        // The memory layer alone does not render, so it does not need them.
+    fn wave32_and_wave64_gpus_are_accepted_while_sub32_is_rejected_497() {
+        // 64-lane AMD RDNA2+ prefers native 64-lane waves.
+        assert_eq!(SubgroupLimits::RDNA.engine_wave_size(), Some(64));
+        assert!(Caps::ALL.missing(LIVE).is_empty());
+
+        // 32-lane NVIDIA (32..=32) and Intel (8..=32 / 16..=32) are accepted with engine_wave_size == Some(32).
+        assert_eq!(NVIDIA.subgroup.engine_wave_size(), Some(32));
+        assert!(NVIDIA.missing(LIVE).is_empty());
+        assert!(NVIDIA.missing(Needs::RENDERER).is_empty());
         assert!(NVIDIA.missing(Needs::umem(false)).is_empty());
+        let intel = lanes(8, 32);
+        assert_eq!(intel.subgroup.engine_wave_size(), Some(32));
+        assert!(intel.missing(LIVE).is_empty());
+        assert!(intel.missing(Needs::RENDERER).is_empty());
+        assert_eq!(lanes(16, 32).subgroup.engine_wave_size(), Some(32));
+
         let devs = [gpu("RTX 4060", GpuType::Discrete, 3, NVIDIA)];
+        assert_eq!(choose(&devs, None, LIVE).unwrap().index, 0);
+
+        // Sub-32-lane GPU (e.g. max 16) is still rejected for rendering, not for title memory alone.
+        let sub32 = lanes(8, 16);
+        assert_eq!(sub32.subgroup.engine_wave_size(), None);
+        let want = "32- or 64-lane subgroups (device max is 16)";
+        assert_eq!(sub32.missing(LIVE), [want]);
+        assert_eq!(sub32.missing(Needs::RENDERER), [want]);
+        assert!(sub32.missing(Needs::umem(false)).is_empty());
+        let devs = [gpu("Sub32 GPU", GpuType::Discrete, 3, sub32)];
         let e = choose(&devs, None, LIVE).unwrap_err();
         assert!(e.contains(&format!("lacks {want}")), "{e}");
-        // An able integrated RDNA GPU is taken over it.
-        let devs = [gpu("RTX 4060", GpuType::Discrete, 3, NVIDIA), gpu("Radeon 780M", GpuType::Integrated, 0xc5, Caps::ALL)];
+        // An able integrated RDNA GPU is taken over an unusable sub-32 discrete GPU.
+        let devs = [gpu("Sub32 GPU", GpuType::Discrete, 3, sub32), gpu("Radeon 780M", GpuType::Integrated, 0xc5, Caps::ALL)];
         assert_eq!(choose(&devs, None, LIVE).unwrap().index, 1);
-        assert!(Caps::ALL.missing(LIVE).is_empty());
     }
 
     #[test]
@@ -1233,7 +1297,7 @@ mod tests {
         assert!(st(SubgroupLimits::ENGINE_STAGES).missing(LIVE).is_empty());
         let m = st(c).missing(LIVE);
         assert_eq!(m.len(), 1);
-        assert!(m[0].starts_with("64-lane subgroups on the task/mesh stage(s) (AMD RDNA2+ RADV required"), "{m:?}");
+        assert!(m[0].starts_with("32- or 64-lane subgroups on the task/mesh stage(s)"), "{m:?}");
         assert!(st(vk::ShaderStageFlags::empty()).missing(LIVE)[0].contains("compute/task/mesh"));
         // A range that starts above 64 (no such device today) is named too.
         assert!(lanes(128, 128).missing(LIVE)[0].contains("device min is 128"));
@@ -1383,13 +1447,19 @@ mod tests {
         assert!(j.contains(r#""able":true,"missing":[],"rebar":true,"warnings":[],"vrs":true"#), "{j}");
     }
 
-    /// The launcher reads `"able"` (apps/boxon-gui gpu.rs): false with the reason in `missing` for a 32-lane GPU.
+    /// The launcher reads `"able"` (apps/boxon-gui gpu.rs): true for a 32-lane GPU (`#497`),
+    /// false with the reason in `missing` for a sub-32-lane GPU.
     #[test]
-    fn json_report_marks_a_32_lane_gpu_not_able_with_the_reason() {
+    fn json_report_marks_wave32_able_and_sub32_not_able_497() {
         let devs = [gpu("RTX 4060", GpuType::Discrete, 3, NVIDIA)];
         let j = report(&devs, None, LIVE, &[], true);
-        assert!(j.contains(r#""able":false,"missing":["64-lane subgroups (AMD RDNA2+ RADV required; device max is 32)"]"#), "{j}");
-        assert!(j.contains(r#""chosen":null"#), "{j}");
+        assert!(j.contains(r#""able":true,"missing":[]"#), "{j}");
+        assert!(j.contains(r#""chosen":0"#), "{j}");
+
+        let sub32 = [gpu("Sub32 GPU", GpuType::Discrete, 3, lanes(8, 16))];
+        let j2 = report(&sub32, None, LIVE, &[], true);
+        assert!(j2.contains(r#""able":false,"missing":["32- or 64-lane subgroups (device max is 16)"]"#), "{j2}");
+        assert!(j2.contains(r#""chosen":null"#), "{j2}");
     }
 
     /// `heaps`: (size, device-local); one type per heap (the selection reads heaps only).

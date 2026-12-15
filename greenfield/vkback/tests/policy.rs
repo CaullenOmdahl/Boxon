@@ -706,15 +706,15 @@ fn probe_advertisements_match_enabled_device_extensions() {
     for need in ["ComputeDerivatives::query", "umem::derivatives::NAME", "compute_derivatives.features()"] {
         assert!(dev.contains(need), "dev.rs `Dev::new` lacks `{need}`");
     }
-    for flag in ["--no-compute-derivatives", "--no-mesh-derivatives"] {
+    for flag in ["--no-compute-derivatives", "--no-mesh-derivatives", "--subgroup-size"] {
         assert!(probe.contains(&format!("!strcmp(argv[i], \"{flag}\")")), "probe.cpp does not read {flag}");
     }
-    // Every `Tools` a renderer or store tool translates with says what its GPU has.
+    // Every `Tools` a renderer or store tool translates with says what its GPU has (derivatives + wave/RDNA profile, #266, #497).
     for rel in ["greenfield/wine/vkback-bridge/src/lib.rs", "greenfield/vkback/src/bin/vk-store.rs", "greenfield/vkback/src/bin/vk-replay.rs"] {
         let text = read(rel);
         let code = non_test(rel, &text).join("\n");
         let made = code.matches("Tools::offline(").count() + code.matches("Tools::live(").count();
         assert!(made > 0, "{rel}: no Tools made here any more: update this test");
-        assert_eq!(code.matches(".with_derivatives(").count(), made, "{rel}: a Tools without .with_derivatives()");
+        assert_eq!(code.matches(".with_host_profile(").count(), made, "{rel}: a Tools without .with_host_profile()");
     }
 }

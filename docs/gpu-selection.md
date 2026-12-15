@@ -62,14 +62,18 @@ the loader's own settings (`VK_DRIVER_FILES`) if it matters.
   when the first chunk is made. A probe that could not run (no exportable buffer, out of memory) is
   inconclusive and not held against the device;
 - the renderer (vkback): `VK_EXT_descriptor_buffer`, `VK_EXT_robustness2`, `VK_EXT_mesh_shader`, and
-  **64-lane required subgroups** on the compute, task and mesh stages: the device's
-  `VkPhysicalDeviceSubgroupSizeControlProperties` must have `minSubgroupSize <= 64 <= maxSubgroupSize`
-  and list COMPUTE, TASK and MESH in `requiredSubgroupSizeStages` (`gpusel::SubgroupLimits`). A
-  32-lane GPU (NVIDIA, Intel) lacks "64-lane subgroups (AMD RDNA2+ RADV required; device max is 32)",
-  so it is not shown as able and not chosen, instead of starting and black-screening on invalid
-  `requiredSubgroupSize` usage. vkback also validates every required size it chains
-  (`pipejob::validate_size`: clamped into the device's range, none where the stage cannot require one;
-  counted in the `vk.log` pipeline line) for the replay tools and an explicit selector.
+  **32- or 64-lane required subgroups** on the compute, task and mesh stages (`#497`): the device's
+  `VkPhysicalDeviceSubgroupSizeControlProperties` must allow `64` (preferred: AMD RDNA2+ keeps native
+  Wave64 untouched) or `32` (32-lane NVIDIA and Intel GPUs; full Wave32 MS/PS/VS shader lowering is
+  tracked in Phase 2 of `#497`) across COMPUTE, TASK and MESH in `requiredSubgroupSizeStages`
+  (`gpusel::SubgroupLimits::engine_wave_size`). Devices with `maxSubgroupSize < 32`, `minSubgroupSize > 64`,
+  or missing `requiredSubgroupSizeStages` are rejected. vkback parameterizes its requested subgroup
+  sizes on the active device's `SubgroupLimits` (`pipejob::stage_size_for`, `console_size_for`,
+  `subgroup_size_for`) and validates every required size it chains (`pipejob::validate_size`: clamped
+  into the device's range, none where the stage cannot require one; counted in the `vk.log` pipeline
+  line). Shader translation (`translate-dir`, `dxil-probe`, `vk-store`, `vkback-bridge`) keys caches
+  on the host `HostShaderProfile` (`derivatives`, `subgroup`, `is_rdna`) so Wave32 and Wave64 caches
+  never collide while AMD RDNA2+ Wave64 cache keys stay unchanged.
 
 **Warnings** (never a requirement): `GpuInfo::warnings`. A discrete GPU whose largest
 `DEVICE_LOCAL | HOST_VISIBLE` heap is 256 MiB or less has no resizable BAR (`Caps::rebar`,

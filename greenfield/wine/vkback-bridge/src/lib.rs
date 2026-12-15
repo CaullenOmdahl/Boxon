@@ -355,9 +355,10 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
     // The cache is kept per translator build and per value of every switch the translator reads
     // (translate-dir --fingerprint): `shader::cache_folder`, which `vk-store warm` uses too. No
     // key, no start: any fallback name would share one database between translators.
-    // INVARIANT (#266): translations are keyed and made for what umem's device was created with.
-    let derivatives = m.compute_derivatives();
-    let (folder, build) = match vkback::shader::cache_folder(&translate_dir, &probe, derivatives) {
+    // INVARIANT (#266, #497): translations are keyed and made for what umem's device was created
+    // with (compute derivatives, subgroup limits, and RDNA vendor flag).
+    let host_profile = m.host_shader_profile();
+    let (folder, build) = match vkback::shader::cache_folder_for_profile(&translate_dir, &probe, host_profile) {
         Ok(k) => k,
         Err(e) => {
             log_line(&format!("vkback live: renderer did not start: no shader cache key: {e}"));
@@ -371,7 +372,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
     // Opens no file here: the databases are read on the translation threads and written on the
     // writer thread this starts (vkback shaderdb.rs names the thread of every access).
     let tools = vkback::shader::Tools::live(store.as_deref().map(vkback::shaderstore::source_path), db, translate_dir, probe)
-        .with_derivatives(derivatives);
+        .with_host_profile(host_profile);
     // Fail closed: a run without one of the tools gives a wrong picture that looks like a renderer
     // bug (rect-gs: the half-square grid, plan item 5), so the renderer refuses to start, loudly
     // in vk.log and on stderr (the run's log.txt), instead of a run that wastes its GPU minutes.

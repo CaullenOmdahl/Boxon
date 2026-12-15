@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use umem::derivatives::ComputeDerivatives;
+use umem::derivatives::{ComputeDerivatives, HostShaderProfile};
 
 pub(crate) mod release;
 pub use release::{release_enabled, RELEASE_EVERY};
@@ -138,8 +138,11 @@ pub struct ToolSet {
     pub translate_dir: PathBuf,
     pub probe: PathBuf,
     /// The GPU's compute-derivative support, as `cache_folder` keyed `db` ([`Tools::with_derivatives`];
-    /// all of it unless said).
+    /// all of it unless said). Kept in sync with `host_profile.derivatives`.
     pub derivatives: ComputeDerivatives,
+    /// Full host shader translation profile (`derivatives`, `subgroup`, `is_rdna`; `#497`),
+    /// passed to both `translate-dir` / in-process `boxon-vkshader` and `dxil-probe`.
+    pub host_profile: HostShaderProfile,
     pub mem: Arc<Mem>,
     /// Live: the thread that writes. `None`: written by the caller (tools, the replayer).
     pub writer: Option<Arc<shaderdb::Writer>>,
@@ -184,26 +187,37 @@ fn is_script_binary(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && &magic == b"#!"
 }
 
-fn init_inprocess_translator() {
+fn apply_inprocess_host(profile: HostShaderProfile) {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
         boxon_vkshader::emit::set_vkback_host();
         boxon_vkshader::emit::set_early_depth(true);
     });
+    // INVARIANT (#497): Apply host wave size and RDNA flag matching `translate-dir`
+    // (`shader::translate_host_args`) so in-process translation and subprocess
+    // `translate-dir --fingerprint` produce byte-identical fingerprints and DXIL.
+    boxon_vkshader::emit::set_host_max_wave(profile.host_max_wave());
+    boxon_vkshader::emit::set_host_rdna(profile.is_rdna);
 }
 
 /// Returns the BLAKE3 digest of `boxon_vkshader::emit::translation_fingerprint()` after
-/// initializing the in-process translator host settings via [`init_inprocess_translator`] and
-/// applying [`crate::shader::hw_rt_lift_wanted`].
+/// initializing the in-process translator host settings for `profile` and applying
+/// [`crate::shader::hw_rt_lift_wanted`].
 ///
-/// INVARIANT (#196): In-process translation applies the exact same host settings
-/// (`set_vkback_host`, `set_early_depth(true)`, and `set_hw_rt_lift_override`) as
-/// `translate-dir --fingerprint` before reading `boxon_vkshader::emit::translation_fingerprint()`,
-/// ensuring in-process translator keys match the subprocess `translate-dir` cache key.
-pub(crate) fn in_process_translation_fingerprint() -> [u8; 32] {
-    init_inprocess_translator();
+/// INVARIANT (#196, #497): In-process translation applies the exact same host settings
+/// (`set_vkback_host`, `set_host_max_wave`, `set_host_rdna`, `set_early_depth(true)`, and
+/// `set_hw_rt_lift_override`) as `translate-dir --fingerprint` before reading
+/// `boxon_vkshader::emit::translation_fingerprint()`, ensuring in-process translator keys match
+/// the subprocess `translate-dir` cache key.
+pub(crate) fn in_process_translation_fingerprint_for(profile: HostShaderProfile) -> [u8; 32] {
+    apply_inprocess_host(profile);
     boxon_vkshader::emit::set_hw_rt_lift_override(Some(crate::shader::hw_rt_lift_wanted()));
     *blake3::hash(&boxon_vkshader::emit::translation_fingerprint()).as_bytes()
+}
+
+/// [`in_process_translation_fingerprint_for`] with the default [`HostShaderProfile::RDNA`].
+pub(crate) fn in_process_translation_fingerprint() -> [u8; 32] {
+    in_process_translation_fingerprint_for(HostShaderProfile::RDNA)
 }
 
 fn stage_name(s: boxon_vkshader::HwStage) -> &'static str {
@@ -319,8 +333,8 @@ fn cs_threads(container: &[u8]) -> Option<[u32; 3]> {
     })
 }
 
-fn translate_in_process(stage: &str, hash: &str, dir: &Path, container: &[u8]) -> Result<PathBuf, String> {
-    init_inprocess_translator();
+fn translate_in_process(profile: HostShaderProfile, stage: &str, hash: &str, dir: &Path, container: &[u8]) -> Result<PathBuf, String> {
+    apply_inprocess_host(profile);
     boxon_vkshader::emit::set_hw_rt_lift_override(Some(crate::shader::hw_rt_lift_wanted()));
     let res = std::panic::catch_unwind(|| boxon_vkshader::emit::translate(container));
     let hs = match res {
@@ -364,7 +378,7 @@ impl Tools {
     /// For a tool or the replayer: reads and writes on the caller's threads.
     pub fn offline(containers: Containers, db: PathBuf, translate_dir: PathBuf, probe: PathBuf) -> Tools {
         let scratch = db.with_file_name("tmp");
-        Tools(Arc::new(ToolSet { containers, db, scratch, translate_dir, probe, derivatives: ComputeDerivatives::ALL, mem: Arc::default(), writer: None, in_process: false }))
+        Tools(Arc::new(ToolSet { containers, db, scratch, translate_dir, probe, derivatives: ComputeDerivatives::ALL, host_profile: HostShaderProfile::RDNA, mem: Arc::default(), writer: None, in_process: false }))
     }
 
     /// For the live renderer: containers from the store's database `source` (`None`: no store)
@@ -378,7 +392,7 @@ impl Tools {
         if in_process {
             let _fp = in_process_translation_fingerprint();
         }
-        Tools(Arc::new(ToolSet { containers: Containers::Store(source), db, scratch, translate_dir, probe, derivatives: ComputeDerivatives::ALL, mem, writer: Some(writer), in_process }))
+        Tools(Arc::new(ToolSet { containers: Containers::Store(source), db, scratch, translate_dir, probe, derivatives: ComputeDerivatives::ALL, host_profile: HostShaderProfile::RDNA, mem, writer: Some(writer), in_process }))
     }
 
     /// Translates for a GPU with `host` of `VK_KHR_compute_shader_derivatives`
@@ -386,6 +400,19 @@ impl Tools {
     pub fn with_derivatives(self, host: ComputeDerivatives) -> Tools {
         let mut inner = (*self.0).clone();
         inner.derivatives = host;
+        inner.host_profile.derivatives = host;
+        Tools(Arc::new(inner))
+    }
+
+    /// Translates for a GPU with full [`HostShaderProfile`] (`derivatives`, `subgroup`, `is_rdna`;
+    /// `#497`). `profile` is the value `db`'s `cache_folder_for_profile` key was made with.
+    pub fn with_host_profile(self, profile: HostShaderProfile) -> Tools {
+        let mut inner = (*self.0).clone();
+        inner.derivatives = profile.derivatives;
+        inner.host_profile = profile;
+        if inner.in_process {
+            let _fp = in_process_translation_fingerprint_for(profile);
+        }
         Tools(Arc::new(inner))
     }
 
@@ -686,6 +713,7 @@ impl Tools {
                     }
             }
             let mut cmd = Command::new(&self.translate_dir);
+            cmd.args(crate::shader::translate_host_args(self.host_profile));
             cmd.arg(&tin).arg(&tout);
             super::apply_rt_env(&mut cmd);
             let _ = cmd.output();
@@ -756,13 +784,14 @@ impl Tools {
     /// translate-dir over the one container in `dir`: the folder its output has the shader in.
     fn translate_one(&self, stage: &str, hash: &str, dir: &Path, container: &[u8]) -> Result<PathBuf, String> {
         if self.in_process {
-            return translate_in_process(stage, hash, dir, container);
+            return translate_in_process(self.host_profile, stage, hash, dir, container);
         }
         let (tmp_in, tmp_out) = (dir.join("in"), dir.join("out"));
         std::fs::create_dir_all(&tmp_in).map_err(|e| e.to_string())?;
         let name = format!("{stage}-{hash}.bin");
         std::fs::write(tmp_in.join(&name), container).map_err(|e| format!("{}: {e}", tmp_in.display()))?;
         let mut cmd = Command::new(&self.translate_dir);
+        cmd.args(crate::shader::translate_host_args(self.host_profile));
         cmd.arg(&tmp_in).arg(&tmp_out);
         super::apply_rt_env(&mut cmd);
         let o = cmd.output().map_err(|e| e.to_string())?;
@@ -795,6 +824,7 @@ impl Tools {
         let mut cmd = Command::new(&self.probe);
         cmd.arg(&dxil).arg(spv).arg("--push-base").arg(base.to_string()).arg("--user-dwords").arg(dwords.to_string());
         cmd.args(crate::shader::derivative_args(self.derivatives));
+        cmd.args(crate::shader::subgroup_probe_args(self.host_profile));
         if !root_arg.is_empty() {
             cmd.arg("--root").arg(&root_arg);
         }
@@ -933,7 +963,17 @@ impl Tools {
             return Err(format!("rect-gs: {}", String::from_utf8_lossy(&o.stderr).trim()));
         }
         let spv = dir.join("gs.spv");
-        let o = Command::new(&self.probe).arg(&gs_dxil).arg(&spv).arg("--push-base").arg("0").arg("--user-dwords").arg("0").args(crate::shader::derivative_args(self.derivatives)).output().map_err(|e| e.to_string())?;
+        let o = Command::new(&self.probe)
+            .arg(&gs_dxil)
+            .arg(&spv)
+            .arg("--push-base")
+            .arg("0")
+            .arg("--user-dwords")
+            .arg("0")
+            .args(crate::shader::derivative_args(self.derivatives))
+            .args(crate::shader::subgroup_probe_args(self.host_profile))
+            .output()
+            .map_err(|e| e.to_string())?;
         let said = String::from_utf8_lossy(&o.stdout);
         if !said.contains("\"status\":\"ok\"") {
             return Err(format!("dxil-spirv (rect gs): {said}"));
@@ -985,17 +1025,27 @@ mod inprocess_tests {
     fn translate_in_process_returns_err_on_corrupt_container() {
         let dir = std::env::temp_dir().join(format!("vkback-inproc-err-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let err = translate_in_process("compute", "deadbeef", &dir, b"not a valid xbox container")
+        let err = translate_in_process(HostShaderProfile::RDNA, "compute", "deadbeef", &dir, b"not a valid xbox container")
             .expect_err("corrupt bytes must error cleanly");
         assert!(err.contains("boxon-vkshader failed"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn in_process_translation_fingerprint_is_deterministic() {
-        let a = in_process_translation_fingerprint();
-        let b = in_process_translation_fingerprint();
-        assert_ne!(a, [0u8; 32]);
-        assert_eq!(a, b);
+    fn in_process_translation_fingerprint_is_deterministic_and_isolates_wave32_497() {
+        let rdna = in_process_translation_fingerprint();
+        let rdna2 = in_process_translation_fingerprint_for(HostShaderProfile::RDNA);
+        assert_ne!(rdna, [0u8; 32]);
+        assert_eq!(rdna, rdna2, "Wave64 RDNA fingerprint must be stable");
+
+        let nv = HostShaderProfile {
+            derivatives: ComputeDerivatives::ALL,
+            subgroup: umem::gpusel::SubgroupLimits { min: 32, max: 32, stages: umem::gpusel::SubgroupLimits::ENGINE_STAGES },
+            is_rdna: false,
+        };
+        let fp_nv = in_process_translation_fingerprint_for(nv);
+        assert_ne!(rdna, fp_nv, "Wave32 non-RDNA must produce a distinct translation fingerprint");
+        // Restore default RDNA host state for any sibling tests in the process.
+        assert_eq!(in_process_translation_fingerprint_for(HostShaderProfile::RDNA), rdna);
     }
 }

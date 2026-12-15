@@ -13,6 +13,10 @@ use std::sync::atomic::Ordering::Relaxed;
 #[cfg(unix)]
 use std::sync::Arc;
 use umem::derivatives::ComputeDerivatives;
+#[cfg(unix)]
+use umem::derivatives::HostShaderProfile;
+#[cfg(unix)]
+use umem::gpusel::SubgroupLimits;
 
 const ALL: ComputeDerivatives = ComputeDerivatives::ALL;
 const NO_MESH: ComputeDerivatives = ComputeDerivatives { quads: true, linear: true, mesh_task: false };
@@ -43,6 +47,108 @@ fn the_cache_folder_follows_the_gpus_compute_derivatives() {
     assert_ne!(name(NO_LINEAR), all);
     assert_ne!(name(NO_LINEAR), name(NO_MESH));
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// INVARIANT (#497): Wave64 RDNA cache keys remain byte-for-byte identical to `cache_folder`,
+/// while Wave32 (NVIDIA `32..=32`, Intel `8..=32`) cache keys are strictly isolated from Wave64
+/// and pass `--host-max-wave 32 --no-rdna` / `--subgroup-size <min>,32` to the tools.
+#[cfg(unix)]
+#[test]
+fn cache_folder_preserves_wave64_key_and_isolates_wave32_497() {
+    let d = scratch("wave32-folder");
+    let tool = script(
+        &d,
+        "translate-dir",
+        "echo \"$@\" >> \"$(dirname \"$0\")/tr-args\"\n\
+         case \" $* \" in\n\
+           *\" --host-max-wave 32 \"*) echo 0032 ;;\n\
+           *) echo 0064 ;;\n\
+         esac",
+    );
+    let probe = script(&d, "dxil-probe", "exit 0");
+    let rdna_legacy = settled(|| cache_folder(&tool, &probe, ALL)).unwrap().0;
+    let rdna_profile = settled(|| cache_folder_for_profile(&tool, &probe, HostShaderProfile::RDNA)).unwrap().0;
+    assert_eq!(rdna_legacy, rdna_profile, "Wave64 AMD RDNA2+ cache key must be unchanged");
+    assert!(translate_host_args(HostShaderProfile::RDNA).is_empty());
+    assert!(subgroup_probe_args(HostShaderProfile::RDNA).is_empty());
+
+    let nv = HostShaderProfile {
+        derivatives: ALL,
+        subgroup: SubgroupLimits { min: 32, max: 32, stages: SubgroupLimits::ENGINE_STAGES },
+        is_rdna: false,
+    };
+    let intel = HostShaderProfile {
+        derivatives: ALL,
+        subgroup: SubgroupLimits { min: 8, max: 32, stages: SubgroupLimits::ENGINE_STAGES },
+        is_rdna: false,
+    };
+    assert_eq!(translate_host_args(nv), ["--host-max-wave", "32", "--no-rdna"]);
+    assert_eq!(subgroup_probe_args(nv), ["--subgroup-size", "32,32"]);
+    assert_eq!(subgroup_probe_args(intel), ["--subgroup-size", "8,32"]);
+
+    let nv_key = settled(|| cache_folder_for_profile(&tool, &probe, nv)).unwrap().0;
+    let intel_key = settled(|| cache_folder_for_profile(&tool, &probe, intel)).unwrap().0;
+    assert_ne!(nv_key, rdna_profile, "Wave32 NVIDIA must not collide with Wave64 RDNA");
+    assert_ne!(intel_key, rdna_profile, "Wave32 Intel must not collide with Wave64 RDNA");
+    assert_ne!(nv_key, intel_key, "32,32 and 8,32 subgroup ranges must stay isolated");
+
+    let tr_args = std::fs::read_to_string(d.join("tr-args")).unwrap();
+    let lines: Vec<&str> = tr_args.lines().collect();
+    assert_eq!(lines[0], "--fingerprint");
+    assert_eq!(lines[1], "--fingerprint");
+    assert_eq!(lines[2], "--fingerprint --host-max-wave 32 --no-rdna");
+    assert_eq!(lines[3], "--fingerprint --host-max-wave 32 --no-rdna");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// INVARIANT (#497): `Tools::with_host_profile` forwards `--host-max-wave 32 --no-rdna` to
+/// `translate-dir` and `--subgroup-size 32,32` to `dxil-probe` on Wave32 GPUs, while passing
+/// neither on AMD RDNA2+ Wave64.
+#[cfg(unix)]
+#[test]
+fn tools_with_host_profile_forwards_wave32_args_to_translate_dir_and_probe_497() {
+    let nv = HostShaderProfile {
+        derivatives: ALL,
+        subgroup: SubgroupLimits { min: 32, max: 32, stages: SubgroupLimits::ENGINE_STAGES },
+        is_rdna: false,
+    };
+    for (name, profile, want_tr, want_probe) in [
+        ("wave64-args", HostShaderProfile::RDNA, "", ""),
+        ("wave32-args", nv, "--host-max-wave 32 --no-rdna", "--subgroup-size 32,32"),
+    ] {
+        let (d, tools) = offline(name);
+        let _tr = script(
+            &d,
+            "translate-dir",
+            &format!(
+                "echo \"$@\" >> \"$(dirname \"$0\")/tr-args\"\n\
+                 while [ $# -gt 2 ]; do shift; done\n\
+                 for f in \"$1\"/*.bin; do n=$(basename \"$f\" .bin); h=${{n#*-}}; mkdir -p \"$2/VS\"; echo dxil > \"$2/VS/$h.dxil\"; echo '{META}' > \"$2/VS/$h.meta.json\"; done"
+            ),
+        );
+        let _probe = script(
+            &d,
+            "dxil-probe",
+            "echo \"$@\" >> \"$(dirname \"$0\")/probe-args\"\n\
+             printf '\\003\\002\\043\\007\\000\\000\\001\\000\\000\\000\\000\\000\\010\\000\\000\\000\\000\\000\\000\\000' > \"$2\"\n\
+             echo '{\"status\":\"ok\"}'",
+        );
+        let tools = tools.with_host_profile(profile);
+        settled(|| tools.translate("vertex", HASH)).unwrap();
+        let tr_args = std::fs::read_to_string(d.join("tr-args")).unwrap();
+        let probe_args = std::fs::read_to_string(d.join("probe-args")).unwrap();
+        if want_tr.is_empty() {
+            assert!(!tr_args.contains("--host-max-wave") && !tr_args.contains("--no-rdna"), "{tr_args}");
+        } else {
+            assert!(tr_args.contains(want_tr), "{tr_args}");
+        }
+        if want_probe.is_empty() {
+            assert!(!probe_args.contains("--subgroup-size"), "{probe_args}");
+        } else {
+            assert!(probe_args.contains(want_probe), "{probe_args}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// INVARIANT (#266): [`Tools::with_derivatives`] reaches the probe's command line.
