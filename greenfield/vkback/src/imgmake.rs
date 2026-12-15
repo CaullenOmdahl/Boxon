@@ -687,182 +687,29 @@ impl VulkanBackend {
             let Some(&piece) = self.res.arena_of.get(&img.image) else {
                 continue;
             };
-            if piece.0 != src_blk
-                || img.mem != vk::DeviceMemory::null()
-                || img.depth
-                || (img.desc.flags & 7) != 0
-                || self.res.arena.is_fresh(img.image)
-                || self.texback.has_job(id)
-                || self.res.texw.dirty.contains(&id)
-            {
+            if piece.0 != src_blk || !self.can_relocate_streamed(id, &img) {
                 continue;
             }
-            let slots_ok = self.res.img_slots.get(&id).is_none_or(|slots| {
-                slots
-                    .iter()
-                    .all(|&s| self.res.slot_img.get(s as usize) != Some(&id) || self.slot_addr_of(s).is_some())
-            });
-            if slots_ok {
-                victims.push((id, img));
-                planned_bytes += piece.2;
-            }
+            victims.push((id, img));
+            planned_bytes += piece.2;
         }
         if victims.is_empty() {
             return;
         }
-        let (async_buf, async_len) = self.d.async_families_buf();
-        let async_fams = &async_buf[..async_len];
         let mut moved = 0usize;
         for (id, old_img) in victims {
-            let Some(pool_key) = self.res.img_pool.take_live_key(old_img.image) else {
-                continue;
-            };
-            let unbound = pool_key.unbound();
-            let mut ci = vk::ImageCreateInfo::default()
-                .flags(unbound.flags)
-                .image_type(unbound.image_type)
-                .format(unbound.format)
-                .extent(vk::Extent3D {
-                    width: unbound.extent[0],
-                    height: unbound.extent[1],
-                    depth: unbound.extent[2],
-                })
-                .mip_levels(unbound.mip_levels)
-                .array_layers(unbound.array_layers)
-                .samples(unbound.samples)
-                .tiling(unbound.tiling)
-                .usage(unbound.usage)
-                .initial_layout(vk::ImageLayout::UNDEFINED);
-            if unbound.sharing_concurrent && async_fams.len() > 1 {
-                ci = ci
-                    .sharing_mode(vk::SharingMode::CONCURRENT)
-                    .queue_family_indices(async_fams);
-            }
-            let (new_image, req) = if let Some(pre) = self.res.img_pool.take_precreated(&unbound) {
-                pre
-            } else {
-                let Ok(im) = (unsafe { self.d.dev.create_image(&ci, None) }) else {
-                    self.res.img_pool.track_live(old_img.image, pool_key);
-                    break;
-                };
-                let r = unsafe { self.d.dev.get_image_memory_requirements(im) };
-                (im, r)
-            };
-            let Some((dst_mem, dst_off, dst_piece)) = self.res.arena.alloc_existing_excluding(
-                pool_key.mem_ty,
-                false,
-                req,
-                completed,
-                src_blk,
-            ) else {
-                self.res.img_pool.track_live(old_img.image, pool_key);
-                unsafe {
-                    self.d.dev.destroy_image(new_image, None);
-                }
-                break;
-            };
-            if unsafe { self.d.dev.bind_image_memory(new_image, dst_mem, dst_off) }.is_err() {
-                self.res.img_pool.track_live(old_img.image, pool_key);
-                self.res.arena.free(dst_piece);
-                unsafe {
-                    self.d.dev.destroy_image(new_image, None);
-                }
+            if self
+                .relocate_streamed_image(
+                    id,
+                    old_img,
+                    crate::tiering::RelocateTarget::CompactVram { src_blk },
+                    completed,
+                    "streamed texture compacted out of sparse arena block (#194)",
+                )
+                .is_none()
+            {
                 break;
             }
-            let aspect = aspect_of(old_img.fmt, false);
-            let sub_range = vk::ImageSubresourceRange::default()
-                .aspect_mask(aspect)
-                .level_count(vk::REMAINING_MIP_LEVELS)
-                .layer_count(vk::REMAINING_ARRAY_LAYERS);
-            let mut regions = Vec::with_capacity(unbound.mip_levels as usize);
-            for mip in 0..unbound.mip_levels {
-                let sub = vk::ImageSubresourceLayers::default()
-                    .aspect_mask(aspect)
-                    .mip_level(mip)
-                    .base_array_layer(0)
-                    .layer_count(unbound.array_layers);
-                regions.push(
-                    vk::ImageCopy::default()
-                        .src_subresource(sub)
-                        .dst_subresource(sub)
-                        .extent(vk::Extent3D {
-                            width: (unbound.extent[0] >> mip).max(1),
-                            height: (unbound.extent[1] >> mip).max(1),
-                            depth: (unbound.extent[2] >> mip).max(1),
-                        }),
-                );
-            }
-            let old_handle = old_img.image;
-            let copy_ok = self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| unsafe {
-                let pre = [
-                    vk::ImageMemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
-                        .old_layout(vk::ImageLayout::GENERAL)
-                        .new_layout(vk::ImageLayout::GENERAL)
-                        .image(old_handle)
-                        .subresource_range(sub_range),
-                    vk::ImageMemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                        .old_layout(vk::ImageLayout::UNDEFINED)
-                        .new_layout(vk::ImageLayout::GENERAL)
-                        .image(new_image)
-                        .subresource_range(sub_range),
-                ];
-                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&pre));
-                d.dev.cmd_copy_image(
-                    cb,
-                    old_handle,
-                    vk::ImageLayout::GENERAL,
-                    new_image,
-                    vk::ImageLayout::GENERAL,
-                    &regions,
-                );
-                let post = [vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .dst_access_mask(
-                        vk::AccessFlags2::SHADER_READ
-                            | vk::AccessFlags2::TRANSFER_READ
-                            | vk::AccessFlags2::TRANSFER_WRITE,
-                    )
-                    .old_layout(vk::ImageLayout::GENERAL)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .image(new_image)
-                    .subresource_range(sub_range)];
-                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&post));
-            });
-            if copy_ok.is_err() {
-                self.res.img_pool.track_live(old_img.image, pool_key);
-                self.res.arena.free(dst_piece);
-                unsafe {
-                    self.d.dev.destroy_image(new_image, None);
-                }
-                break;
-            }
-            self.res.arena_of.insert(new_image, dst_piece);
-            self.res.arena.made(new_image, self.sync.serial + 1);
-            self.res.img_pool.track_live(new_image, pool_key);
-            let mut new_img = old_img;
-            new_img.image = new_image;
-            self.res.images.insert(id, new_img);
-            if let Some(slots) = self.res.img_slots.get(&id).cloned() {
-                for s in slots {
-                    if self.res.slot_img.get(s as usize) == Some(&id)
-                        && let Some(at) = self.slot_addr_of(s)
-                    {
-                        self.desc.uncache.push(at);
-                        self.desc.retry_slots.push(at);
-                    }
-                }
-            }
-            let old_views = self.take_views(old_img.image);
-            self.retire_image(old_img, old_views, "streamed texture compacted out of sparse arena block (#194)");
             moved += 1;
         }
         if moved > 0 {

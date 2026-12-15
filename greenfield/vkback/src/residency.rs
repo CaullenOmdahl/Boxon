@@ -665,6 +665,7 @@ impl VulkanBackend {
         }
         let completed = self.completed_serial();
         self.compact_sparse_arena_block(completed);
+        self.promote_hot_gtt_textures(completed, high_pressure);
         let reclaimed = self.reclaim_arena_with_pool(completed, high_pressure);
         if reclaimed > 0 {
             self.res.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
@@ -761,10 +762,35 @@ impl VulkanBackend {
             idle.truncate(max_evict);
         }
         idle.sort_unstable();
+        let gtt_has_room = og < -2 * pct;
+        let mut warm_count = 0usize;
+        let mut warm_bytes = 0u64;
         let mut evicted = false;
-        for (_, _, id) in idle {
+        for (_, at, id) in idle {
             if to_free <= 0 {
                 break;
+            }
+            let idle_ms = now.saturating_duration_since(at).as_millis();
+            let is_gtt = self
+                .res
+                .images
+                .get(&id)
+                .is_some_and(|img| self.res.life.is_gtt(img.image));
+            if crate::tiering::classify_eviction(
+                vram_pressure,
+                gtt_has_room,
+                is_gtt,
+                idle_ms,
+                warm_count,
+                warm_bytes,
+            ) == crate::tiering::EvictAction::WarmDemoteGtt
+                && let Some(freed) = self.try_warm_demote_idle(id, completed)
+            {
+                to_free -= freed as i64;
+                warm_count += 1;
+                warm_bytes += freed;
+                evicted = true;
+                continue;
             }
             self.res.unnamed.remove(&id);
             if !self.evictable(id) || self.res.naming.contains_key(&id) {

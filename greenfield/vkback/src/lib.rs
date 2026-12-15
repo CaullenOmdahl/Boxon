@@ -73,6 +73,7 @@ mod viewcache;
 mod residency;
 pub mod streambudget;
 mod srclife;
+mod tiering;
 mod fill;
 mod refresh;
 mod fillgpu;
