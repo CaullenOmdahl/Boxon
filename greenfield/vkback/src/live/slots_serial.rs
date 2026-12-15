@@ -155,6 +155,26 @@ impl Live {
             SerialPlan::PlacedTex(unordered, address, resource, desc) => {
                 let mut rest = [0u32; 14];
                 rest[..10].copy_from_slice(&desc);
+                let key = (!unordered && self.be.desc.index_slots && address != 0)
+                    .then(|| (address, crate::slotplan::normalize_placed_key(&resource)));
+                if let Some(k) = key
+                    && let Some(crate::state::PacedPlacedAnswer {
+                        id: Some(pid),
+                        outcome: crate::state::PacedOutcome::PacedMissing,
+                    }) = self.be.desc.paced_placed.get(&k).copied()
+                {
+                    let first = crate::slotplan::placed_first_mip(true, &desc);
+                    if let Some(cache) = self.be.write_paced_missing_slot(r.addr, fidx, pid, first) {
+                        if cache {
+                            self.slot_cache.insert_at(r.addr, fidx, r.words);
+                        } else {
+                            self.forget_slots();
+                            *stale_empty = self.stale_words.is_empty();
+                        }
+                        self.be.pf_count("slots: paced batch dedup (count only)");
+                        return true;
+                    }
+                }
                 if let Some(cache) = self.be.write_placed_texture_slot(r.addr, fidx, unordered, &resource, &rest, address) {
                     if cache {
                         self.slot_cache.insert_at(r.addr, fidx, r.words);
@@ -162,6 +182,9 @@ impl Live {
                     } else {
                         self.forget_slots();
                         *stale_empty = self.stale_words.is_empty();
+                    }
+                    if let Some(k) = key {
+                        self.record_paced_placed_outcome(k);
                     }
                     return true;
                 }
@@ -459,9 +482,141 @@ impl Live {
         }
         self.be.write_view(&sv);
         self.forget_slots();
+        if self.be.desc.index_slots
+            && let crate::slotplan::ResolvedPlan::PlacedTex { srv: true, address, resource, .. } =
+                crate::slotplan::classify_view(&self.table, r.words)
+            && address != 0
+        {
+            self.record_paced_placed_outcome((address, crate::slotplan::normalize_placed_key(resource)));
+        }
         if self.trace.is_none() && self.slot_cache.holds(r.addr, cache_words_for(r.words)) {
             self.cache_committed_view(r.addr, fast_idx, r.words);
         }
+    }
+
+    /// Records the post-commit placed-texture outcome for `key` in the current Execute's
+    /// `paced_placed` dedup map (#233). No-op outside an `index_slots` window.
+    #[inline]
+    pub(super) fn record_paced_placed_outcome(&mut self, key: (u64, [u32; 14])) {
+        if !self.be.desc.index_slots {
+            return;
+        }
+        let pid = self.be.res.placed_ids.get(&key).copied();
+        let outcome = match pid {
+            Some(id) if self.be.res.images.contains_key(&id) => crate::state::PacedOutcome::ResolvedImage,
+            Some(id) if self.be.res.lazy.contains_key(&id) => crate::state::PacedOutcome::PacedMissing,
+            _ => crate::state::PacedOutcome::FullFallback,
+        };
+        self.be.desc.paced_placed.insert(key, crate::state::PacedPlacedAnswer { id: pid, outcome });
+    }
+
+    /// Renderer-thread commit handler for [`slotprep::ChunkItem::PlacedDeferred`] (#233).
+    ///
+    /// Shares [`VulkanBackend::write_paced_missing_slot`] and
+    /// [`VulkanBackend::write_placed_texture_slot`] with serial `try_write_serial_classified` and
+    /// deduplicates repeated `(address, ResourceDesc)` pacing decisions within one Execute
+    /// `index_slots` window. Returns `true` when answered on the fast/repeat path, or `false` when
+    /// it fell through to full `slot_read_one` (counting one `fb_tex_miss` for the unique key).
+    pub(super) fn commit_placed_deferred(
+        &mut self,
+        slot: &SlotRead,
+        fidx: u32,
+        key: (u64, [u32; 14]),
+        id_hint: Option<u64>,
+        first: u32,
+        seq: u64,
+    ) -> bool {
+        let fast_idx = Some(fidx);
+        let cached = self.be.desc.paced_placed.get(&key).copied();
+        match cached {
+            Some(crate::state::PacedPlacedAnswer {
+                id: Some(pid),
+                outcome: crate::state::PacedOutcome::PacedMissing,
+            }) => {
+                if let Some(cache) = self.be.write_paced_missing_slot(slot.addr, fast_idx, pid, first) {
+                    if cache {
+                        self.slot_cache.insert_at(slot.addr, fast_idx, slot.words);
+                    } else {
+                        self.forget_slots();
+                    }
+                    self.be.pf_count("slots: paced batch dedup (count only)");
+                    return true;
+                }
+            }
+            Some(crate::state::PacedPlacedAnswer {
+                id: Some(_),
+                outcome: crate::state::PacedOutcome::ResolvedImage,
+            }) => {
+                let classified = match crate::slotplan::classify_view(&self.table, slot.words) {
+                    crate::slotplan::ResolvedPlan::PlacedTex { srv: true, address, resource, desc } => {
+                        Some((address, *resource, *desc))
+                    }
+                    _ => None,
+                };
+                if let Some((address, resource, desc)) = classified {
+                    let mut rest = [0u32; 14];
+                    rest[..10].copy_from_slice(&desc);
+                    if let Some(cache) = self.be.write_placed_texture_slot(slot.addr, fast_idx, false, &resource, &rest, address) {
+                        if cache {
+                            self.slot_cache.insert_at(slot.addr, fast_idx, slot.words);
+                            self.cache_committed_placed_tex(slot.words, true, address, &resource, &desc);
+                        } else {
+                            self.forget_slots();
+                        }
+                        return true;
+                    }
+                }
+            }
+            Some(crate::state::PacedPlacedAnswer { outcome: crate::state::PacedOutcome::FullFallback, .. })
+            | Some(crate::state::PacedPlacedAnswer { id: None, .. }) => {}
+            None => {
+                let pid = id_hint.or_else(|| self.be.res.placed_ids.get(&key).copied());
+                if let Some(pid) = pid
+                    && !self.be.res.targets_at.contains_key(&key.0)
+                    && !self.be.res.images.contains_key(&pid)
+                    && let Some(cache) = self.be.write_paced_missing_slot(slot.addr, fast_idx, pid, first)
+                {
+                    if cache {
+                        self.slot_cache.insert_at(slot.addr, fast_idx, slot.words);
+                    } else {
+                        self.forget_slots();
+                    }
+                    self.be.desc.paced_placed.insert(
+                        key,
+                        crate::state::PacedPlacedAnswer {
+                            id: Some(pid),
+                            outcome: crate::state::PacedOutcome::PacedMissing,
+                        },
+                    );
+                    return true;
+                }
+                if pid.is_some() {
+                    let classified = match crate::slotplan::classify_view(&self.table, slot.words) {
+                        crate::slotplan::ResolvedPlan::PlacedTex { srv: true, address, resource, desc } => {
+                            Some((address, *resource, *desc))
+                        }
+                        _ => None,
+                    };
+                    if let Some((address, resource, desc)) = classified {
+                        let mut rest = [0u32; 14];
+                        rest[..10].copy_from_slice(&desc);
+                        if let Some(cache) = self.be.write_placed_texture_slot(slot.addr, fast_idx, false, &resource, &rest, address) {
+                            if cache {
+                                self.slot_cache.insert_at(slot.addr, fast_idx, slot.words);
+                                self.cache_committed_placed_tex(slot.words, true, address, &resource, &desc);
+                            } else {
+                                self.forget_slots();
+                            }
+                            self.record_paced_placed_outcome(key);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        self.slot_read_one(slot, seq);
+        self.record_paced_placed_outcome(key);
+        false
     }
 }
 

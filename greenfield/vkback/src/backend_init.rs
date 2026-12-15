@@ -140,6 +140,7 @@ impl VulkanBackend {
                     exact_backs: 0,
                     exact_copies: 0,
                     index_slots: false,
+                    paced_placed: HashMap::default(),
                     uncache: vec![],
                     retry_slots: vec![],
                     slot_retry: Default::default(),

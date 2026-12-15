@@ -458,6 +458,13 @@ impl Live {
             sampler_heaps: &self.be.desc.heaps,
             view_align,
             texel_align,
+            pacing: Some(crate::slotplan::PacingSnap {
+                lazy: &self.be.res.lazy,
+                texw: &self.be.res.texw,
+                frame_no: self.be.res.frame_no,
+                index_slots: self.be.desc.index_slots,
+                watch_sh_tex_off: crate::slotplan::watch_sh_tex_off(self.be.watch.is_some()),
+            }),
         };
         for r in slots {
             if r.addr & DEDUPED != 0 {

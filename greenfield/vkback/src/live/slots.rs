@@ -235,6 +235,13 @@ impl Live {
                         tex_epoch: me.be.desc.tex_epoch,
                         sampler_epoch,
                         sampler_epoch_ok,
+                        pacing: Some(crate::slotplan::PacingSnap {
+                            lazy: &me.be.res.lazy,
+                            texw: &me.be.res.texw,
+                            frame_no: me.be.res.frame_no,
+                            index_slots: me.be.desc.index_slots,
+                            watch_sh_tex_off,
+                        }),
                     };
                     let n_chunks = prepare_slots_parallel_into(&snap, s, threads, chunks);
                     me.be.pf("slots: parallel prep", tp);
@@ -386,13 +393,14 @@ impl Live {
         let total_tex: usize = chunks.iter().map(|c| c.tex_count).sum();
         let total_null: usize = chunks.iter().map(|c| c.null_count).sum();
         let total_null_already: usize = chunks.iter().map(|c| c.null_already_count).sum();
+        let total_placed_deferred: usize = chunks.iter().map(|c| c.placed_deferred_count).sum();
         let total_fb: usize = chunks.iter().map(|c| c.fallback_count).sum();
         let total_fb_uav_depth: usize = chunks.iter().map(|c| c.fb_uav_depth).sum();
         let total_fb_uav_target: usize = chunks.iter().map(|c| c.fb_uav_target).sum();
         let total_fb_uav_no_view: usize = chunks.iter().map(|c| c.fb_uav_no_view).sum();
         let total_fb_uav_no_placed: usize = chunks.iter().map(|c| c.fb_uav_no_placed).sum();
         let total_fb_uav_other: usize = chunks.iter().map(|c| c.fb_uav_other).sum();
-        let total_fb_tex_miss: usize = chunks.iter().map(|c| c.fb_tex_miss).sum();
+        let mut total_fb_tex_miss: usize = chunks.iter().map(|c| c.fb_tex_miss).sum();
         let total_fb_buf_no_idx: usize = chunks.iter().map(|c| c.fb_buf_no_idx).sum();
         let total_fb_buf_hook: usize = chunks.iter().map(|c| c.fb_buf_hook).sum();
         let total_fb_buf_no_res: usize = chunks.iter().map(|c| c.fb_buf_no_res).sum();
@@ -404,13 +412,13 @@ impl Live {
         self.be.pf_count_n("slots: items Tex (count only)", total_tex as u64);
         self.be.pf_count_n("slots: items Null (count only)", total_null as u64);
         self.be.pf_count_n("slots: items NullAlready (count only)", total_null_already as u64);
+        self.be.pf_count_n("slots: items PlacedDeferred (count only)", total_placed_deferred as u64);
         self.be.pf_count_n("slots: items Fallback (count only)", total_fb as u64);
         self.be.pf_count_n("slots: fb_uav_depth (count only)", total_fb_uav_depth as u64);
         self.be.pf_count_n("slots: fb_uav_target (count only)", total_fb_uav_target as u64);
         self.be.pf_count_n("slots: fb_uav_no_view (count only)", total_fb_uav_no_view as u64);
         self.be.pf_count_n("slots: fb_uav_no_placed (count only)", total_fb_uav_no_placed as u64);
         self.be.pf_count_n("slots: fb_uav_other (count only)", total_fb_uav_other as u64);
-        self.be.pf_count_n("slots: fb_tex_miss (count only)", total_fb_tex_miss as u64);
         self.be.pf_count_n("slots: fb_buf_no_idx (count only)", total_fb_buf_no_idx as u64);
         self.be.pf_count_n("slots: fb_buf_hook (count only)", total_fb_buf_hook as u64);
         self.be.pf_count_n("slots: fb_buf_no_res (count only)", total_fb_buf_no_res as u64);
@@ -429,6 +437,7 @@ impl Live {
         let mut batched_nav = 0u64;
         let mut batched_az = 0u64;
         let mut fb_dur = std::time::Duration::ZERO;
+        let mut placed_def_dur = std::time::Duration::ZERO;
         let mut tex_dur = std::time::Duration::ZERO;
         let mut aside_dur = std::time::Duration::ZERO;
         let mut bailed_at: Option<usize> = None;
@@ -452,7 +461,8 @@ impl Live {
                         | ChunkItem::NullAlready { addr, .. }
                         | ChunkItem::AddrZero { addr, .. }
                         | ChunkItem::HitHook { addr, .. } => (addr, false),
-                        ChunkItem::Fallback { slot_idx, .. } => (slots[slot_idx as usize].addr, false),
+                        ChunkItem::PlacedDeferred { slot_idx, .. }
+                        | ChunkItem::Fallback { slot_idx, .. } => (slots[slot_idx as usize].addr, false),
                     };
                     self.slot_cache.prefetch(na);
                     if is_buf {
@@ -761,6 +771,33 @@ impl Live {
                         retry_empty = self.be.desc.slot_retry.is_empty();
                         sample_az = self.be.hot_counts.addr_zero_sampling();
                     }
+                    ChunkItem::PlacedDeferred { slot_idx, hits_before, fidx, key_idx, id, first, .. } => {
+                        let tp = crate::tick::Tick::now();
+                        let key = chunk.placed_keys[key_idx as usize];
+                        let fast = self.commit_placed_deferred(&slots[slot_idx as usize], fidx, key, id, first, seq);
+                        retry_empty = self.be.desc.slot_retry.is_empty();
+                        sample_nav = self.be.hot_counts.not_a_view_sampling();
+                        sample_az = self.be.hot_counts.addr_zero_sampling();
+                        if self.be.desc.stride_owed.is_some() {
+                            self.be.stride_zeros_owed();
+                        }
+                        if fast {
+                            placed_def_dur += tp.elapsed();
+                        } else {
+                            total_fb_tex_miss += 1;
+                            fb_dur += tp.elapsed();
+                        }
+                        if commit_invalidated(stale_gen0, self.stale_gen, base_rep0, self.be.res.base_replaced) {
+                            self.bail_chunk_sharded(chunk, ii);
+                            hits += hits_before;
+                            committed_chunks = ci;
+                            bailed_at = Some(chunk.base_idx);
+                            if self.be.res.base_replaced != base_rep0 {
+                                self.sync_fast_view_heaps();
+                            }
+                            break 'outer;
+                        }
+                    }
                     ChunkItem::Fallback { slot_idx, hits_before } => {
                         let tf = crate::tick::Tick::now();
                         self.slot_read_one(&slots[slot_idx as usize], seq);
@@ -875,8 +912,12 @@ impl Live {
         let ta = crate::tick::Tick::now();
         self.be.flush_aside_batch();
         aside_dur += ta.elapsed();
+        self.be.pf_count_n("slots: fb_tex_miss (count only)", total_fb_tex_miss as u64);
         if !fast_dur.is_zero() {
             self.be.pf_add("slots:  commit: fast_parallel", fast_dur);
+        }
+        if !placed_def_dur.is_zero() {
+            self.be.pf_add("slots:  commit: placed_deferred", placed_def_dur);
         }
         if !fb_dur.is_zero() {
             self.be.pf_add("slots:  commit: fallback (slot_read_one)", fb_dur);
@@ -1171,6 +1212,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
 
         let serial = prepare_slots_chunk(&snap, &slots, 0);
@@ -1190,6 +1232,17 @@ mod tests {
         for c in &parallel {
             for &it in &c.items {
                 let normalized = match it {
+                    ChunkItem::PlacedDeferred { slot_idx, hits_before, fidx, key_idx, id, first, paced_hint } => {
+                        ChunkItem::PlacedDeferred {
+                            slot_idx,
+                            hits_before: chunk_hits_acc + hits_before,
+                            fidx,
+                            key_idx,
+                            id,
+                            first,
+                            paced_hint,
+                        }
+                    }
                     ChunkItem::Fallback { slot_idx, hits_before } => {
                         ChunkItem::Fallback { slot_idx, hits_before: chunk_hits_acc + hits_before }
                     }
@@ -1298,6 +1351,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
 
         let size = 64u32;
@@ -1396,6 +1450,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
 
         let bad_words = [0x3fb3_3333, 1, 2];
@@ -1555,6 +1610,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
 
         let addr = heap_start + 64;
@@ -1676,6 +1732,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
 
         // Slot 1 holds image_slots bit: overwriting with inline CBV emits Buf { clear_img: true }.
@@ -1806,6 +1863,7 @@ mod tests {
             tex_epoch: 0,
             sampler_epoch: 0,
             sampler_epoch_ok: false,
+            pacing: None,
         };
         let uav_words = [VIEW_TAG, 0, 1];
         let srv_words = [VIEW_TAG, 1, 1];
@@ -1909,6 +1967,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
         let bad = [0x3f80_0000, 0, 0];
         let out = prepare_slots_chunk(&snap, &[SlotRead { addr: heap_start + 5 * 32, words: bad }], 0);
@@ -2034,6 +2093,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
         let payload = (0x5000_0000u64 & ((1 << 47) - 1)) | (64u64 << 47);
         let cbv_words = [VIEW_TAG, payload as u32, ((payload >> 32) as u32) | (1 << 30)];
@@ -2132,6 +2192,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
         let w_srv = [VIEW_TAG, 0, 1];
         let w_uav = [VIEW_TAG, 1, 2];
@@ -2285,6 +2346,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
         let w_zero = [VIEW_TAG, 0, 1];
         let w_gone = [VIEW_TAG, 1, 2];
@@ -2405,6 +2467,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
         let mut reads1 = Vec::with_capacity(1024);
         for i in 0..1024u32 {
@@ -2568,6 +2631,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
         let mut chunks = Vec::new();
         let n_chunks = prepare_slots_parallel_into(&snap, &reads, 8, &mut chunks);
@@ -2760,6 +2824,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
 
         let w_srv = [VIEW_TAG, 0, 1];
@@ -2875,6 +2940,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
 
         let out = prepare_slots_chunk(
@@ -3070,6 +3136,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
 
         let out = prepare_slots_chunk(
@@ -3241,6 +3308,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
         let out_unknown = prepare_slots_chunk(&snap_unknown, &reads, 0);
         assert_eq!(out_unknown.fallback_count, 2);
@@ -3453,6 +3521,7 @@ mod tests {
                 placed_keys: &EMPTY_PLACED_KEYS,
                 tex_keys: &EMPTY_TEX_KEYS,
                 sampler_epoch_ok: true,
+            pacing: None,
             };
             prepare_slots_chunk(&snap, &[SlotRead { addr: heap_start + 32, words: placed_w }], 0)
         };
@@ -3561,6 +3630,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
         let out_paced = prepare_slots_chunk(&snap_paced, &[SlotRead { addr: heap_start + 32, words: placed_w }], 0);
         assert_eq!(out_paced.fast_tex_count, 0);
@@ -3665,6 +3735,7 @@ mod tests {
                 placed_keys: &EMPTY_PLACED_KEYS,
                 tex_keys: &EMPTY_TEX_KEYS,
                 sampler_epoch_ok: true,
+            pacing: None,
             };
             prepare_slots_chunk(
                 &snap,
@@ -3987,6 +4058,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
 
         let reads = vec![
@@ -4208,6 +4280,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
+            pacing: None,
         };
 
         let reads = vec![
@@ -4369,6 +4442,7 @@ mod tests {
             placed_keys: &EMPTY_PLACED_KEYS,
             tex_keys: &tex_keys,
             sampler_epoch_ok: true,
+            pacing: None,
         };
 
         let out = prepare_slots_chunk(&snap, &[SlotRead { addr: heap_start + 64, words: [VIEW_TAG, 0, 1] }], 0);
@@ -4481,6 +4555,7 @@ mod tests {
                 tex_epoch: 0,
                 sampler_epoch: 0,
                 sampler_epoch_ok: true,
+            pacing: None,
             };
             let chunks = prepare_slots_parallel(&snap, &slots, threads);
             let total_fast_nulls: usize = chunks.iter().map(|c| c.fast_null_count).sum();
@@ -4563,5 +4638,334 @@ mod tests {
         }
         assert!(slot_cache.holds(heap_start, NON_VIEW_WORDS));
         assert!(slot_cache.holds(heap_start + 3071 * 32, NON_VIEW_WORDS));
+    }
+
+    #[test]
+    fn parallel_prep_dedups_same_batch_paced_placed_repeats_233() {
+        let heap_start = 0x9000_0000u64;
+        let heap_slots = 64u32;
+        let heap_end = heap_start + u64::from(heap_slots) * 32;
+        let view_heaps = vec![(heap_start, heap_end, 0u32)];
+
+        let mut res_256 = [0u32; 14];
+        res_256[0] = 3;
+        res_256[4] = 256;
+        res_256[6] = 256;
+        res_256[7] = (1u32 << 16) | 1;
+        res_256[8] = 28;
+        let mut res_other = res_256;
+        res_other[4] = 512;
+
+        let srv_desc = [28, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut rest = [0u32; 14];
+        rest[..10].copy_from_slice(&srv_desc);
+        let mut table = ViewTable::default();
+        // shape 0: placed SRV for res_256
+        table.shapes.push((false, res_256, rest));
+        // shape 1: placed SRV at same address with different ResourceDesc
+        table.shapes.push((false, res_other, rest));
+        // shape 2: placed UAV for res_256
+        table.shapes.push((true, res_256, rest));
+        // entry 0: resource-texture SRV miss (resource 77)
+        table.entries.push((frame::views::View::Shader { resource: 77, desc: Some(srv_desc) }, 1));
+
+        let key_256 = crate::slotplan::normalize_placed_key(&res_256);
+        let rd_256 = crate::ResourceDesc { dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array: 1, mips: 1, format: 28, samples: 1, quality: 0, layout: 0, flags: 0 };
+        let pid = 0x8000_0000_0000_0001u64;
+        let mut placed_ids = HashMap::default();
+        placed_ids.insert((0x4000, key_256), pid);
+        let mut lazy = HashMap::default();
+        lazy.insert(pid, (rd_256, frame::texture::TexKey::Placed { address: 0x4000, desc: key_256 }));
+
+        let mut texw = crate::texwatch::TexWatch::default();
+        for _ in 0..crate::texwatch::INDEX_PLACED_MAX_COUNT {
+            texw.index_placed_record(7, 0);
+        }
+        // Slot 5 is inside active-root headroom.
+        texw.active_root_ranges.push((heap_start + 5 * 32, heap_start + 6 * 32));
+
+        let placed_words = |shape_id: u64, addr: u64| -> [u32; 3] {
+            let payload = (shape_id << 40) | (addr & ((1u64 << 40) - 1));
+            let generation = (2u32 << 30) | ((payload >> 32) as u32 & ((1u32 << 30) - 1));
+            [frame::views::VIEW_TAG, payload as u32, generation]
+        };
+        let mut cache = crate::slotcache::Paged::<[u32; 3]>::default();
+        cache.set_fast_heaps(&view_heaps);
+        let stale_words = HashMap::default();
+        let buffers = HashMap::default();
+        let mut known = crate::fx::HashSet::default();
+        known.insert(77);
+        let placed_keys = HashMap::default();
+        let tex_keys = std::collections::BTreeMap::new();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let images = HashMap::default();
+        let views = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
+        let bits = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+
+        let make_snap = |index_slots: bool, watch_sh_tex_off: bool| SlotPrepSnap {
+            slot_cache: cache.snap(),
+            stale_words: &stale_words,
+            table: &table,
+            view_heaps: &view_heaps,
+            buffers: &buffers,
+            gone_ids: &EMPTY_GONE,
+            known: &known,
+            placed_ids: &placed_ids,
+            placed_keys: &placed_keys,
+            tex_keys: &tex_keys,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            nulls: &EMPTY_NULLS,
+            partial_min_lod: &partial_min_lod,
+            read_hooks: &bits,
+            image_slots: &bits,
+            uav_image_slots: &bits,
+            non_null_slots: &bits,
+            buffer_slots: &bits,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            slot_cache_fast_len: cache.fast_len(),
+            view_addr_fast_len: 0,
+            bits_words_len: 0,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
+            view_align: 16,
+            texel_align: 16,
+            fast_aside: true,
+            has_strides: false,
+            index_slots,
+            min_lod_supported: false,
+            watch_sh_tex_off,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: [0, 0],
+            desc_dsz: [64, 64],
+            desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
+            paced_set: &EMPTY_PACED,
+            structure_views: &EMPTY_STRUCT_VIEWS,
+            sampler_cache: &EMPTY_SAMPLERS,
+            sampler_heaps: &EMPTY_HEAPS,
+            sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
+            sampler_epoch_ok: true,
+            pacing: Some(crate::slotplan::PacingSnap {
+                lazy: &lazy,
+                texw: &texw,
+                frame_no: 7,
+                index_slots,
+                watch_sh_tex_off,
+            }),
+        };
+
+        // 4 distinct slots naming the same paced placed SRV + 1 same-address/different-desc + 1 active-root + 1 UAV + 1 resource tex miss.
+        let slots = vec![
+            SlotRead { addr: heap_start, words: placed_words(0, 0x4000) },
+            SlotRead { addr: heap_start + 32, words: placed_words(0, 0x4000) },
+            SlotRead { addr: heap_start + 64, words: placed_words(0, 0x4000) },
+            SlotRead { addr: heap_start + 96, words: placed_words(0, 0x4000) },
+            SlotRead { addr: heap_start + 128, words: placed_words(1, 0x4000) }, // different desc
+            SlotRead { addr: heap_start + 160, words: placed_words(0, 0x4000) }, // active-root headroom
+            SlotRead { addr: heap_start + 192, words: placed_words(2, 0x4000) }, // UAV
+            SlotRead { addr: heap_start + 224, words: [frame::views::VIEW_TAG, 0, 1] }, // resource tex miss
+        ];
+        let snap = make_snap(true, true);
+        let out = prepare_slots_chunk(&snap, &slots, 0);
+        assert_eq!(out.placed_deferred_count, 6);
+        assert_eq!(out.fallback_count, 2, "only UAV + resource-tex miss emit worker Fallback");
+        assert_eq!(out.fb_tex_miss, 1, "worker fb_tex_miss counts only the resource-tex miss, not paced placed repeats");
+        // Slots 0..4 are paced_hint=true; slot 4 (different desc) and slot 5 (active root) are paced_hint=false.
+        for i in 0..4 {
+            assert!(matches!(out.items[i], ChunkItem::PlacedDeferred { paced_hint: true, id: Some(id), .. } if id == pid));
+        }
+        assert!(matches!(out.items[4], ChunkItem::PlacedDeferred { paced_hint: false, id: None, .. }));
+        assert!(matches!(out.items[5], ChunkItem::PlacedDeferred { paced_hint: false, id: Some(id), .. } if id == pid));
+        assert!(matches!(out.items[6], ChunkItem::Fallback { slot_idx: 6, .. }));
+        assert!(matches!(out.items[7], ChunkItem::Fallback { slot_idx: 7, .. }));
+
+        // Watch-on or !index_slots never emit PlacedDeferred.
+        let out_watch = prepare_slots_chunk(&make_snap(true, false), &slots[..4], 0);
+        assert_eq!(out_watch.placed_deferred_count, 0);
+        assert_eq!(out_watch.fallback_count, 4);
+        let out_no_idx = prepare_slots_chunk(&make_snap(false, true), &slots[..4], 0);
+        assert_eq!(out_no_idx.placed_deferred_count, 0);
+        assert_eq!(out_no_idx.fallback_count, 4);
+    }
+
+    /// Needs a Vulkan device. Rule 7 parity test: parallel `prepare_slots_chunk` +
+    /// `commit_prepared_chunks` and serial `slot_reads_fast_serial` produce identical `paced_set`,
+    /// `paced_buckets`, `shown`, `slot_img`, `slot_cache`, and `paced_placed` state with zero
+    /// full `slot_read_one` fallback for repeated paced placed SRVs.
+    #[test]
+    fn parallel_and_serial_paced_repeats_have_identical_state_233() {
+        let mk_live = |tag: &str| -> (Live, std::path::PathBuf, Vec<SlotRead>) {
+            let tmp = std::env::temp_dir().join(format!("vkback-233-parity-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).unwrap();
+            let tools = crate::Tools::offline(
+                crate::shader::Containers::Store(None),
+                tmp.join("tr.sqlite"),
+                tmp.join("translate-dir"),
+                tmp.join("dxil-probe"),
+            );
+            let cfg = crate::Config { tools, capture: tmp.clone(), shaders: Vec::new(), skip_upload: Default::default(), heap_slots: 64, heap_addrs: Default::default() };
+            let be = crate::VulkanBackend::new(cfg).expect("VulkanBackend::new");
+            let mut live = Live::new(be, Box::new(|_| {}));
+            let heap_start = 0x9000_0000u64;
+            live.be.register_descriptor_heap(1, 0, 64, Some(heap_start), 1, &[]);
+            live.sync_fast_view_heaps();
+            live.be.res.frame_no = 7;
+            live.be.index_slots_begin();
+
+            let mut res_256 = [0u32; 14];
+            res_256[0] = 3;
+            res_256[4] = 256;
+            res_256[6] = 256;
+            res_256[7] = (1u32 << 16) | 1;
+            res_256[8] = 28;
+            let srv_desc = [28, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+            let mut rest = [0u32; 14];
+            rest[..10].copy_from_slice(&srv_desc);
+            live.table.shapes.push((false, res_256, rest));
+
+            let key = crate::slotplan::normalize_placed_key(&res_256);
+            let rd = crate::ResourceDesc { dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array: 1, mips: 1, format: 28, samples: 1, quality: 0, layout: 0, flags: 0 };
+            let pid = 0x8000_0000_0000_0001u64;
+            live.be.res.placed_ids.insert((0x4000, key), pid);
+            live.be.res.lazy.insert(pid, (rd, frame::texture::TexKey::Placed { address: 0, desc: key }));
+            for _ in 0..crate::texwatch::INDEX_PLACED_MAX_COUNT {
+                live.be.index_placed_record(&rd, 0);
+            }
+
+            let words = [frame::views::VIEW_TAG, 0x4000, 2u32 << 30];
+            let slots = (0..4u64)
+                .map(|i| SlotRead { addr: heap_start + i * 32, words })
+                .collect();
+            (live, tmp, slots)
+        };
+
+        // Run serial first, snapshot its state, and drop its VulkanBackend before creating
+        // the parallel backend so peak test VRAM stays bounded under parallel `cargo test`.
+        let (s_queued, s_paced_set, s_shown0, s_slot_img, s_paced_placed, s_holds) = {
+            let (mut serial_live, tmp_s, slots_s) = mk_live("serial");
+            serial_live.slot_reads_fast_serial(&slots_s, 1);
+            let s_queued: Vec<u64> = serial_live.be.res.texw.paced_buckets.iter().flatten().copied().collect();
+            let s_paced_set = serial_live.be.res.texw.paced_set.clone();
+            let s_shown0 = serial_live.be.res.shown.0.clone();
+            let s_slot_img = serial_live.be.res.slot_img.clone();
+            let s_paced_placed = serial_live.be.desc.paced_placed.clone();
+            let s_holds: Vec<bool> = slots_s.iter().map(|s| serial_live.slot_cache.holds(s.addr, s.words)).collect();
+            serial_live.be.index_slots_end();
+            assert!(serial_live.be.desc.paced_placed.is_empty());
+            drop(serial_live);
+            let _ = std::fs::remove_dir_all(&tmp_s);
+            (s_queued, s_paced_set, s_shown0, s_slot_img, s_paced_placed, s_holds)
+        };
+
+        let (mut par_live, tmp_p, slots_p) = mk_live("parallel");
+
+        // Parallel prep + commit path.
+        let counts = crate::desc_counts(par_live.be.slot_cap());
+        let watch_sh_tex_off = crate::slotplan::watch_sh_tex_off(par_live.be.watch.is_some());
+        let snap = SlotPrepSnap {
+            slot_cache: par_live.slot_cache.snap(),
+            stale_words: &par_live.stale_words,
+            table: &par_live.table,
+            view_heaps: &par_live.be.desc.view_heaps,
+            buffers: &par_live.be.res.buffers,
+            gone_ids: &par_live.be.res.gone_ids,
+            known: &par_live.known,
+            placed_ids: &par_live.be.res.placed_ids,
+            placed_keys: &par_live.be.res.placed_keys,
+            tex_keys: &par_live.be.res.tex_keys,
+            targets_at: &par_live.be.res.targets_at,
+            held_from: &par_live.be.res.held_from,
+            images: &par_live.be.res.images,
+            views: &par_live.be.res.views,
+            nulls: &par_live.be.res.nulls,
+            partial_min_lod: &par_live.be.res.life.partial_min_lod,
+            read_hooks: &par_live.be.desc.read_hooks,
+            image_slots: &par_live.be.desc.image_slots,
+            uav_image_slots: &par_live.be.desc.uav_image_slots,
+            non_null_slots: &par_live.be.desc.non_null_slots,
+            buffer_slots: &par_live.be.desc.buffer_slots,
+            instance: Some(&par_live.be.d.instance),
+            phys: par_live.be.d.phys,
+            heap_slots: par_live.be.slot_cap(),
+            strides_cap: par_live.be.desc.non_null_slots.bit_cap(),
+            slot_cache_fast_len: par_live.slot_cache.fast_len(),
+            view_addr_fast_len: par_live.be.desc.view_addr.fast_len(),
+            bits_words_len: 0,
+            retry_bloom: par_live.be.desc.slot_retry.bloom_snapshot(),
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: par_live.be.desc.stride_owed.is_none(),
+            view_align: par_live.be.view_align(),
+            texel_align: par_live.be.texel_align(),
+            fast_aside: par_live.be.can_fast_aside_buf(),
+            has_strides: par_live.be.desc.strides.is_some(),
+            index_slots: par_live.be.desc.index_slots,
+            min_lod_supported: par_live.be.d.min_lod,
+            watch_sh_tex_off,
+            fresh_images: par_live.be.res.arena.fresh_images(),
+            img_blobs: &par_live.be.desc.img_blobs,
+            slot_img: &par_live.be.res.slot_img,
+            shown0: &par_live.be.res.shown.0,
+            desc_boff: [par_live.be.desc.boff.first().copied().unwrap_or(0), par_live.be.desc.boff.get(1).copied().unwrap_or(0)],
+            desc_dsz: [par_live.be.desc.dsz[0], par_live.be.desc.dsz[1]],
+            desc_cnt: [counts[0], counts[1]],
+            paced_set: &par_live.be.res.texw.paced_set,
+            structure_views: par_live.be.rtas.structure_views_map(),
+            sampler_cache: &par_live.be.desc.sampler_cache,
+            sampler_heaps: &par_live.be.desc.heaps,
+            sampler_size: par_live.be.desc.sampler_size,
+            view_cache: &par_live.be.desc.view_cache,
+            tex_epoch: par_live.be.desc.tex_epoch,
+            sampler_epoch: par_live.be.desc.sampler_epoch,
+            sampler_epoch_ok: true,
+            pacing: Some(crate::slotplan::PacingSnap {
+                lazy: &par_live.be.res.lazy,
+                texw: &par_live.be.res.texw,
+                frame_no: par_live.be.res.frame_no,
+                index_slots: par_live.be.desc.index_slots,
+                watch_sh_tex_off,
+            }),
+        };
+        let mut chunk = prepare_slots_chunk(&snap, &slots_p, 0);
+        assert_eq!(chunk.placed_deferred_count, 4);
+        assert_eq!(chunk.fallback_count, 0, "Rule 7: zero worker fallback for paced placed repeats");
+        assert_eq!(chunk.fb_tex_miss, 0, "Rule 7: zero worker fb_tex_miss for paced placed repeats");
+        let bailed = par_live.commit_prepared_chunks(&slots_p, std::slice::from_mut(&mut chunk), 1, 1);
+        assert_eq!(bailed, None);
+
+        // Rule 7 parity assertions: identical paced queues, shown/slot_img, cache, and dedup map.
+        let p_queued: Vec<u64> = par_live.be.res.texw.paced_buckets.iter().flatten().copied().collect();
+        assert_eq!(s_queued, p_queued);
+        assert_eq!(p_queued.len(), 4);
+        assert_eq!(s_paced_set, par_live.be.res.texw.paced_set);
+        assert_eq!(s_shown0, par_live.be.res.shown.0);
+        assert_eq!(s_slot_img, par_live.be.res.slot_img);
+        assert_eq!(s_paced_placed, par_live.be.desc.paced_placed);
+        assert!(par_live.be.res.images.is_empty());
+        for (i, s) in slots_p.iter().enumerate() {
+            assert_eq!(s_holds[i], par_live.slot_cache.holds(s.addr, s.words));
+            assert!(par_live.slot_cache.holds(s.addr, s.words));
+        }
+
+        par_live.be.index_slots_end();
+        assert!(par_live.be.desc.paced_placed.is_empty());
+        drop(par_live);
+        let _ = std::fs::remove_dir_all(&tmp_p);
     }
 }

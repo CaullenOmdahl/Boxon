@@ -520,6 +520,8 @@ impl VulkanBackend {
 
     /// Whether an `index_slots` write of slot `addr` must not make `rd` now: over budget, and
     /// neither a target nor a `<= 128x128` packed tail, which are never deferred (#210).
+    // INVARIANT (#233): tiny textures answer to time budget only; packed tails are never deferred;
+    // per-slot pacing queue keyed by slot addr is not the texture-identity dedup map.
     pub(crate) fn index_placed_defers(&mut self, rd: &ResourceDesc, addr: u64) -> bool {
         (rd.flags & 7) == 0 && !is_packed_tail_sized(rd) && self.index_placed_over_budget_rd(rd, addr)
     }
@@ -641,6 +643,35 @@ impl VulkanBackend {
         self.res.life.next_in_gtt = prev_gtt;
         drain_paced_slots(&mut self.res.texw, &mut self.desc.uncache, &mut self.desc.retry_slots, self.res.frame_no, can_place);
     }
+}
+
+/// Read-only equivalent of [`VulkanBackend::index_placed_over_budget_rd`] for parallel workers
+/// and Stage 1 purity checks (#233).
+#[inline]
+pub(crate) fn index_placed_over_budget_rd_ro(
+    texw: &crate::texwatch::TexWatch,
+    frame_no: u64,
+    rd: &ResourceDesc,
+    addr: u64,
+) -> bool {
+    if is_tiny_placed(rd) {
+        texw.is_index_placed_over_time_budget_for(frame_no, addr)
+    } else {
+        texw.is_index_placed_over_budget_for(frame_no, addr)
+    }
+}
+
+/// Read-only equivalent of [`VulkanBackend::index_placed_defers`] (#233).
+// INVARIANT (#233): tiny textures answer to time budget only; packed tails are never deferred;
+// per-slot pacing queue keyed by slot addr is not the texture-identity dedup map.
+#[inline]
+pub(crate) fn index_placed_defers_ro(
+    texw: &crate::texwatch::TexWatch,
+    frame_no: u64,
+    rd: &ResourceDesc,
+    addr: u64,
+) -> bool {
+    (rd.flags & 7) == 0 && !is_packed_tail_sized(rd) && index_placed_over_budget_rd_ro(texw, frame_no, rd, addr)
 }
 
 /// Whether no paced slot is queued in any bucket (stale entries of promoted slots included).
@@ -1174,10 +1205,15 @@ mod tests {
         assert_eq!(tail_fallback_first(&desc(3, 256, 256, 1, 1, 98), 0, false, true), None, "no tail to show");
     }
 
+    /// Serializes `VulkanBackend::new` tests in this module so parallel `cargo test` threads
+    /// do not simultaneously allocate multiple 512 MiB Vulkan buffers and exhaust VRAM.
+    static VK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Needs a Vulkan device. Every further slot of a paced texture is queued and answered
     /// without the full write path; one with budget headroom is not.
     #[test]
     fn further_slots_of_a_paced_texture_skip_the_full_write_233() {
+        let _guard = VK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("vkback-placed-paced-repeat-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
@@ -1219,6 +1255,188 @@ mod tests {
         // Active-draw headroom (#210): the full path makes it.
         be.set_active_root_tables(&[a]);
         assert_eq!(be.write_placed_texture_slot(a, Some(1), false, &words, &rest, address), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn paced_readonly_predicate_matches_backend_budget_233() {
+        use super::{index_placed_defers_ro, index_placed_over_budget_rd_ro, is_packed_tail_sized, is_tiny_placed};
+        use crate::texwatch::{ACTIVE_DRAW_PLACED_BONUS_COUNT, ACTIVE_DRAW_PLACED_BONUS_US, INDEX_PLACED_MAX_COUNT, INDEX_PLACED_MAX_US};
+
+        let tiny_1d = desc(2, 13, 1, 1, 1, 28);
+        let packed_2d = desc(3, 128, 128, 1, 1, 28);
+        let large_2d = desc(3, 256, 256, 1, 1, 28);
+        let mut target_2d = desc(3, 256, 256, 1, 1, 28);
+        target_2d.flags = 1;
+        let mut msaa_2d = desc(3, 256, 256, 1, 1, 28);
+        msaa_2d.samples = 4;
+        let unknown_fmt = desc(3, 256, 256, 1, 1, 0);
+        let descs = [&tiny_1d, &packed_2d, &large_2d, &target_2d, &msaa_2d, &unknown_fmt];
+
+        let mut tw = TexWatch::default();
+        tw.active_root_ranges.push((0x8000, 0x9000));
+        let states: &[(u64, u32, u64)] = &[
+            (1, 0, 0),
+            (1, INDEX_PLACED_MAX_COUNT, 0),
+            (1, INDEX_PLACED_MAX_COUNT + ACTIVE_DRAW_PLACED_BONUS_COUNT, 0),
+            (1, 0, INDEX_PLACED_MAX_US),
+            (1, 0, INDEX_PLACED_MAX_US + ACTIVE_DRAW_PLACED_BONUS_US),
+        ];
+
+        for &(pf, made, us) in states {
+            tw.placed_frame = pf;
+            tw.placed_index_made = made;
+            tw.placed_index_us = us;
+            for frame_no in [pf, pf + 1] {
+                for addr in [0x1000u64, 0x8020u64] {
+                    for &rd in &descs {
+                        let mut tw_mut = TexWatch::default();
+                        tw_mut.active_root_ranges = tw.active_root_ranges.clone();
+                        tw_mut.placed_frame = pf;
+                        tw_mut.placed_index_made = made;
+                        tw_mut.placed_index_us = us;
+                        let expected_over = if is_tiny_placed(rd) {
+                            tw_mut.index_placed_over_time_budget_for(frame_no, addr)
+                        } else {
+                            tw_mut.index_placed_over_budget_for(frame_no, addr)
+                        };
+                        let expected_defers = (rd.flags & 7) == 0 && !is_packed_tail_sized(rd) && expected_over;
+                        assert_eq!(index_placed_over_budget_rd_ro(&tw, frame_no, rd, addr), expected_over);
+                        assert_eq!(index_placed_defers_ro(&tw, frame_no, rd, addr), expected_defers);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Needs a Vulkan device. Verifies `paced_placed` is cleared at `index_slots_begin` and `index_slots_end`.
+    #[test]
+    fn paced_batch_map_is_cleared_between_executes_233() {
+        let _guard = VK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("vkback-placed-batch-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tools = crate::Tools::offline(
+            crate::shader::Containers::Store(None),
+            tmp.join("tr.sqlite"),
+            tmp.join("translate-dir"),
+            tmp.join("dxil-probe"),
+        );
+        let cfg = crate::Config { tools, capture: tmp.clone(), shaders: Vec::new(), skip_upload: Default::default(), heap_slots: 64, heap_addrs: Default::default() };
+        let mut be = crate::VulkanBackend::new(cfg).expect("VulkanBackend::new");
+
+        let key = (0x4000u64, [3u32; 14]);
+        be.index_slots_begin();
+        assert!(be.desc.index_slots);
+        assert!(be.desc.paced_placed.is_empty());
+        be.desc.paced_placed.insert(key, crate::state::PacedPlacedAnswer { id: Some(1), outcome: crate::state::PacedOutcome::PacedMissing });
+        assert_eq!(be.desc.paced_placed.len(), 1);
+        be.index_slots_end();
+        assert!(!be.desc.index_slots);
+        assert!(be.desc.paced_placed.is_empty(), "index_slots_end must clear paced_placed");
+
+        be.desc.paced_placed.insert(key, crate::state::PacedPlacedAnswer { id: Some(1), outcome: crate::state::PacedOutcome::PacedMissing });
+        be.index_slots_begin();
+        assert!(be.desc.paced_placed.is_empty(), "index_slots_begin must clear paced_placed");
+        be.index_slots_end();
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Needs a Vulkan device. Verifies `write_paced_missing_slot` revalidates and returns `None`
+    /// whenever state changes so the full path runs.
+    #[test]
+    fn paced_repeat_revalidates_and_falls_back_on_state_change_233() {
+        let _guard = VK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("vkback-placed-reval-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tools = crate::Tools::offline(
+            crate::shader::Containers::Store(None),
+            tmp.join("tr.sqlite"),
+            tmp.join("translate-dir"),
+            tmp.join("dxil-probe"),
+        );
+        let cfg = crate::Config { tools, capture: tmp.clone(), shaders: Vec::new(), skip_upload: Default::default(), heap_slots: 64, heap_addrs: Default::default() };
+        let mut be = crate::VulkanBackend::new(cfg).expect("VulkanBackend::new");
+        be.res.frame_no = 7;
+        be.live = true;
+        be.desc.index_slots = true;
+
+        let rd = desc(3, 256, 256, 1, 1, 28);
+        let mut words = [0u32; 14];
+        words[0] = rd.dimension;
+        let key = crate::slotplan::normalize_placed_key(&words);
+        let (address, id) = (0x4000u64, 0x8000_0000_0000_0002u64);
+        let slot_a = 0x9000_0000u64;
+        be.res.placed_ids.insert((address, key), id);
+        be.res.lazy.insert(id, (rd, frame::texture::TexKey::Placed { address: 0, desc: key }));
+        for _ in 0..crate::texwatch::INDEX_PLACED_MAX_COUNT {
+            be.index_placed_record(&rd, 0);
+        }
+        assert_eq!(be.write_paced_missing_slot(slot_a, Some(1), id, 0), Some(true));
+
+        // 1. Active-root headroom -> returns None (full path).
+        be.set_active_root_tables(&[slot_a]);
+        assert_eq!(be.write_paced_missing_slot(slot_a, Some(1), id, 0), None);
+        be.set_active_root_tables(&[]);
+
+        // 2. Tail fallback becomes available (2048x1024 12-mip BC7) -> returns None.
+        let rd_big = desc(3, 2048, 1024, 1, 12, 98);
+        be.res.lazy.insert(id, (rd_big, frame::texture::TexKey::Placed { address: 0, desc: key }));
+        assert_eq!(be.write_paced_missing_slot(slot_a, Some(1), id, 0), None);
+        be.res.lazy.insert(id, (rd, frame::texture::TexKey::Placed { address: 0, desc: key }));
+
+        // 3. Budget refills on next present -> returns None.
+        be.res.frame_no = 8;
+        assert_eq!(be.write_paced_missing_slot(slot_a, Some(1), id, 0), None);
+        be.res.frame_no = 7;
+
+        // 4. Lazy entry removed (e.g. image created or gone) -> returns None.
+        be.res.lazy.remove(&id);
+        assert_eq!(be.write_paced_missing_slot(slot_a, Some(1), id, 0), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Needs a Vulkan device. Verifies `held_from[id] > first` with no resident image still takes
+    /// `write_paced_missing_slot` instead of re-entering full `write_slot` via `write_paced_clamped_slot`.
+    #[test]
+    fn paced_repeat_does_not_reenter_full_path_for_held_from_without_image_233() {
+        let _guard = VK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("vkback-placed-held-noimg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tools = crate::Tools::offline(
+            crate::shader::Containers::Store(None),
+            tmp.join("tr.sqlite"),
+            tmp.join("translate-dir"),
+            tmp.join("dxil-probe"),
+        );
+        let cfg = crate::Config { tools, capture: tmp.clone(), shaders: Vec::new(), skip_upload: Default::default(), heap_slots: 64, heap_addrs: Default::default() };
+        let mut be = crate::VulkanBackend::new(cfg).expect("VulkanBackend::new");
+        be.res.frame_no = 7;
+        be.live = true;
+        be.desc.index_slots = true;
+
+        let rd = desc(3, 256, 256, 1, 1, 28);
+        let mut words = [0u32; 14];
+        words[0] = rd.dimension;
+        let key = crate::slotplan::normalize_placed_key(&words);
+        let (address, id) = (0x4000u64, 0x8000_0000_0000_0003u64);
+        let slot_a = 0x9000_0000u64;
+        be.res.placed_ids.insert((address, key), id);
+        be.res.lazy.insert(id, (rd, frame::texture::TexKey::Placed { address: 0, desc: key }));
+        be.res.held_from.insert(id, 4); // held_from=4 > first=0, with NO resident image
+        for _ in 0..crate::texwatch::INDEX_PLACED_MAX_COUNT {
+            be.index_placed_record(&rd, 0);
+        }
+
+        let rest = [0u32; 14];
+        assert_eq!(be.write_placed_texture_slot(slot_a, Some(1), false, &words, &rest, address), Some(true));
+        let queued: Vec<u64> = be.res.texw.paced_buckets.iter().flatten().copied().collect();
+        assert_eq!(queued, vec![slot_a]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
