@@ -49,8 +49,8 @@ use crate::config::{
 use crate::desktop::sanitize_home_in_text;
 use crate::gpu::{
     AutoTuneReport, HardwareReport, MeasuredGpuProbe, SessionTuneSuggestion, TuneGoal,
-    detect_hardware, probe_gpu_throughput, probe_system_profile, recommend_settings_measured,
-    resolve_selected_gpu, suggest_from_session,
+    detect_hardware, probe_gpu_throughput_with_progress, probe_system_profile,
+    recommend_settings_measured, resolve_selected_gpu, suggest_from_session,
 };
 use crate::library::{DiscoveryReport, TitleEntry, discover_library};
 use crate::presets::{self, PortablePreset, PresetOrigin};
@@ -691,7 +691,7 @@ impl AppCore {
     }
 
     /// Re-reads the latest live config, merges only Auto-Tune's recommended fields, saves the
-    /// `"Measured"` preset, and persists the merged config.
+    /// `"Measured"` (or `"Hardware Quick-Check"` when unmeasured) preset, and persists the merged config.
     pub(crate) fn finalize_measured_auto_tune(
         &self,
         profile: &crate::gpu::SystemProfile,
@@ -703,11 +703,16 @@ impl AppCore {
         let latest_cfg = self.config();
         let report = recommend_settings_measured(&latest_cfg, profile, &probe, goal);
 
+        let (preset_name, preset_origin) = if probe.measured {
+            ("Measured", PresetOrigin::Measured)
+        } else {
+            ("Hardware Quick-Check", PresetOrigin::Yours)
+        };
         let saved_preset = presets::save_user_preset(
             &self.config_dir,
-            "Measured",
+            preset_name,
             &report.config,
-            PresetOrigin::Measured,
+            preset_origin,
         )
         .map_err(|e| e.to_string())?;
         let mut final_cfg = report.config.clone();
@@ -728,13 +733,7 @@ impl AppCore {
         ))
     }
 
-    /// Runs the measured headless Vulkan GPU micro-benchmark + settings recommendation,
-    /// saves it as the `"Measured"` preset, and applies it to config (#339).
-    pub fn run_measured_auto_tune(
-        &self,
-        goal: TuneGoal,
-        display_hint: Option<(u32, u32, u32)>,
-    ) -> Result<(AutoTuneReport, MeasuredGpuProbe, PortablePreset), String> {
+    fn resolve_hardware_for_tune(&self) -> HardwareReport {
         let cfg = self.config();
         let preferred_gpu =
             (!cfg.gpu_selector.trim().is_empty()).then_some(cfg.gpu_selector.as_str());
@@ -754,8 +753,36 @@ impl AppCore {
         }
         hw.selected_gpu = resolve_selected_gpu(&hw.gpus, preferred_gpu);
         *self.hardware.lock().unwrap_or_else(|e| e.into_inner()) = hw.clone();
+        hw
+    }
 
-        let probe = probe_gpu_throughput(hw.selected_gpu.as_deref());
+    /// Runs an instantaneous hardware/VRAM quick-check (no GPU benchmark) and applies conservative
+    /// heuristic settings labeled `"Hardware Quick-Check"` (#483).
+    pub fn run_hardware_quick_check(
+        &self,
+        goal: TuneGoal,
+        display_hint: Option<(u32, u32, u32)>,
+    ) -> Result<(AutoTuneReport, MeasuredGpuProbe, PortablePreset), String> {
+        let hw = self.resolve_hardware_for_tune();
+        let probe = MeasuredGpuProbe::default();
+        *self
+            .measured_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(probe.clone());
+        let profile = probe_system_profile(&hw, display_hint);
+        self.finalize_measured_auto_tune(&profile, probe, goal)
+    }
+
+    /// Runs the multi-stage headless Vulkan GPU benchmark + settings recommendation while streaming
+    /// stage progress strings to `on_progress`, saves the `"Measured"` preset, and applies it (#339, #483).
+    pub fn run_measured_auto_tune_with_progress(
+        &self,
+        goal: TuneGoal,
+        display_hint: Option<(u32, u32, u32)>,
+        on_progress: impl FnMut(&str),
+    ) -> Result<(AutoTuneReport, MeasuredGpuProbe, PortablePreset), String> {
+        let hw = self.resolve_hardware_for_tune();
+        let probe = probe_gpu_throughput_with_progress(hw.selected_gpu.as_deref(), on_progress);
         *self
             .measured_probe
             .lock()
@@ -763,6 +790,17 @@ impl AppCore {
 
         let profile = probe_system_profile(&hw, display_hint);
         self.finalize_measured_auto_tune(&profile, probe, goal)
+    }
+
+    /// Runs the multi-stage headless Vulkan GPU benchmark + settings recommendation without progress
+    /// callbacks (#339, #483).
+    #[allow(dead_code)] // Convenience wrapper for headless/test callers
+    pub fn run_measured_auto_tune(
+        &self,
+        goal: TuneGoal,
+        display_hint: Option<(u32, u32, u32)>,
+    ) -> Result<(AutoTuneReport, MeasuredGpuProbe, PortablePreset), String> {
+        self.run_measured_auto_tune_with_progress(goal, display_hint, |_| {})
     }
 
     pub fn clear_shader_cache(&self) -> Result<(usize, u64, String), String> {

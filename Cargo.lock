@@ -724,6 +724,7 @@ version = "0.16.5"
 dependencies = [
  "anyhow",
  "arboard",
+ "ash",
  "boxon-core",
  "boxon-formats",
  "boxon-game",
