@@ -177,6 +177,9 @@ impl VulkanBackend {
                     held_from: HashMap::new(),
                     targets_at: BTreeMap::new(),
                     target_ids: HashMap::new(),
+                    target_va: HashMap::new(),
+                    target_last_used: HashMap::new(),
+                    pressure_win: std::cell::Cell::new(crate::residency::PressureWindowStats::default()),
                     shown: Default::default(),
                     kept_shown: HashMap::new(),
                     slot_img: Vec::new(),
@@ -1288,6 +1291,7 @@ impl VulkanBackend {
     /// path's `RtvRecord::host_desc` makes the host view (an undescribed record: mip 0, slice 0,
     /// the resource's format). Returns the view, the mip's extent and the layers it covers.
     pub(crate) fn attach_view(&mut self, t: &TargetRef) -> Result<(vk::ImageView, vk::Extent2D, u32), String> {
+        self.touch_target(t.resource);
         let (image, fmt, mip, layer, layers, ext, aspect) = self.target_sub(t)?;
         let ty = if layers > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
         let key = (ViewKey { image, ty, fmt, mip, mips: 1, layer, layers, min_lod: 0, comps: 0 }, aspect.as_raw());
