@@ -367,11 +367,21 @@ impl<'a> Lower<'a> {
         let leave = self.binary(36, leave, far[2]);
         let from = self.binary(35, enter, fzero);
         // Ordered compares: a NaN anywhere is a miss.
+        // INVARIANT (#228): On RDNA hosts (`host_rdna() != 0`), `OEQ(bx[0], bx[0])`
+        // lowers directly to `v_cmp_eq_f32` (wide boxes) and fuses with
+        // `legacyF16ToF32` into `v_cmp_eq_f16` (half boxes), preserving NaN
+        // rejection while avoiding the integer bitmask `abs(bits) <= 0x7f800000`
+        // sequence. Non-RDNA hosts keep the integer bitmask fallback so aggressive
+        // fast-math drivers cannot fold `fcmp oeq x, x` to `true`.
         let through = self.s.m.cmp(c, pred::OGE, leave, from);
         let before = self.s.m.cmp(c, pred::OLT, enter, ray.extent);
-        let off = self.is_nan_f32(bx[0]);
-        let on = self.s.m.bool(true);
-        let on = self.s.m.bin(c, Bin::Xor, off, on);
+        let on = if crate::emit::lower::host_rdna() != 0 {
+            self.s.m.cmp(c, pred::OEQ, bx[0], bx[0])
+        } else {
+            let off = self.is_nan_f32(bx[0]);
+            let yes = self.s.m.bool(true);
+            self.s.m.bin(c, Bin::Xor, off, yes)
+        };
         let hit = self.s.m.bin(c, Bin::And, through, before);
         let hit = self.s.m.bin(c, Bin::And, hit, on);
         let child = self.s.m.cmp(c, pred::NE, child_id, none);

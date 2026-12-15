@@ -1006,4 +1006,48 @@ pub(crate) mod tests {
             }
         }
     }
+
+    /// Regression test for `#228`: ordered self-equality (`OEQ(x, x)`) matches
+    /// `!is_nan_f32(x)` across normal values, subnormals, signed zeros,
+    /// infinities, and quiet/signaling NaNs in both f32 and widened f16 forms.
+    #[test]
+    fn bvh_slab_ordered_self_eq_matches_not_nan_228() {
+        let bitmask_not_nan = |x: f32| -> bool { (x.to_bits() & 0x7fff_ffff) <= 0x7f80_0000 };
+        let f32_cases = [
+            0.0f32,
+            -0.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+            f32::MAX,
+            -f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7fc0_0001),
+            f32::from_bits(0xffc0_0000),
+            f32::from_bits(0x7f80_0001),
+            f32::from_bits(0xffff_ffff),
+        ];
+        for x in f32_cases {
+            assert_eq!(
+                x == x,
+                bitmask_not_nan(x),
+                "f32 bits={:#010x}",
+                x.to_bits()
+            );
+        }
+        // Exhaustively verify every 16-bit half-float bit pattern after widening.
+        for bits in 0u16..=u16::MAX {
+            let widened = half_to_f32(bits);
+            let half_is_nan = (bits & 0x7c00) == 0x7c00 && (bits & 0x03ff) != 0;
+            assert_eq!(
+                widened == widened,
+                !half_is_nan,
+                "f16 bits={bits:#06x} widened={:#010x}",
+                widened.to_bits()
+            );
+        }
+    }
 }
