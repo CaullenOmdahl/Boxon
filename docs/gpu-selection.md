@@ -48,10 +48,12 @@ the loader's own settings (`VK_DRIVER_FILES`) if it matters.
 "Able to run the engine" is a fixed list of hard requirements (`gpusel::Caps::missing`):
 
 - always: Vulkan 1.3, a graphics+compute queue family;
-- umem (title memory): on Unix, `VK_KHR_external_memory_fd` and `VK_EXT_external_memory_dma_buf`
-  (on Windows, `VK_EXT_external_memory_host`, matching `umem::os_win`), plus `sparseBinding` +
-  `sparseResidencyBuffer`, a non-graphics queue family with sparse binding, and
-  `bufferDeviceAddressCaptureReplay`;
+- umem (title memory): on Unix, `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`,
+  and `bufferDeviceAddressCaptureReplay` (pinned high-canonical `BIAS_REQUEST` sparse windows); on
+  Windows, `VK_EXT_external_memory_host` (matching `umem::os_win`; sparse windows use driver-assigned
+  VAs because WDDM rejects unreserved high-canonical `opaqueCaptureAddress`, `#490`). Both platforms
+  require `sparseBinding` + `sparseResidencyBuffer` and a non-graphics queue family with sparse
+  binding;
 - on Unix, umem also needs a **CPU `mmap` of an exported dma-buf**: while it lists the devices, umem makes a
   64 KiB exportable buffer on each non-software device that offers both export extensions, exports
   its dma-buf, maps it `PROT_READ | PROT_WRITE`, `MAP_SHARED`, and frees everything (a temporary
