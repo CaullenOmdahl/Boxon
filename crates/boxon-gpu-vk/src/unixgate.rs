@@ -331,6 +331,11 @@ pub unsafe fn dispatch(f: Dispatcher, funcs: u64, op: u32, args: *mut c_void) ->
 
 /// The process is ending: refuses further calls and waits (2 s at most) for those under way.
 /// Later calls do nothing.
+///
+/// INVARIANT (#513): `lifecycle::end()` sets `boxon_core::live_config::mark_shutting_down()`
+/// before calling `close()`, and `vk_hle/umem.rs` + `boxon-loader/src/crash.rs` consult both
+/// flags so still-running title threads never turn refused drain-window calls into false
+/// `0x80000003` crash reports.
 pub fn close() {
     if CLOSED.swap(true, SeqCst) {
         return;

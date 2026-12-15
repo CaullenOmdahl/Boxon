@@ -55,6 +55,17 @@ mod windows;
 #[cfg(windows)]
 pub mod write_sites;
 
+/// Returns `true` when crash reporting and fatal abort paths should be suppressed in favor of
+/// a clean exit (`0`) because intentional process shutdown (`lifecycle::end`) is active (#513).
+///
+/// Active-session exceptions (`shutting_down == false`) MUST always return `false` so genuine
+/// crashes continue to write full crash reports.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[inline]
+pub(crate) fn should_suppress_shutdown_crash(shutting_down: bool) -> bool {
+    shutting_down
+}
+
 #[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, on_crash, report_crashes,
@@ -81,3 +92,20 @@ pub use windows::{
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.
 pub const DLL_PROCESS_DETACH: u32 = 0;
+
+#[cfg(test)]
+mod shutdown_crash_tests {
+    use super::should_suppress_shutdown_crash;
+
+    #[test]
+    fn shutdown_flag_suppresses_crash_reporting_only_when_shutting_down_513() {
+        assert!(
+            !should_suppress_shutdown_crash(false),
+            "active-session exceptions must still report normally"
+        );
+        assert!(
+            should_suppress_shutdown_crash(true),
+            "shutdown-phase exceptions must suppress crash reporting and exit cleanly"
+        );
+    }
+}

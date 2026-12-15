@@ -27,7 +27,9 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadStackLimits, TerminateProcess,
+};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -58,6 +60,11 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         let _ = HOST.set(host());
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            // INVARIANT (#513): Suppress shutdown-phase panics and exit cleanly with code 0.
+            if crate::should_suppress_shutdown_crash(boxon_core::live_config::is_shutting_down()) {
+                // SAFETY: intentional process shutdown is already in progress (`lifecycle::end`).
+                unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+            }
             print(info);
             append_to_log(&format!(
                 "Boxon: panic on thread {:?}: {info}\n{}",
@@ -461,6 +468,13 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
     }
     if FATAL.contains(&code) {
+        // INVARIANT (#513): Suppress shutdown-phase exceptions (e.g. `0x80000003` while
+        // `unixgate::close()` drains) and exit cleanly with code 0; active-session exceptions
+        // (`!is_shutting_down()`) continue reporting unchanged.
+        if crate::should_suppress_shutdown_crash(boxon_core::live_config::is_shutting_down()) {
+            // SAFETY: intentional process shutdown is already in progress (`lifecycle::end`).
+            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        }
         let to_file =
             code == EXCEPTION_BREAKPOINT && LOG_FIRST_CHANCE_BREAKPOINTS.load(Ordering::Relaxed);
         // SAFETY: as above.
@@ -475,6 +489,11 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    // INVARIANT (#513): Suppress shutdown-phase unhandled exceptions and exit cleanly with code 0.
+    if crate::should_suppress_shutdown_crash(boxon_core::live_config::is_shutting_down()) {
+        // SAFETY: intentional process shutdown is already in progress (`lifecycle::end`).
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    }
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
 }

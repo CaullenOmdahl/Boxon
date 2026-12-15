@@ -1,13 +1,15 @@
 //! Live configuration bridge shared across `boxon-hle`, `boxon-gpu-vk`, and `boxon-loader`.
 //!
 //! Holds lock-free atomics for overlay open state (zero-cost relaxed check in `gameinput.rs`),
-//! live render scale, live FPS limit / frame pacing interval, and `overlay.conf` startup defaults.
+//! intentional process shutdown (`#513`), live render scale, live FPS limit / frame pacing
+//! interval, and `overlay.conf` startup defaults.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static RENDER_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 static FPS_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
 static FRAME_INTERVAL_NS: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -47,6 +49,21 @@ pub fn is_overlay_open() -> bool {
 /// Updates whether the live configuration overlay is currently open.
 pub fn set_overlay_open(open: bool) {
     OVERLAY_OPEN.store(open, Ordering::Relaxed);
+}
+
+/// Marks that intentional process shutdown (`lifecycle::end`) has begun (#513).
+///
+/// INVARIANT (#513): Must be set before `before_process_end()` / `unixgate::close()` so
+/// still-running title threads and crash handlers recognize shutdown-phase teardown and
+/// exit cleanly with code `0` instead of emitting false `0x80000003` crash reports.
+pub fn mark_shutting_down() {
+    SHUTTING_DOWN.store(true, Ordering::Release);
+}
+
+/// Returns `true` once intentional process shutdown has begun (#513).
+#[inline]
+pub fn is_shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::Acquire)
 }
 
 /// Registers the loader hook called when render scale changes live mid-scene.
@@ -1025,5 +1042,14 @@ console_profile = series-x
         assert_eq!(CALLS.load(Ordering::Relaxed), 1);
 
         QUIT_HOOK.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn shutdown_flag_starts_false_and_transitions_on_mark_513() {
+        SHUTTING_DOWN.store(false, Ordering::Release);
+        assert!(!is_shutting_down());
+        mark_shutting_down();
+        assert!(is_shutting_down());
+        SHUTTING_DOWN.store(false, Ordering::Release);
     }
 }
