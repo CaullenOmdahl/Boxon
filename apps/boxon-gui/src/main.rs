@@ -19,6 +19,7 @@
 mod backend;
 mod config;
 mod controllers;
+mod crash;
 mod desktop;
 mod gamepad;
 mod gpu;
@@ -133,10 +134,21 @@ fn main() {
     // blocking on Wine GPU probes or recursive library scans so the window shows immediately.
     backend::register_ui_event_loop_thread();
     let core = Arc::new(backend::AppCore::new_deferred());
+    let data_dir = core.data_dir();
+    // INVARIANT (#474): salvage any pending panic breadcrumb or stale active-session sentinel
+    // BEFORE rotating `launcher.log`, writing the new `active-session.json`, or starting any
+    // warm/game launch that could overwrite `vk.log` or `last-session.log`.
+    core.salvage_pending_crash_on_startup();
+    crash::init_launcher_log(&data_dir);
+    crash::install_panic_hook(data_dir.clone());
+    let _session_guard = crash::ActiveSessionGuard::enter(data_dir.clone());
+
     let app = match BoxonApp::new() {
         Ok(a) => a,
         Err(err) => {
-            eprintln!("Failed to initialize Boxon UI window: {err}");
+            let msg = format!("Failed to initialize Boxon UI window: {err}");
+            eprintln!("{msg}");
+            crash::record_fatal_error(&data_dir, "slint-init", &msg);
             std::process::exit(1);
         }
     };
@@ -146,7 +158,9 @@ fn main() {
     });
 
     if let Err(err) = app.show().and_then(|()| slint::run_event_loop_until_quit()) {
-        eprintln!("Boxon UI exited with error: {err}");
+        let msg = format!("Boxon UI exited with error: {err}");
+        eprintln!("{msg}");
+        crash::record_fatal_error(&data_dir, "slint-event-loop", &msg);
         std::process::exit(1);
     }
 }

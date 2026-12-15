@@ -157,7 +157,7 @@ pub(crate) fn apply_report_tag(existing: &str, tag: &str) -> String {
 pub(crate) fn infer_report_kind(notes: &str) -> &'static str {
     if notes.contains("[Hardware Verification]") {
         "compat"
-    } else if notes.contains("[Crash]") {
+    } else if notes.contains("[Crash]") || notes.contains("[CRASH]") {
         "crash"
     } else if notes.contains("[Visual]") {
         "visual"
