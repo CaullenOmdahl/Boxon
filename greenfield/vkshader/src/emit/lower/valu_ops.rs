@@ -1100,6 +1100,14 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     return int(self, r);
                 }
+                if self.local && self.local_any && self.exchange.is_none() {
+                    // INVARIANT (#497): Last-resort Wave32 fallback (`LOCAL_ANY`) without
+                    // `exchange` (e.g. indirect exit): clamp lane index to host 32-lane wave.
+                    let k31 = self.s.m.i32(31);
+                    let here = self.s.m.bin(self.cur, Bin::And, lane, k31);
+                    let r = self.read_lane(a, here);
+                    return int(self, r);
+                }
                 let r = self.read_lane(a, lane);
                 int(self, r)
             }
