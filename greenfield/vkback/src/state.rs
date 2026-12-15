@@ -50,6 +50,25 @@ impl TimelineEpoch {
     }
 }
 
+/// Per-Execute placed-texture pacing resolution outcome cached by
+/// `(address, normalize_placed_key(resource))` during an `index_slots` window (#233).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PacedOutcome {
+    /// Texture had no resident image and was refused by the pacing budget.
+    PacedMissing,
+    /// Texture has a resident image (already resident or created/tail-fallback'd during this Execute).
+    ResolvedImage,
+    /// Texture fell through to full `slot_read_one` without becoming paced-missing or resident.
+    FullFallback,
+}
+
+/// Cached per-Execute placed-texture resolution entry (#233).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PacedPlacedAnswer {
+    pub(crate) id: Option<u64>,
+    pub(crate) outcome: PacedOutcome,
+}
+
 /// Bindless descriptor-buffer, heap, slot-tracking, sampler, exact-view, and depth-twin state
 /// owned by [`crate::VulkanBackend`] (`be.desc`).
 pub struct DescriptorState {
@@ -115,6 +134,13 @@ pub struct DescriptorState {
     pub exact_copies: u64,
     /// True while writing index-picked resync slots rather than draw-table slots.
     pub index_slots: bool,
+    /// Per-Execute placed-texture SRV pacing dedup map keyed by
+    /// `(address, normalize_placed_key(resource))` during an `index_slots` window (#233).
+    // INVARIANT (#233): the paced-placed dedup map is keyed by
+    // `(address, normalize_placed_key(resource))` and lives only for one Execute `index_slots`
+    // window; clearing at `index_slots_begin`/`end` is required; `paced_set` remains per
+    // descriptor slot address.
+    pub(crate) paced_placed: HashMap<(u64, [u32; 14]), PacedPlacedAnswer>,
     pub uncache: Vec<u64>,
     pub retry_slots: Vec<u64>,
     pub(crate) slot_retry: backoff::Backoff,

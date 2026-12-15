@@ -100,11 +100,15 @@ impl VulkanBackend {
                 let &pid = self.res.placed_ids.get(&(address, key_words))?;
                 let first = crate::slotplan::placed_first_mip(!unordered, rest[..10].try_into().unwrap());
                 let repeat = !unordered && self.desc.index_slots && self.live && watch_sh_tex_off(self.watch.is_some());
+                // INVARIANT (#233): when no resident image exists, `held_from > first` must not
+                // bypass `write_paced_missing_slot` into `write_paced_clamped_slot` (which would
+                // return `None` and re-enter full `write_slot`). Resident lower-mip images still
+                // route through `write_paced_clamped_slot`.
+                if !self.res.images.contains_key(&pid) {
+                    return if repeat { self.write_paced_missing_slot(addr, fast_idx, pid, first) } else { None };
+                }
                 if self.res.held_from.get(&pid).is_some_and(|&h| first < h) {
                     return if repeat { self.write_paced_clamped_slot(addr, fast_idx, pid, rest[..10].try_into().unwrap()) } else { None };
-                }
-                if repeat && !self.res.images.contains_key(&pid) {
-                    return self.write_paced_missing_slot(addr, fast_idx, pid, first);
                 }
                 pid
             }
@@ -120,10 +124,15 @@ impl VulkanBackend {
     /// A further SRV slot of a placed texture that has no image and that the budget still refuses:
     /// what `write_slot` does for a paced slot, without resolving the view, parsing the
     /// description or asking for VRAM room again. `lazy` holds what the first refusal parsed.
-    // INVARIANT (#233): one paced texture does not send every further slot that names it through
-    // `write_slot`. Whatever would make an image (budget headroom, a tail fallback #210, a lower
-    // first level, a source that went) returns `None` for the full path.
-    fn write_paced_missing_slot(&mut self, addr: u64, fast_idx: Option<u32>, id: u64, first: u32) -> Option<bool> {
+    // INVARIANT (#233): parallel slotprep commit and serial slot_reads share this repeat helper;
+    // return None whenever the full path would make an image (budget headroom, a tail fallback
+    // #210, a lower first level, a source that went, or an image that appeared), preserve prev
+    // SRV/null, queue only the current slot address in paced_buckets, and keep the
+    // `Some(!has_valid_prev)` cache rule unchanged.
+    pub(crate) fn write_paced_missing_slot(&mut self, addr: u64, fast_idx: Option<u32>, id: u64, first: u32) -> Option<bool> {
+        if !self.desc.index_slots || !self.live || !watch_sh_tex_off(self.watch.is_some()) || self.res.images.contains_key(&id) {
+            return None;
+        }
         let &(rd, _) = self.res.lazy.get(&id)?;
         if !self.index_placed_defers(&rd, addr) || self.lazy_source_gone(id) {
             return None;

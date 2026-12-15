@@ -121,6 +121,18 @@ pub(super) enum ChunkItem {
     NullPresharded { addr: u64, fidx: u32, cache_fast: bool, words: [u32; 3], kind: NullKind, clear_img: bool },
     NullAlready { addr: u64, fidx: u32, cache_fast: bool, words: [u32; 3], kind: NullKind },
     AddrZero { addr: u64, fidx: Option<u32>, words: [u32; 3], len: u64 },
+    /// Placed SRV lacking a ready view in `SlotPrepSnap` during an `index_slots` window (#233):
+    /// deferred to the renderer-side placed/pacing dedup handler instead of counting `fb_tex_miss`
+    /// and running serial `slot_read_one` per slot.
+    PlacedDeferred {
+        slot_idx: u32,
+        hits_before: u64,
+        fidx: u32,
+        key_idx: u32,
+        id: Option<u64>,
+        first: u32,
+        paced_hint: bool,
+    },
     Fallback { slot_idx: u32, hits_before: u64 },
 }
 
@@ -166,6 +178,10 @@ pub(super) struct ChunkOut {
     /// `(buf_addr, len)` for non-CBV UAV buffer views (`!cbv && kind == 1 && len > 0`) emitted by
     /// this chunk, drained into `shadow_gpu_written` before `aside` flushes (`#312`, `#349`).
     pub(super) uav_bufs: Vec<(u64, u64)>,
+    /// Side table of `(address, normalize_placed_key(resource))` keys indexed by
+    /// [`ChunkItem::PlacedDeferred::key_idx`] so `ChunkItem` stays small and `Copy` (#233).
+    pub(super) placed_keys: Vec<(u64, [u32; 14])>,
+    pub(super) placed_deferred_count: usize,
     pub(super) base_idx: usize,
     pub(super) hits: u64,
     pub(super) buf_count: usize,
@@ -217,6 +233,8 @@ impl ChunkOut {
         slot_views.clear();
         let mut uav_bufs = std::mem::take(&mut self.uav_bufs);
         uav_bufs.clear();
+        let mut placed_keys = std::mem::take(&mut self.placed_keys);
+        placed_keys.clear();
         *self = Self {
             items,
             sharded,
@@ -225,6 +243,7 @@ impl ChunkOut {
             tex_res_deltas,
             slot_views,
             uav_bufs,
+            placed_keys,
             sorted_unique: true,
             ..Default::default()
         };
@@ -287,6 +306,7 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) tex_epoch: u64,
     pub(super) sampler_epoch: u64,
     pub(super) sampler_epoch_ok: bool,
+    pub(super) pacing: Option<crate::slotplan::PacingSnap<'a>>,
 }
 
 struct ChunkState<'a, 'b> {
@@ -566,14 +586,54 @@ impl<'a, 'b> ChunkState<'a, 'b> {
             let (id, known_placed, tgt) = resolve_placed_tex_id(self.snap.targets_at, self.snap.images, self.snap.placed_ids, address, resource);
             is_target = tgt;
             res_id = id;
-            if let Some(pid) = id {
-                let first = if srv && desc[1] == 4 { desc[4].min(15) } else { 0 };
-                if (!srv || !known_placed || !self.snap.held_from.get(&pid).is_some_and(|&h| first < h))
-                    && let Some((image, view, clamped)) = resolve_existing_tex_view(self.snap, srv, pid, desc)
-                {
-                    self.push_tex(addr, idx, cache_fast, words, pid, image, view, srv, known_placed, clamped);
-                    return;
-                }
+            let first = crate::slotplan::placed_first_mip(srv, desc);
+            if let Some(pid) = id
+                && (!srv || !known_placed || !self.snap.held_from.get(&pid).is_some_and(|&h| first < h))
+                && let Some((image, view, clamped)) = resolve_existing_tex_view(self.snap, srv, pid, desc)
+            {
+                self.push_tex(addr, idx, cache_fast, words, pid, image, view, srv, known_placed, clamped);
+                return;
+            }
+            // INVARIANT (#233): a placed SRV whose placed texture is already paced/repeated must
+            // not emit a fallback or increment fb_tex_miss per slot; emit one adaptive placed item
+            // per slot and let the renderer-side helper make/revalidate the decision.
+            if srv && self.snap.index_slots && !is_target {
+                let key_words = crate::slotplan::normalize_placed_key(resource);
+                let paced_hint = res_id.is_some_and(|pid| {
+                    self.snap.pacing.is_some_and(|p| {
+                        let has_valid_prev = self.snap.image_slots.contains(idx)
+                            && !self.snap.uav_image_slots.contains(idx)
+                            && self.snap.shown0.get(idx as usize).copied().is_some_and(|raw| {
+                                raw != 0
+                                    && !self.snap.fresh_images.contains_key(
+                                        &<ash::vk::Image as ash::vk::Handle>::from_raw(raw),
+                                    )
+                            });
+                        crate::slotplan::placed_repeat_eligible(
+                            &p,
+                            self.snap.images,
+                            pid,
+                            address,
+                            &key_words,
+                            addr,
+                            first,
+                            has_valid_prev,
+                        )
+                    })
+                });
+                let key_idx = self.out.placed_keys.len() as u32;
+                self.out.placed_keys.push((address, key_words));
+                self.out.placed_deferred_count += 1;
+                self.items.push(ChunkItem::PlacedDeferred {
+                    slot_idx: fb_slot,
+                    hits_before: self.out.hits,
+                    fidx: idx,
+                    key_idx,
+                    id: res_id,
+                    first,
+                    paced_hint,
+                });
+                return;
             }
         }
         self.out.fallback_count += 1;

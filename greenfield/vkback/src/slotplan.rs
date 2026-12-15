@@ -365,6 +365,8 @@ pub(crate) fn decode_buf_view(
 
 /// Zeroes stack filler words (`1` and `13`) in a placed-resource description so distinct views over
 /// the same placed texture share one identity key (`#185`).
+// INVARIANT (#233): placed identity includes both address and normalized ResourceDesc; bare
+// address is never a pacing dedup key (same address, different desc is a different texture).
 #[inline]
 pub(crate) fn normalize_placed_key(resource: &[u32; 14]) -> [u32; 14] {
     let mut key_words = *resource;
@@ -615,6 +617,58 @@ fn classify_resource_view<'a>(srv: bool, resource: u64, desc: &'a [u32; 10]) -> 
     }
 }
 
+/// Read-only snapshot of placed-texture pacing state for parallel workers and Stage 1 purity (#233).
+#[derive(Clone, Copy)]
+pub(crate) struct PacingSnap<'a> {
+    pub(crate) lazy: &'a HashMap<u64, (ResourceDesc, frame::texture::TexKey)>,
+    pub(crate) texw: &'a crate::texwatch::TexWatch,
+    pub(crate) frame_no: u64,
+    pub(crate) index_slots: bool,
+    pub(crate) watch_sh_tex_off: bool,
+}
+
+/// Pure read-only predicate matching `VulkanBackend::write_paced_missing_slot` (#233):
+/// returns `true` when placed SRV `id` for `(address, key_words)` has no resident image,
+/// has a matching `lazy` entry, is deferred by the read-only pacing budget at `addr`, and
+/// does not qualify for a packed tail fallback (`tail_fallback_first`).
+///
+/// `lazy_source_gone` (which queries `umem` page residency) and `has_valid_prev`
+/// (`pin_prev_srv` / `arena.is_fresh`) are always revalidated on the renderer thread before commit.
+// INVARIANT (#233): placed identity includes both address and normalized ResourceDesc; bare
+// address is never a pacing dedup key (same address, different desc is a different texture).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn placed_repeat_eligible(
+    pacing: &PacingSnap<'_>,
+    images: &HashMap<u64, Img>,
+    id: u64,
+    address: u64,
+    key_words: &[u32; 14],
+    addr: u64,
+    first: u32,
+    has_valid_prev: bool,
+) -> bool {
+    if !pacing.index_slots || !pacing.watch_sh_tex_off || address == 0 || images.contains_key(&id) {
+        return false;
+    }
+    let Some((rd, key)) = pacing.lazy.get(&id) else {
+        return false;
+    };
+    let matches_key = matches!(
+        key,
+        frame::texture::TexKey::Placed { address: kaddr, desc }
+            if (*kaddr == address || *kaddr == 0) && desc == key_words
+    );
+    if !matches_key {
+        return false;
+    }
+    if !crate::placed::index_placed_defers_ro(pacing.texw, pacing.frame_no, rd, addr) {
+        return false;
+    }
+    let can_tail = pacing.texw.can_make_tail_fallback_ro(pacing.frame_no);
+    crate::placed::tail_fallback_first(rd, first, has_valid_prev, can_tail).is_none()
+}
+
 /// Read-only snapshot inputs needed by Stage 1 purity classification ([`classify_pure`]).
 #[derive(Clone, Copy)]
 pub(crate) struct PurePlanInput<'a> {
@@ -629,6 +683,7 @@ pub(crate) struct PurePlanInput<'a> {
     pub(crate) sampler_heaps: &'a HashMap<u64, Heap>,
     pub(crate) view_align: u64,
     pub(crate) texel_align: u64,
+    pub(crate) pacing: Option<PacingSnap<'a>>,
 }
 
 /// Stage 1 purity check for a single cache-miss slot (`live/execpar.rs::slot_slice_pure`).
@@ -680,7 +735,7 @@ pub(crate) fn classify_pure(
                     }))
         }
         ResolvedPlan::PlacedTex { srv, address, resource, desc } => {
-            let (id, known_placed, _) = resolve_placed_tex_id(
+            let (id, known_placed, is_target) = resolve_placed_tex_id(
                 input.targets_at,
                 input.images,
                 input.placed_ids,
@@ -690,8 +745,18 @@ pub(crate) fn classify_pure(
             match id {
                 Some(pid) => {
                     let first = placed_first_mip(srv, desc);
-                    (!known_placed || !input.held_from.get(&pid).is_some_and(|&h| first < h))
+                    if (!known_placed || !input.held_from.get(&pid).is_some_and(|&h| first < h))
                         && image_pure(pid, srv)
+                    {
+                        true
+                    } else if srv && !is_target && let Some(pacing) = input.pacing {
+                        let key_words = normalize_placed_key(resource);
+                        // Conservative `has_valid_prev = false`: pure only when even without a
+                        // previous SRV no tail fallback would be created on the full path (#233).
+                        placed_repeat_eligible(&pacing, input.images, pid, address, &key_words, addr, first, false)
+                    } else {
+                        false
+                    }
                 }
                 None => false,
             }
@@ -1017,6 +1082,7 @@ mod tests {
             sampler_heaps: &sampler_heaps,
             view_align: 16,
             texel_align: 16,
+            pacing: None,
         };
 
         assert_eq!(classify_pure(&input, 0x1000, Some(0), [0, 0, 0], |_| true, |_, _| true), Some(true));
@@ -1128,5 +1194,101 @@ mod tests {
             resolve_tex_view_key(&img, true, &desc, 0, &pml, true, false),
             TexKeyPlan::ClampedPastLast { words_past: false, .. }
         ));
+    }
+
+    #[test]
+    fn paced_batch_key_is_address_plus_normalized_desc_233() {
+        let mut lut = [0u32; 14];
+        lut[0] = 2; // 1D
+        lut[1] = 0xDEAD_BEEF; // stack filler word 1
+        lut[4] = 13;
+        lut[6] = 1;
+        lut[13] = 0xCAFE_BABE; // stack filler word 13
+
+        let mut lut_same = lut;
+        lut_same[1] = 0x1111_2222;
+        lut_same[13] = 0x3333_4444;
+
+        let mut tex2d = [0u32; 14];
+        tex2d[0] = 3; // 2D
+        tex2d[4] = 256;
+        tex2d[6] = 256;
+
+        let addr = 0x4000_0000u64;
+        let k1 = (addr, normalize_placed_key(&lut));
+        let k2 = (addr, normalize_placed_key(&lut_same));
+        let k3 = (addr, normalize_placed_key(&tex2d));
+        assert_eq!(k1, k2, "filler words [1] and [13] normalize to the same key");
+        assert_ne!(k1, k3, "same address with different ResourceDesc must be a distinct key");
+
+        let mut map = HashMap::new();
+        map.insert(k1, 1u32);
+        assert_eq!(map.get(&k2), Some(&1));
+        assert_eq!(map.get(&k3), None, "different desc at same address must not hit");
+    }
+
+    #[test]
+    fn classify_pure_accepts_paced_placed_repeat_233() {
+        let mut table = ViewTable::default();
+        let res_256 = placed_tex_resource(256, 256, 28, 0);
+        let srv_desc = [28, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut rest = [0u32; 14];
+        rest[..10].copy_from_slice(&srv_desc);
+        table.shapes.push((false, res_256, rest)); // shape 0: placed SRV
+        table.shapes.push((true, res_256, rest)); // shape 1: placed UAV
+
+        let key = normalize_placed_key(&res_256);
+        let rd = ResourceDesc { dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array: 1, mips: 1, format: 28, samples: 1, quality: 0, layout: 0, flags: 0 };
+        let pid = 0x8000_0000_0000_0007u64;
+        let mut placed_ids = HashMap::new();
+        placed_ids.insert((0x9000, key), pid);
+        let mut lazy = HashMap::new();
+        lazy.insert(pid, (rd, frame::texture::TexKey::Placed { address: 0x9000, desc: key }));
+
+        let mut texw = crate::texwatch::TexWatch::default();
+        for _ in 0..crate::texwatch::INDEX_PLACED_MAX_COUNT {
+            texw.index_placed_record(5, 0);
+        }
+
+        let buffers = HashMap::new();
+        let gone_ids = HashSet::new();
+        let known = HashSet::new();
+        let targets_at = BTreeMap::new();
+        let held_from = HashMap::new();
+        let images = HashMap::new();
+        let sampler_heaps = HashMap::new();
+
+        let check = |index_slots: bool, frame_no: u64, tw: &crate::texwatch::TexWatch, words: [u32; 3]| {
+            let input = PurePlanInput {
+                table: &table,
+                buffers: &buffers,
+                gone_ids: &gone_ids,
+                known: &known,
+                placed_ids: &placed_ids,
+                targets_at: &targets_at,
+                held_from: &held_from,
+                images: &images,
+                sampler_heaps: &sampler_heaps,
+                view_align: 16,
+                texel_align: 16,
+                pacing: Some(PacingSnap { lazy: &lazy, texw: tw, frame_no, index_slots, watch_sh_tex_off: true }),
+            };
+            classify_pure(&input, 0x1000, Some(0), words, |_| true, |_, _| false)
+        };
+
+        // Paced placed SRV during index_slots over budget is pure.
+        assert_eq!(check(true, 5, &texw, placed_words(0, 0x9000)), Some(true));
+        // Outside index_slots, under budget (frame 6), or UAV -> impure.
+        assert_eq!(check(false, 5, &texw, placed_words(0, 0x9000)), Some(false));
+        assert_eq!(check(true, 6, &texw, placed_words(0, 0x9000)), Some(false));
+        assert_eq!(check(true, 5, &texw, placed_words(1, 0x9000)), Some(false));
+
+        // Active-root headroom -> impure (must run full path).
+        let mut texw_active = crate::texwatch::TexWatch::default();
+        for _ in 0..crate::texwatch::INDEX_PLACED_MAX_COUNT {
+            texw_active.index_placed_record(5, 0);
+        }
+        texw_active.active_root_ranges.push((0x1000, 0x2000));
+        assert_eq!(check(true, 5, &texw_active, placed_words(0, 0x9000)), Some(false));
     }
 }

@@ -529,10 +529,15 @@ impl TexWatch {
         self.placed_index_made >= INDEX_PLACED_MAX_COUNT || self.placed_index_us >= INDEX_PLACED_MAX_US
     }
 
-    /// Budget check accounting for extra priority headroom when `addr` belongs to a root descriptor
-    /// table bound by the current `Execute`'s active draws/dispatches (#210).
-    pub fn index_placed_over_budget_for(&mut self, frame_no: u64, addr: u64) -> bool {
-        self.sync_placed_frame(frame_no);
+    /// Read-only budget check accounting for extra priority headroom when `addr` belongs to a root
+    /// descriptor table bound by the current `Execute`'s active draws/dispatches (#210, #233).
+    ///
+    /// Returns `false` when `self.placed_frame != frame_no` (new present resets budget).
+    #[inline]
+    pub fn is_index_placed_over_budget_for(&self, frame_no: u64, addr: u64) -> bool {
+        if self.placed_frame != frame_no {
+            return false;
+        }
         if self.placed_index_made < INDEX_PLACED_MAX_COUNT && self.placed_index_us < INDEX_PLACED_MAX_US {
             return false;
         }
@@ -543,6 +548,13 @@ impl TexWatch {
         true
     }
 
+    /// Budget check accounting for extra priority headroom when `addr` belongs to a root descriptor
+    /// table bound by the current `Execute`'s active draws/dispatches (#210).
+    pub fn index_placed_over_budget_for(&mut self, frame_no: u64, addr: u64) -> bool {
+        self.sync_placed_frame(frame_no);
+        self.is_index_placed_over_budget_for(frame_no, addr)
+    }
+
     /// Records one speculative `index_slots` placed-image creation taking `us` microseconds in
     /// `frame_no`.
     pub fn index_placed_record(&mut self, frame_no: u64, us: u64) {
@@ -551,13 +563,23 @@ impl TexWatch {
         self.placed_index_us = self.placed_index_us.saturating_add(us);
     }
 
+    /// Read-only [`Self::index_placed_over_time_budget_for`] for parallel workers and Stage 1
+    /// purity checks (#233).
+    #[inline]
+    pub fn is_index_placed_over_time_budget_for(&self, frame_no: u64, addr: u64) -> bool {
+        if self.placed_frame != frame_no {
+            return false;
+        }
+        self.placed_index_us >= INDEX_PLACED_MAX_US
+            && (!self.is_active_root_addr(addr) || self.placed_index_us >= INDEX_PLACED_MAX_US + ACTIVE_DRAW_PLACED_BONUS_US)
+    }
+
     /// [`Self::index_placed_over_budget_for`] for a tiny texture (`placed::is_tiny_placed`): the
     /// time budget only, with the same active-root headroom.
     // INVARIANT (#233): the count budget never refuses a tiny texture.
     pub fn index_placed_over_time_budget_for(&mut self, frame_no: u64, addr: u64) -> bool {
         self.sync_placed_frame(frame_no);
-        self.placed_index_us >= INDEX_PLACED_MAX_US
-            && (!self.is_active_root_addr(addr) || self.placed_index_us >= INDEX_PLACED_MAX_US + ACTIVE_DRAW_PLACED_BONUS_US)
+        self.is_index_placed_over_time_budget_for(frame_no, addr)
     }
 
     /// Charges one tiny texture's creation: its time, not a count (#233).
@@ -566,10 +588,16 @@ impl TexWatch {
         self.placed_index_us = self.placed_index_us.saturating_add(us);
     }
 
+    /// Read-only [`Self::can_make_tail_fallback`] for parallel workers and Stage 1 purity checks (#233).
+    #[inline]
+    pub fn can_make_tail_fallback_ro(&self, frame_no: u64) -> bool {
+        self.placed_frame != frame_no || self.tail_fallbacks_made < INDEX_TAIL_FALLBACK_MAX
+    }
+
     /// Whether another `<= 64 KiB` tail-mip fallback image may be created in `frame_no` (#210).
     pub fn can_make_tail_fallback(&mut self, frame_no: u64) -> bool {
         self.sync_placed_frame(frame_no);
-        self.tail_fallbacks_made < INDEX_TAIL_FALLBACK_MAX
+        self.can_make_tail_fallback_ro(frame_no)
     }
 
     /// Records creation of one `<= 64 KiB` tail-mip fallback image in `frame_no` (#210).

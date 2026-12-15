@@ -1192,12 +1192,20 @@ impl VulkanBackend {
     /// Live: an Execute's index slots begin (`index_slots`); their bytes are made aside.
     pub fn index_slots_begin(&mut self) {
         self.desc.index_slots = true;
+        // INVARIANT (#233): clear per-Execute placed pacing dedup map at window start.
+        self.desc.paced_placed.clear();
         self.aside_begin();
     }
 
     /// Live: the Execute's index slots are written; their bytes go to the helper.
     pub fn index_slots_end(&mut self) {
         self.desc.index_slots = false;
+        // INVARIANT (#233): clear per-Execute placed pacing dedup map at window end so answers
+        // never outlive one Execute or cross a present budget rollover.
+        self.desc.paced_placed.clear();
+        if self.desc.paced_placed.capacity() > 4096 {
+            self.desc.paced_placed.shrink_to(1024);
+        }
         self.aside_hand_off();
     }
 
