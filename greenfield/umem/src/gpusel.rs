@@ -11,8 +11,10 @@
 //!
 //! Preflight is honest about what the engine really needs: 64-lane required subgroups on the compute
 //! and mesh/task stages ([`SubgroupLimits`], so a 32-lane NVIDIA or Intel GPU is `missing` it instead of
-//! black-screening), a CPU `mmap` of an exported Vulkan dma-buf (probed once per device, `Caps::dmabuf_mmap`),
-//! and, as a non-fatal warning, resizable BAR (`Caps::rebar`, [`GpuInfo::warnings`]).
+//! black-screening), OS-appropriate title-memory sharing (`VK_KHR_external_memory_fd` +
+//! `VK_EXT_external_memory_dma_buf` + CPU `mmap` probe `Caps::dmabuf_mmap` on Unix;
+//! `VK_EXT_external_memory_host` on Windows), and, as a non-fatal warning, resizable BAR (`Caps::rebar`,
+//! [`GpuInfo::warnings`]).
 //!
 //! The choice ([`choose`]) is a pure function over [`GpuInfo`] (unit-tested without a GPU);
 //! [`describe`] fills a `GpuInfo` from Vulkan. docs/gpu-selection.md.
@@ -169,6 +171,8 @@ pub struct Caps {
     pub graphics_queue: bool,
     pub external_memory_fd: bool,
     pub dma_buf: bool,
+    /// `VK_EXT_external_memory_host` (required for `umem` title memory on Windows; see `os_win.rs`).
+    pub external_memory_host: bool,
     /// sparseBinding and sparseResidencyBuffer (umem's title windows).
     pub sparse: bool,
     /// A queue family with sparse binding and no graphics (umem's bind queue).
@@ -194,7 +198,8 @@ pub struct Caps {
 impl Caps {
     /// Every capability on (tests, and the reference for what "able to run the engine" means).
     pub const ALL: Caps = Caps {
-        vulkan_1_3: true, graphics_queue: true, external_memory_fd: true, dma_buf: true, sparse: true,
+        vulkan_1_3: true, graphics_queue: true, external_memory_fd: true, dma_buf: true,
+        external_memory_host: true, sparse: true,
         sparse_queue: true, capture_replay: true, descriptor_buffer: true, robustness2: true, mesh_shader: true,
         subgroup: SubgroupLimits::RDNA, dmabuf_mmap: Some(true), rebar: true, fragment_shading_rate: true,
     };
@@ -205,18 +210,36 @@ impl Caps {
     /// GPU (NVIDIA, Intel) and a driver whose exported dma-bufs cannot be mapped out of the engine's device
     /// list: without them the setup wizard showed them green and the title black-screened (invalid
     /// required-subgroup-size usage; a failed `mmap` of every title chunk).
+    ///
+    /// INVARIANT (#480): title-memory external-memory requirements are OS-specific and must stay in
+    /// lockstep with `device.rs` and `os_unix.rs`/`os_win.rs`: Unix requires
+    /// `VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf` (+ `dmabuf_mmap`), whereas
+    /// Windows requires `VK_EXT_external_memory_host` and must never require the Linux-only fd/dma-buf
+    /// extensions.
     pub fn missing(&self, needs: Needs) -> Vec<Cow<'static, str>> {
+        self.missing_for_os(needs, cfg!(windows))
+    }
+
+    /// OS-parameterized implementation of [`Caps::missing`] so unit tests on any host OS can verify
+    /// both Unix (`windows == false`) and Windows (`windows == true`) capability gating.
+    fn missing_for_os(&self, needs: Needs, windows: bool) -> Vec<Cow<'static, str>> {
         let mut out: Vec<Cow<'static, str>> = vec![];
         let mut need = |ok: bool, what: &'static str| if !ok { out.push(Cow::Borrowed(what)) };
         need(self.vulkan_1_3, "Vulkan 1.3");
         need(self.graphics_queue, "a graphics+compute queue");
         if needs.title_memory {
-            need(self.external_memory_fd, "VK_KHR_external_memory_fd");
-            need(self.dma_buf, "VK_EXT_external_memory_dma_buf");
+            if windows {
+                need(self.external_memory_host, "VK_EXT_external_memory_host");
+            } else {
+                need(self.external_memory_fd, "VK_KHR_external_memory_fd");
+                need(self.dma_buf, "VK_EXT_external_memory_dma_buf");
+            }
             need(self.sparse, "sparse buffers (sparseBinding + sparseResidencyBuffer)");
             need(self.sparse_queue, "a queue family for sparse binds without graphics");
             need(self.capture_replay, "bufferDeviceAddressCaptureReplay");
-            need(self.dmabuf_mmap != Some(false), "CPU mmap of exported Vulkan dma-buf");
+            if !windows {
+                need(self.dmabuf_mmap != Some(false), "CPU mmap of exported Vulkan dma-buf");
+            }
         }
         if needs.renderer {
             need(self.descriptor_buffer, "VK_EXT_descriptor_buffer");
@@ -640,6 +663,7 @@ pub unsafe fn describe(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Gp
             graphics_queue: qfs.iter().any(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)),
             external_memory_fd: has(ash::khr::external_memory_fd::NAME),
             dma_buf: has(ash::ext::external_memory_dma_buf::NAME),
+            external_memory_host: has(ash::ext::external_memory_host::NAME),
             sparse: f.sparse_binding == vk::TRUE && f.sparse_residency_buffer == vk::TRUE,
             sparse_queue: qfs.iter().any(|q| q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)),
             capture_replay: f12.buffer_device_address_capture_replay == vk::TRUE,
@@ -1242,13 +1266,49 @@ mod tests {
     fn a_dma_buf_that_cannot_be_mapped_is_missing_for_title_memory_only() {
         let w = "CPU mmap of exported Vulkan dma-buf";
         let bad = Caps { dmabuf_mmap: Some(false), ..Caps::ALL };
-        assert_eq!(bad.missing(LIVE), [w]);
-        assert_eq!(bad.missing(Needs::umem(false)), [w]);
-        assert!(bad.missing(Needs::RENDERER).is_empty());
+        assert_eq!(bad.missing_for_os(LIVE, false), [w]);
+        assert_eq!(bad.missing_for_os(Needs::umem(false), false), [w]);
+        assert!(bad.missing_for_os(Needs::RENDERER, false).is_empty());
         // Not probed (software device, no extensions, probe could not run) is not held against it.
-        assert!(Caps { dmabuf_mmap: None, ..Caps::ALL }.missing(LIVE).is_empty());
-        let devs = [gpu("RTX 4060", GpuType::Discrete, 3, bad)];
-        assert!(choose(&devs, None, LIVE).unwrap_err().contains(&format!("lacks {w}")));
+        assert!(Caps { dmabuf_mmap: None, ..Caps::ALL }.missing_for_os(LIVE, false).is_empty());
+        #[cfg(unix)]
+        {
+            let devs = [gpu("RTX 4060", GpuType::Discrete, 3, bad)];
+            assert!(choose(&devs, None, LIVE).unwrap_err().contains(&format!("lacks {w}")));
+        }
+    }
+
+    #[test]
+    fn windows_title_memory_requires_external_memory_host_not_linux_fd_480() {
+        let win_gpu = Caps {
+            external_memory_fd: false,
+            dma_buf: false,
+            dmabuf_mmap: None,
+            external_memory_host: true,
+            ..Caps::ALL
+        };
+        assert!(win_gpu.missing_for_os(LIVE, true).is_empty());
+        assert!(win_gpu.missing_for_os(Needs::umem(false), true).is_empty());
+        assert!(win_gpu.missing_for_os(Needs::RENDERER, true).is_empty());
+        // On Unix, the same caps must still require the Linux fd + dma-buf extensions.
+        assert_eq!(
+            win_gpu.missing_for_os(Needs::umem(false), false),
+            ["VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"]
+        );
+
+        let no_host = Caps { external_memory_host: false, ..win_gpu };
+        assert_eq!(no_host.missing_for_os(LIVE, true), ["VK_EXT_external_memory_host"]);
+        assert_eq!(no_host.missing_for_os(Needs::umem(false), true), ["VK_EXT_external_memory_host"]);
+        assert!(no_host.missing_for_os(Needs::RENDERER, true).is_empty());
+
+        #[cfg(windows)]
+        {
+            assert!(win_gpu.missing(Needs::umem(false)).is_empty());
+            let devs = [gpu("Windows GPU", GpuType::Discrete, 3, win_gpu)];
+            assert_eq!(choose(&devs, None, Needs::umem(false)).unwrap().index, 0);
+            let bad = [gpu("No Host Ext", GpuType::Discrete, 3, no_host)];
+            assert!(choose(&bad, None, Needs::umem(false)).unwrap_err().contains("VK_EXT_external_memory_host"));
+        }
     }
 
     #[cfg(unix)]

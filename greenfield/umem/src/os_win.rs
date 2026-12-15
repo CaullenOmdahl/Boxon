@@ -140,6 +140,8 @@ pub(crate) fn instance_surface_exts() -> [&'static std::ffi::CStr; 2] {
     [ash::khr::surface::NAME, ash::khr::win32_surface::NAME]
 }
 
+// INVARIANT (#480): Windows title-memory import relies exclusively on `VK_EXT_external_memory_host`
+// (never Linux fd/dma-buf); `gpusel::Caps::missing` and `device.rs` must gate on this extension.
 pub(crate) fn create_ext_dev(instance: &ash::Instance, device: &ash::Device) -> ExtDev {
     ExtDev {
         dev: ash::ext::external_memory_host::Device::new(instance, device),
