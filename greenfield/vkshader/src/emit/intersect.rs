@@ -296,21 +296,45 @@ impl<'a> Lower<'a> {
     /// The node's title address, [`bvh::node_address`]: the descriptor's
     /// base (dword 0 and the low byte of dword 1, in 256-byte units) plus
     /// `(pointer >> 3) << 6`.
+    ///
+    /// // INVARIANT (#228): Computed in pure 32-bit arithmetic (`base` in
+    /// // SGPRs, `(pointer & !7) << 3` and `(pointer_high << 3) | (pointer >> 29)`
+    /// // in 32-bit VALU, plus 32-bit carry-add) so RADV ACO avoids `join64`
+    /// // (`v_lshlrev_b64 32`) and half-rate 64-bit `v_lshrrev_b64`/`v_lshlrev_b64`
+    /// // shifts at every `image_bvh*_intersect_ray` site, and constant-folds
+    /// // the carry completely when `word0`/`word1` are zero. Bit-exact with
+    /// // [`bvh::node_address`].
     fn bvh_address(&mut self, word0: V, word1: V, pointer: V, pointer_high: Option<V>) -> (V, V) {
         let c = self.cur;
-        let i64t = self.s.m.int(64);
-        let (zero, byte) = (self.s.m.i32(0), self.s.m.i32(0xff));
-        let base_high = self.s.m.bin(c, Bin::And, word1, byte);
-        let base = self.join64(word0, base_high);
-        let k8 = self.s.m.int_const(i64t, 8);
-        let base = self.s.m.bin(c, Bin::Shl, base, k8);
-        let p = self.join64(pointer, pointer_high.unwrap_or(zero));
-        let (k3, k6) = (self.s.m.int_const(i64t, 3), self.s.m.int_const(i64t, 6));
-        let p = self.s.m.bin(c, Bin::LShr, p, k3);
-        let p = self.s.m.bin(c, Bin::Shl, p, k6);
-        let a = self.s.m.bin(c, Bin::Add, base, p);
-        self.s.flags |= flags::INT64;
-        self.split64(a)
+        let (k3, k8, k24, k29, byte, mask_low) = (
+            self.s.m.i32(3),
+            self.s.m.i32(8),
+            self.s.m.i32(24),
+            self.s.m.i32(29),
+            self.s.m.i32(0xff),
+            self.s.m.i32(!7u32),
+        );
+        let base_lo = self.s.m.bin(c, Bin::Shl, word0, k8);
+        let w1_lo = self.s.m.bin(c, Bin::And, word1, byte);
+        let w1_shl = self.s.m.bin(c, Bin::Shl, w1_lo, k8);
+        let w0_shr = self.s.m.bin(c, Bin::LShr, word0, k24);
+        let base_hi = self.s.m.bin(c, Bin::Or, w1_shl, w0_shr);
+        let p_masked = self.s.m.bin(c, Bin::And, pointer, mask_low);
+        let p_lo = self.s.m.bin(c, Bin::Shl, p_masked, k3);
+        let p_carry_hi = self.s.m.bin(c, Bin::LShr, pointer, k29);
+        let p_hi = match pointer_high {
+            Some(ph) => {
+                let ph_shl = self.s.m.bin(c, Bin::Shl, ph, k3);
+                self.s.m.bin(c, Bin::Or, ph_shl, p_carry_hi)
+            }
+            None => p_carry_hi,
+        };
+        let lo = self.s.m.bin(c, Bin::Add, base_lo, p_lo);
+        let carry = self.s.m.cmp(c, pred::IULT, lo, base_lo);
+        let carry = self.s.m.cast(c, Cast::ZExt, carry, self.s.t.i32);
+        let hi = self.s.m.bin(c, Bin::Add, base_hi, p_hi);
+        let hi = self.s.m.bin(c, Bin::Add, hi, carry);
+        (lo, hi)
     }
 
     /// One BVH box slab test ([`bvh::boxes`]) against `bx = [minx, miny, minz, maxx, maxy, maxz]`.

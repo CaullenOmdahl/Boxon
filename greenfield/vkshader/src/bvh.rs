@@ -876,6 +876,51 @@ pub(crate) mod tests {
         assert!(guard.aborted());
     }
 
+    /// Regression test for `#228`: the pure 32-bit `bvh_address` decomposition
+    /// in `emit::intersect::bvh_address` matches `bvh::node_address` bit-for-bit
+    /// across 32-bit and 64-bit pointers, carry boundaries, high-bit truncation,
+    /// and zero/non-zero descriptor bases.
+    #[test]
+    fn bvh_address_32bit_decomposition_matches_reference_228() {
+        let addr_32bit = |word0: u32, word1: u32, ptr_lo: u32, ptr_hi: Option<u32>| -> u64 {
+            let base_lo = word0 << 8;
+            let base_hi = ((word1 & 0xff) << 8) | (word0 >> 24);
+            let p_lo = (ptr_lo & !7u32) << 3;
+            let p_carry_hi = ptr_lo >> 29;
+            let p_hi = match ptr_hi {
+                Some(ph) => (ph << 3) | p_carry_hi,
+                None => p_carry_hi,
+            };
+            let lo = base_lo.wrapping_add(p_lo);
+            let carry = u32::from(lo < base_lo);
+            let hi = base_hi.wrapping_add(p_hi).wrapping_add(carry);
+            (u64::from(hi) << 32) | u64::from(lo)
+        };
+        let words0 = [0u32, 1, 0x00ff_ffff, 0x1234_5678, 0x8000_0001, u32::MAX];
+        let words1 = [0u32, 1, 0x0000_00ff, 0xffff_ff00, 0xdead_be7f, u32::MAX];
+        let ptr_los = [0u32, 4, 5, 7, 8, 0x1fff_fff8, 0x2000_0000, 0xe000_0005, u32::MAX];
+        let ptr_his = [0u32, 1, 0x1fff_ffff, 0x2000_0000, 0x8000_0001, u32::MAX];
+        for &w0 in &words0 {
+            for &w1 in &words1 {
+                for &plo in &ptr_los {
+                    assert_eq!(
+                        addr_32bit(w0, w1, plo, None),
+                        node_address(w0, w1, u64::from(plo)),
+                        "32-bit w0={w0:#x} w1={w1:#x} plo={plo:#x}"
+                    );
+                    for &phi in &ptr_his {
+                        let ptr = (u64::from(phi) << 32) | u64::from(plo);
+                        assert_eq!(
+                            addr_32bit(w0, w1, plo, Some(phi)),
+                            node_address(w0, w1, ptr),
+                            "64-bit w0={w0:#x} w1={w1:#x} ptr={ptr:#x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Regression test for `#228`: the packed 64-bit `vertex_map` shift and
     /// `dz` sign-bit XOR used by `emit::intersect::bvh_triangle` match
     /// `bvh::vertex_map` and `bvh::triangle` across all triangle kinds, axes,
