@@ -1,11 +1,14 @@
-//! `VK_KHR_compute_shader_derivatives`: the one query of what a GPU offers (#266).
+//! `VK_KHR_compute_shader_derivatives` and host shader profile queries (`#266`, `#497`).
 //!
-//! Ownership: this module decides what "the host supports compute derivatives" means. Dataflow:
-//! [`ComputeDerivatives::query`] feeds device creation (`Memory::new`, vkback `Dev::new`), which
-//! enables the extension with [`ComputeDerivatives::features`], and feeds translation (vkback
-//! `shader::derivative_args`, `shader::cache_folder`), which tells `dxil-probe` what it may emit.
-//! Tools that translate before they open a device ask [`of_selected_gpu`]. Threading: plain
-//! `Copy` data and read-only Vulkan queries.
+//! Ownership: this module decides what "the host supports compute derivatives" and what wave/vendor
+//! profile ([`HostShaderProfile`]) a selected GPU exposes to shader translation. Dataflow:
+//! [`ComputeDerivatives::query`] and [`HostShaderProfile::query`] feed device creation
+//! (`Memory::new`, vkback `Dev::new`), which enables the extension with [`ComputeDerivatives::features`],
+//! and feed translation (vkback `shader::derivative_args`, `shader::translate_host_args`,
+//! `shader::subgroup_probe_args`, `shader::cache_folder_for_profile`), which tells `translate-dir`
+//! and `dxil-probe` what the host supports. Tools that translate before they open a device ask
+//! [`profile_of_selected_gpu`] (or [`of_selected_gpu`]). Threading: plain `Copy` data and read-only
+//! Vulkan queries.
 //!
 //! The translated modules use the extension in mesh shaders (quad operations under shader model
 //! 6.6), which also needs the `meshAndTaskShaderDerivatives` property.
@@ -88,10 +91,74 @@ impl ComputeDerivatives {
     }
 }
 
+/// Host GPU shader translation profile: compute-derivative support, subgroup limits, and whether
+/// the physical device is AMD RDNA (`vendor_id == 0x1002`) (`#266`, `#497`).
+///
+/// // INVARIANT (#497): `vk-store`, `vk-replay`, and `vkback-bridge` derive their translator flags
+/// // and shader-store cache key from this single profile so offline warming and live runs agree
+/// // on `host_max_wave`, `host_rdna`, `dxil-probe --subgroup-size`, and compute derivatives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostShaderProfile {
+    pub derivatives: ComputeDerivatives,
+    pub subgroup: gpusel::SubgroupLimits,
+    /// True on AMD GPUs (`vendor_id == gpusel::VENDOR_AMD`), enabling RDNA-specific float shortcuts
+    /// in `boxon-vkshader`.
+    pub is_rdna: bool,
+}
+
+impl HostShaderProfile {
+    /// Reference AMD RDNA2+ profile (Wave64, `is_rdna: true`, full compute derivatives).
+    pub const RDNA: HostShaderProfile = HostShaderProfile {
+        derivatives: ComputeDerivatives::ALL,
+        subgroup: gpusel::SubgroupLimits::RDNA,
+        is_rdna: true,
+    };
+
+    /// Maximum host wave size (`64` when the GPU supports 64-lane subgroups on all engine stages,
+    /// `32` on 32-lane GPUs, defaulting to `64` when subgroup limits are unreported).
+    pub fn host_max_wave(self) -> u32 {
+        self.subgroup.engine_wave_size().unwrap_or(gpusel::ENGINE_SUBGROUP)
+    }
+
+    /// `(min, max)` subgroup size range to advertise to `dxil-probe` (`--subgroup-size`).
+    ///
+    /// On 64-lane hosts returns `(32, 64)` (matching `dxil-probe`'s default so AMD RDNA2+ is
+    /// untouched); on 32-lane hosts returns `(min, 32)` clamped to a valid power-of-two range.
+    pub fn probe_subgroup_range(self) -> (u32, u32) {
+        if self.host_max_wave() >= gpusel::ENGINE_SUBGROUP {
+            (32, 64)
+        } else {
+            let min = if self.subgroup.min.is_power_of_two() && self.subgroup.min > 0 {
+                self.subgroup.min.clamp(8, gpusel::ENGINE_SUBGROUP_WAVE32)
+            } else {
+                gpusel::ENGINE_SUBGROUP_WAVE32
+            };
+            (min, gpusel::ENGINE_SUBGROUP_WAVE32)
+        }
+    }
+
+    /// Queries [`ComputeDerivatives`], [`gpusel::SubgroupLimits`], and `is_rdna` from `pdev`.
+    ///
+    /// # Safety
+    /// `pdev` is a physical device of `instance`, made with Vulkan 1.1 or later.
+    pub unsafe fn query(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> HostShaderProfile {
+        let derivatives = unsafe { ComputeDerivatives::query(instance, pdev) };
+        let subgroup = unsafe { gpusel::SubgroupLimits::query(instance, pdev) };
+        let is_rdna = unsafe { instance.get_physical_device_properties(pdev) }.vendor_id == gpusel::VENDOR_AMD;
+        HostShaderProfile { derivatives, subgroup, is_rdna }
+    }
+}
+
 /// What the GPU a renderer would open offers (`BOXON_GPU`, else `gpusel`'s default), from an
 /// instance of its own: no device is made. For `vk-store` and the replayer, whose translations
 /// must be the ones a run on this machine reads.
 pub fn of_selected_gpu() -> Result<ComputeDerivatives, String> {
+    profile_of_selected_gpu().map(|p| p.derivatives)
+}
+
+/// Full [`HostShaderProfile`] (`ComputeDerivatives`, `SubgroupLimits`, `is_rdna`) of the GPU a
+/// renderer would open (`BOXON_GPU`, else `gpusel`'s default), without creating a logical device.
+pub fn profile_of_selected_gpu() -> Result<HostShaderProfile, String> {
     let entry = crate::load_entry().map_err(|e| e.to_string())?;
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
     // SAFETY: the instance is used only here and destroyed before `entry` goes.
@@ -105,7 +172,7 @@ pub fn of_selected_gpu() -> Result<ComputeDerivatives, String> {
             let gpus: Vec<gpusel::GpuInfo> = pdevs.iter().map(|&p| gpusel::describe(&instance, p)).collect();
             let sel = gpusel::Selector::parse_setting(gpusel::env_selector().as_deref())?;
             let choice = gpusel::choose(&gpus, sel.as_ref(), needs)?;
-            Ok(ComputeDerivatives::query(&instance, pdevs[choice.index]))
+            Ok(HostShaderProfile::query(&instance, pdevs[choice.index]))
         })();
         instance.destroy_instance(None);
         found
@@ -135,5 +202,28 @@ mod tests {
         assert_eq!(NAME.to_bytes(), b"VK_KHR_compute_shader_derivatives");
         let f = ComputeDerivatives { quads: false, linear: true, mesh_task: true }.features();
         assert_eq!((f.compute_derivative_group_quads, f.compute_derivative_group_linear), (vk::FALSE, vk::TRUE));
+    }
+
+    #[test]
+    fn host_shader_profile_wave_and_probe_range_for_rdna_nvidia_and_intel_497() {
+        assert_eq!(HostShaderProfile::RDNA.host_max_wave(), 64);
+        assert_eq!(HostShaderProfile::RDNA.probe_subgroup_range(), (32, 64));
+        const { assert!(HostShaderProfile::RDNA.is_rdna) };
+
+        let nv = HostShaderProfile {
+            derivatives: ComputeDerivatives::ALL,
+            subgroup: gpusel::SubgroupLimits { min: 32, max: 32, stages: gpusel::SubgroupLimits::ENGINE_STAGES },
+            is_rdna: false,
+        };
+        assert_eq!(nv.host_max_wave(), 32);
+        assert_eq!(nv.probe_subgroup_range(), (32, 32));
+
+        let intel = HostShaderProfile {
+            derivatives: ComputeDerivatives::ALL,
+            subgroup: gpusel::SubgroupLimits { min: 8, max: 32, stages: gpusel::SubgroupLimits::ENGINE_STAGES },
+            is_rdna: false,
+        };
+        assert_eq!(intel.host_max_wave(), 32);
+        assert_eq!(intel.probe_subgroup_range(), (8, 32));
     }
 }

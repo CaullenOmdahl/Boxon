@@ -58,6 +58,8 @@ impl Memory {
             (cfg.log)(&format!("gpu: using {}", choice.explain(&gpus, sel.as_ref(), needs)));
             let pdev = pdevs[choice.index];
             let gpu_type = gpus[choice.index].kind;
+            let vendor_id = gpus[choice.index].vendor_id;
+            let subgroup_limits = gpus[choice.index].caps.subgroup;
             let avail = instance.enumerate_device_extension_properties(pdev)?;
             let has = |n: &std::ffi::CStr| avail.iter().any(|e| e.extension_name_as_c_str().map(|x| x == n).unwrap_or(false));
             let mut exts = vec![];
@@ -367,7 +369,7 @@ impl Memory {
             let mut cfg = cfg;
             gpusel::clamp_vram_limit_for_device(&mp, gpu_type, &mut cfg);
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, gpu_type, device, ext, queue_family: qf, has_budget, capture_replay, sparse_address_space_size, pinned_va: pinned_va.into(), gpl_fast, present_wait, ray_query, swapchain_colorspace, hdr_metadata, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, memory_priority: mprio_ok, compute_derivatives, sparse_queue, present_queue, compute_queue, title_compute_queue, title_compute_queue_dedicated, transfer_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, gpu_type, vendor_id, subgroup_limits, device, ext, queue_family: qf, has_budget, capture_replay, sparse_address_space_size, pinned_va: pinned_va.into(), gpl_fast, present_wait, ray_query, swapchain_colorspace, hdr_metadata, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, memory_priority: mprio_ok, compute_derivatives, sparse_queue, present_queue, compute_queue, title_compute_queue, title_compute_queue_dedicated, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
                 map_gen: 1.into(), migrate_dma: Mutex::new(None), migrate_submits: 0.into(),
@@ -444,6 +446,21 @@ impl Memory {
     /// What of `VK_KHR_compute_shader_derivatives` this device was made with (all off without
     /// `full_features`): translation for it takes this (#266).
     pub fn compute_derivatives(&self) -> ComputeDerivatives { self.compute_derivatives }
+    /// Subgroup size control limits reported by the selected physical device (`#497`).
+    pub fn subgroup_limits(&self) -> gpusel::SubgroupLimits { self.subgroup_limits }
+    /// PCI vendor ID of the selected physical device (`0x1002` for AMD, `0x10de` for NVIDIA, etc.).
+    pub fn vendor_id(&self) -> u32 { self.vendor_id }
+    /// True when the selected physical device is AMD (`vendor_id == gpusel::VENDOR_AMD`, `#497`).
+    pub fn is_rdna(&self) -> bool { self.vendor_id == gpusel::VENDOR_AMD }
+    /// Combined host shader translation profile (`ComputeDerivatives`, `SubgroupLimits`, `is_rdna`)
+    /// matching `derivatives::profile_of_selected_gpu()` (`#497`).
+    pub fn host_shader_profile(&self) -> derivatives::HostShaderProfile {
+        derivatives::HostShaderProfile {
+            derivatives: self.compute_derivatives,
+            subgroup: self.subgroup_limits,
+            is_rdna: self.is_rdna(),
+        }
+    }
     /// Whether the Vulkan driver supports host-pointer aliasing (`MapViewOfFile3` / `dma-buf` `mmap`).
     pub fn supports_host_alias(&self) -> bool { os::supports_host_alias(self) }
     /// VK_EXT_conservative_rasterization enabled (full_features and offered: no feature struct).

@@ -1,11 +1,13 @@
-//! translate-dir IN_DIR OUT_DIR: every `<stage>-<hash>.bin` console container in IN_DIR is translated with
-//! boxon-vkshader; OUT/<STAGE>/<hash>.dxil + .meta.json (same schema as tools/extract_corpus.py) on success,
-//! OUT/failures.tsv (hash, stage, error) otherwise. Settings as the host sets them on an RX 9070 XT.
+//! translate-dir [--host-max-wave <32|64>] [--no-rdna] IN_DIR OUT_DIR: every `<stage>-<hash>.bin`
+//! console container in IN_DIR is translated with boxon-vkshader; OUT/<STAGE>/<hash>.dxil +
+//! .meta.json (same schema as tools/extract_corpus.py) on success, OUT/failures.tsv (hash, stage,
+//! error) otherwise. Defaults to 64-lane + RDNA (`emit::set_vkback_host()`) when flags are omitted.
 //!
-//! translate-dir --fingerprint: boxon-vkshader's `emit::translation_fingerprint()` in hex, with this
-//! tool's settings and the environment's switches applied: everything a translation made by this
-//! process environment depends on besides the container. vkback keys its shader cache on it
-//! (`shader::cache_folder`), so every switch the translator reads is in the key (audit A24).
+//! translate-dir --fingerprint [--host-max-wave <32|64>] [--no-rdna]: boxon-vkshader's
+//! `emit::translation_fingerprint()` in hex, with this tool's settings and the environment's
+//! switches applied: everything a translation made by this process environment depends on besides
+//! the container. vkback keys its shader cache on it (`shader::cache_folder_for_profile`), so
+//! every switch the translator reads is in the key (audit A24, `#497`).
 use std::{fmt::Write as _, fs, path::PathBuf};
 use rayon::prelude::*;
 use boxon_vkshader::{HwStage, RootType};
@@ -59,11 +61,36 @@ fn cs_threads(container: &[u8]) -> Option<[u32; 3]> {
 
 fn main() {
     let mut a = std::env::args().skip(1);
-    let first = a.next().unwrap();
-    if first == "--spilled" {
+    let mut fingerprint = false;
+    let mut spilled = false;
+    let mut host_max_wave: Option<u32> = None;
+    let mut no_rdna = false;
+    let mut pos: Vec<String> = Vec::new();
+    while let Some(arg) = a.next() {
+        match arg.as_str() {
+            "--spilled" => spilled = true,
+            "--fingerprint" => fingerprint = true,
+            "--host-max-wave" => {
+                let raw = a.next().unwrap_or_else(|| {
+                    eprintln!("translate-dir: --host-max-wave requires 32 or 64");
+                    std::process::exit(2);
+                });
+                match raw.parse::<u32>() {
+                    Ok(32) | Ok(64) => host_max_wave = Some(raw.parse().unwrap()),
+                    _ => {
+                        eprintln!("translate-dir: --host-max-wave expects 32 or 64, got {raw:?}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--no-rdna" => no_rdna = true,
+            _ => pos.push(arg),
+        }
+    }
+    if spilled {
         // translate-dir --spilled IN_DIR: hashes of the compute containers whose programs read a spilled
         // user-data table, i.e. the console's ray-tracing structure builder (boxon-gpu-vk's `of_builder`).
-        let inp = PathBuf::from(a.next().unwrap());
+        let inp = PathBuf::from(pos.into_iter().next().unwrap());
         for e in fs::read_dir(&inp).unwrap().filter_map(|e| e.ok()) {
             let name = e.file_name().to_string_lossy().to_string();
             let Some(hash) = name.strip_prefix("compute-").and_then(|n| n.strip_suffix(".bin")) else { continue };
@@ -77,17 +104,26 @@ fn main() {
         return;
     }
     // vkback's host settings (one definition, shared with the PE side's translation).
+    // INVARIANT (#497): Default is 64-lane + RDNA (`set_vkback_host()`) when flags are omitted so
+    // AMD RDNA2+ fingerprints and translations stay byte-for-byte identical.
     emit::set_vkback_host();
+    if let Some(w) = host_max_wave {
+        emit::set_host_max_wave(w);
+    }
+    if no_rdna {
+        emit::set_host_rdna(false);
+    }
     // Pixel programs whose DB_SHADER_CONTROL has DEPTH_BEFORE_SHADER get the early depth-stencil
     // test, as the console runs them (boxon-vkshader `early_depth`). Was
     // VKB_EARLY_DEPTH=1; on for good since validate1 (2026-11-28: hair seam artifact gone).
     emit::set_early_depth(true);
-    if first == "--fingerprint" {
+    if fingerprint {
         // After every setting above: the fingerprint reads them.
         println!("{}", emit::translation_fingerprint().iter().map(|b| format!("{b:02x}")).collect::<String>());
         return;
     }
-    let (inp, out) = (PathBuf::from(first), PathBuf::from(a.next().unwrap()));
+    let mut pos = pos.into_iter();
+    let (inp, out) = (PathBuf::from(pos.next().unwrap()), PathBuf::from(pos.next().unwrap()));
     let files: Vec<_> = fs::read_dir(&inp).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "bin")).collect();
     let results: Vec<(String, String, Result<(), String>)> = files.par_iter().map(|p| {
         let name = p.file_stem().unwrap().to_string_lossy().to_string();

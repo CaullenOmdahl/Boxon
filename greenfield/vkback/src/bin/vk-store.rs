@@ -1,6 +1,6 @@
 //! The shader store's tool (vkback shaderstore.rs, shaderdb.rs):
 //!
-//! `vk-store warm [--keep N | --no-prune]`: translates every shader the store names (recorded pipelines and the `wanted`
+//! `vk-store warm [--keep N | --no-prune] [--host-max-wave <32|64>] [--no-rdna]`: translates every shader the store names (recorded pipelines and the `wanted`
 //! list) into the translator key's database, with the translate-dir and dxil-probe the run uses
 //! (`VKB_TRANSLATE_DIR`, `VKB_DXIL_PROBE`) and the switches it runs with (every one the translator
 //! reads, through `translate-dir --fingerprint`): the database's name comes from
@@ -56,7 +56,7 @@ fn main() {
     let r = match args.first().map(String::as_str) {
         Some("seed") if args.len() > 1 => seed(&store, &args[1..]),
         Some("seed-game") if args.len() > 1 => seed_game(&store, &args[1..]),
-        Some("warm") => parse_warm_args(&args[1..]).and_then(|keep| warm(&store, keep)),
+        Some("warm") => parse_warm_args(&args[1..]).and_then(|w| warm(&store, w)),
         Some("prune") => prune_cmd(&store, &args[1..]),
         Some("import") => import(&store, &args[1..]),
         Some("stat") => stat(&store, args.get(1).is_some_and(|a| a == "--check")),
@@ -65,7 +65,7 @@ fn main() {
         Some("bake-pipelines") => bake_pipelines(&store, &args[1..]),
         _ => {
             eprintln!(
-                "usage: vk-store warm [--keep N | --no-prune] | vk-store seed <dir>... | vk-store seed-game <path>... | vk-store import [<cache folder>... | -] | vk-store stat [--check] | \
+                "usage: vk-store warm [--keep N | --no-prune] [--host-max-wave <32|64>] [--no-rdna] | vk-store seed <dir>... | vk-store seed-game <path>... | vk-store import [<cache folder>... | -] | vk-store stat [--check] | \
                  vk-store gc [--dry-run] | vk-store prune [--keep N] [--dry-run] | \
                  vk-store bake-compute [--jobs N] [--db <tr-*.sqlite>] [--limit N] | \
                  vk-store bake-pipelines [--jobs N] [--db <tr-*.sqlite>] [--merge <source.sqlite>] [--limit N]"
@@ -294,20 +294,53 @@ fn parse_keep(value: Option<&String>) -> Result<usize, String> {
     value.parse().map_err(|_| format!("bad --keep: {value}"))
 }
 
-/// How many databases `warm` leaves, `None` for all of them. One other word (an old script's run
-/// folder) is ignored.
-fn parse_warm_args(args: &[String]) -> Result<Option<usize>, String> {
+#[derive(Debug, PartialEq, Eq)]
+struct WarmArgs {
+    keep: Option<usize>,
+    host_max_wave: Option<u32>,
+    no_rdna: bool,
+}
+
+/// How many databases `warm` leaves (`keep`), plus optional host wave/RDNA overrides for
+/// cross-warming (`#497`). One other word (an old script's run folder) is ignored.
+fn parse_warm_args(args: &[String]) -> Result<WarmArgs, String> {
     let (mut keep, mut no_prune, mut folder) = (prune::KEEP, false, false);
+    let mut host_max_wave: Option<u32> = None;
+    let mut no_rdna = false;
     let mut args = args.iter();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--keep" => keep = parse_keep(args.next())?,
             "--no-prune" => no_prune = true,
+            "--host-max-wave" => {
+                let raw = args.next().ok_or("--host-max-wave requires 32 or 64")?;
+                match raw.parse::<u32>() {
+                    Ok(32) => host_max_wave = Some(32),
+                    Ok(64) => host_max_wave = Some(64),
+                    _ => return Err(format!("--host-max-wave expects 32 or 64, got {raw:?}")),
+                }
+            }
+            "--no-rdna" => no_rdna = true,
             other if !other.starts_with('-') && !folder => folder = true,
             other => return Err(format!("unknown option for warm: {other}")),
         }
     }
-    Ok((!no_prune).then_some(keep))
+    Ok(WarmArgs { keep: (!no_prune).then_some(keep), host_max_wave, no_rdna })
+}
+
+fn resolve_warm_profile(args: &WarmArgs) -> umem::derivatives::HostShaderProfile {
+    let mut profile = vkback::shader::selected_gpu_profile();
+    if let Some(w) = args.host_max_wave {
+        profile.subgroup = if w == 32 {
+            umem::gpusel::SubgroupLimits { min: 32, max: 32, stages: umem::gpusel::SubgroupLimits::ENGINE_STAGES }
+        } else {
+            umem::gpusel::SubgroupLimits::RDNA
+        };
+    }
+    if args.no_rdna {
+        profile.is_rdna = false;
+    }
+    profile
 }
 
 /// Applies retention to the translations folder, sparing `active`'s database.
@@ -337,23 +370,25 @@ fn prune_cmd(store: &Path, raw_args: &[String]) -> Result<(), String> {
     }
     // As in `warm`: the overlay's RT switch is part of the active key.
     vkback::config_overlay::init_once();
-    let active = resolve_tr_db(store, None).ok().map(|(db, _, _)| db);
+    let active = resolve_tr_db(store, None, vkback::shader::selected_gpu_profile()).ok().map(|(db, _, _)| db);
     prune_dbs(store, keep, active.as_deref(), dry_run)
 }
 
 /// Preloads and translates every shader in `store` into the active translator fingerprint's
 /// `tr-*.sqlite` database, then keeps the `keep` most recently used databases (`None`: all).
-fn warm(store: &Path, keep: Option<usize>) -> Result<(), String> {
+fn warm(store: &Path, warm_args: WarmArgs) -> Result<(), String> {
+    let keep = warm_args.keep;
     let t0 = std::time::Instant::now();
     // INVARIANT: Initialize `config_overlay` (`overlay.conf` / `BOXON_RT`) before `resolve_tr_db`
     // so `apply_rt_env` selects the exact same `RT=1` / `RT=0` translation DB as `BakeDevice::open`
     // and live runs, then read-only `preload()` once before `usable()` so locked/unreadable DBs
     // return `Err` instead of silently reporting `0/<total>` and re-querying read-write per shader.
     vkback::config_overlay::init_once();
-    let (db, translate_dir, probe) = resolve_tr_db(store, None)?;
+    let profile = resolve_warm_profile(&warm_args);
+    let (db, translate_dir, probe) = resolve_tr_db(store, None, profile)?;
     let source = shaderstore::source_path(store);
     let tools = Tools::offline(Containers::Store(Some(source.clone())), db.clone(), translate_dir, probe)
-        .with_derivatives(vkback::shader::selected_gpu_derivatives());
+        .with_host_profile(profile);
     let missing = tools.missing();
     if !missing.is_empty() {
         return Err(format!("warm: {}", missing.join("; ")));
@@ -606,7 +641,11 @@ fn parse_bake_args(args: &[String], allow_merge: bool) -> Result<BakeArgs, Strin
     Ok(out)
 }
 
-fn resolve_tr_db(store: &Path, explicit_db: Option<&Path>) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+fn resolve_tr_db(
+    store: &Path,
+    explicit_db: Option<&Path>,
+    profile: umem::derivatives::HostShaderProfile,
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let translate_dir: PathBuf = std::env::var_os("VKB_TRANSLATE_DIR")
         .filter(|v| !v.is_empty())
         .map(Into::into)
@@ -629,7 +668,7 @@ fn resolve_tr_db(store: &Path, explicit_db: Option<&Path>) -> Result<(PathBuf, P
     if let Some(p) = explicit_db {
         return Ok((p.to_path_buf(), translate_dir, probe));
     }
-    match vkback::shader::cache_folder(&translate_dir, &probe, vkback::shader::selected_gpu_derivatives()) {
+    match vkback::shader::cache_folder_for_profile(&translate_dir, &probe, profile) {
         Ok((folder, _)) => Ok((shaderdb::tr_path(&db_base(store), &folder), translate_dir, probe)),
         Err(e) => {
             let mut trs: Vec<PathBuf> = std::fs::read_dir(db_base(store))
@@ -781,10 +820,11 @@ fn merge_source(store: &Path, other: &Path) -> Result<(), String> {
 fn bake_compute(store: &Path, raw_args: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let args = parse_bake_args(raw_args, false)?;
-    let (db, translate_dir, probe) = resolve_tr_db(store, args.db.as_deref())?;
+    let profile = vkback::shader::selected_gpu_profile();
+    let (db, translate_dir, probe) = resolve_tr_db(store, args.db.as_deref(), profile)?;
     let source = shaderstore::source_path(store);
     let tools = Tools::offline(Containers::Store(Some(source.clone())), db.clone(), translate_dir, probe)
-        .with_derivatives(vkback::shader::selected_gpu_derivatives());
+        .with_host_profile(profile);
     tools.preload()?;
     let mut hashes: Vec<String> = shaderdb::with(&source, Kind::Source, |d| d.containers())?
         .into_iter()
@@ -885,10 +925,11 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
     if let Some(ref other) = args.merge {
         merge_source(store, other)?;
     }
-    let (db, translate_dir, probe) = resolve_tr_db(store, args.db.as_deref())?;
+    let profile = vkback::shader::selected_gpu_profile();
+    let (db, translate_dir, probe) = resolve_tr_db(store, args.db.as_deref(), profile)?;
     let source = shaderstore::source_path(store);
     let tools = Tools::offline(Containers::Store(Some(source.clone())), db, translate_dir, probe)
-        .with_derivatives(vkback::shader::selected_gpu_derivatives());
+        .with_host_profile(profile);
     tools.preload()?;
     let mut entries = shaderstore::entries(&source)?;
     if let Some(limit) = args.limit {
@@ -1067,7 +1108,7 @@ fn gc(store: &Path, raw_args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown option for gc: {other}")),
         }
     }
-    let (active_db, _, _) = resolve_tr_db(store, None)?;
+    let (active_db, _, _) = resolve_tr_db(store, None, vkback::shader::selected_gpu_profile())?;
     let base = db_base(store);
     let (targets, total) = plan_gc(&base, &active_db);
     println!(
@@ -1170,10 +1211,20 @@ mod tests {
     #[test]
     fn warm_args_choose_retention() {
         let parse = |a: &[&str]| parse_warm_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert_eq!(parse(&[]), Ok(Some(prune::KEEP)));
-        assert_eq!(parse(&["--keep", "2"]), Ok(Some(2)));
-        assert_eq!(parse(&["--no-prune"]), Ok(None));
-        assert_eq!(parse(&["run-folder"]), Ok(Some(prune::KEEP)));
+        assert_eq!(parse(&[]), Ok(WarmArgs { keep: Some(prune::KEEP), host_max_wave: None, no_rdna: false }));
+        assert_eq!(parse(&["--keep", "2"]), Ok(WarmArgs { keep: Some(2), host_max_wave: None, no_rdna: false }));
+        assert_eq!(parse(&["--no-prune"]), Ok(WarmArgs { keep: None, host_max_wave: None, no_rdna: false }));
+        assert_eq!(parse(&["run-folder"]), Ok(WarmArgs { keep: Some(prune::KEEP), host_max_wave: None, no_rdna: false }));
+        assert_eq!(
+            parse(&["--host-max-wave", "32", "--no-rdna"]),
+            Ok(WarmArgs { keep: Some(prune::KEEP), host_max_wave: Some(32), no_rdna: true })
+        );
+        assert_eq!(
+            parse(&["--host-max-wave", "64"]),
+            Ok(WarmArgs { keep: Some(prune::KEEP), host_max_wave: Some(64), no_rdna: false })
+        );
+        assert!(parse(&["--host-max-wave", "16"]).is_err());
+        assert!(parse(&["--host-max-wave"]).is_err());
         assert!(parse(&["--keep"]).is_err());
         assert!(parse(&["--keep", "-1"]).is_err());
         assert!(parse(&["--nope"]).is_err());

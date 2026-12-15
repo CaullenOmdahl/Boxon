@@ -138,23 +138,39 @@ pub(crate) fn validate_size(limits: Option<umem::gpusel::SubgroupLimits>, st: vk
 /// The required subgroup size of a stage, 0 lanes = none (`None`), as the device allows it
 /// ([`validate_size`] over [`stage_size_for`]).
 pub(crate) fn stage_size(st: vk::ShaderStageFlags, waves: Option<crate::shader::Waves>) -> Option<u32> {
-    stage_size_for(st, waves).and_then(|n| validate_size(subgroup_limits(), st, n))
+    let limits = subgroup_limits();
+    stage_size_for(limits, st, waves).and_then(|n| validate_size(limits, st, n))
 }
 
-/// The subgroup size a stage wants before the device is asked what it allows ([`stage_size`]).
-/// Mesh and task stages keep 64 lanes: RADV compiles mesh shaders as wave64 anyway
-/// (vkback-descriptors-and-hangs.md, `api_subgroup_size 64`), and the choice below was only
-/// measured for compute. Graphics stages ask for none (as before).
-fn stage_size_for(st: vk::ShaderStageFlags, waves: Option<crate::shader::Waves>) -> Option<u32> {
-    // AGENTS.md rule 29: a compute stage runs at the wave size the console ran it ([`console_size`]),
+/// Active `(lanes_min, lanes_max)` wave bounds for [`stage_size_for`], [`console_size_for`], and
+/// [`subgroup_size_for`] (`#497`).
+///
+/// // INVARIANT (#497): Devices supporting 64-lane engine waves (AMD RDNA2+ `32..=64`) and
+/// // offline callers without a device (`None`) keep `(32, 64)` untouched; 32-lane GPUs
+/// // (NVIDIA `32..=32`, Intel `8..=32`) use `(32, 32)` so engine stages request `32` cleanly
+/// // without triggering spurious `SUBGROUP_CLAMPED` warnings.
+fn effective_wave_bounds(limits: Option<umem::gpusel::SubgroupLimits>) -> (u32, u32) {
+    match limits.and_then(|l| l.engine_wave_size()) {
+        Some(umem::gpusel::ENGINE_SUBGROUP_WAVE32) => (umem::gpusel::ENGINE_SUBGROUP_WAVE32, umem::gpusel::ENGINE_SUBGROUP_WAVE32),
+        _ => (umem::gpusel::ENGINE_SUBGROUP_WAVE32, umem::gpusel::ENGINE_SUBGROUP),
+    }
+}
+
+/// The subgroup size a stage wants for a device with `limits` (`None`: default Wave64 bounds)
+/// before [`validate_size`] checks what the device allows ([`stage_size`]).
+/// Mesh and task stages use the device's engine wave size (`64` on RDNA2+, `32` on 32-lane GPUs).
+/// Graphics stages ask for none (as before).
+fn stage_size_for(limits: Option<umem::gpusel::SubgroupLimits>, st: vk::ShaderStageFlags, waves: Option<crate::shader::Waves>) -> Option<u32> {
+    let (_, default_wave) = effective_wave_bounds(limits);
+    // AGENTS.md rule 29: a compute stage runs at the wave size the console ran it ([`console_size_for`]),
     // never forced against a declaration. The A/B switch VKB_WAVES (64, vkd3d, driver) and its bisect
     // list VKB_WAVES_ONLY were removed in the instance-node merge (2026-11-29, rule 28): their removal
     // condition was met (interior scenes light correctly at console sizes with the structure builder on).
     match st {
-        vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::TASK_EXT => Some(umem::gpusel::ENGINE_SUBGROUP),
+        vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::TASK_EXT => Some(default_wave),
         vk::ShaderStageFlags::COMPUTE => match waves {
             Some(w) => {
-                let n = console_size(w);
+                let n = console_size_for(limits, w);
                 if n == 32 {
                     WAVE32_STAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -163,45 +179,47 @@ fn stage_size_for(st: vk::ShaderStageFlags, waves: Option<crate::shader::Waves>)
             // (counted, reported with the pipeline counts: a cache made before the wave sizes were kept)
             None => {
                 WAVES_UNKNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Some(umem::gpusel::ENGINE_SUBGROUP)
+                Some(default_wave)
             }
         },
         _ => None,
     }
 }
 
-/// The subgroup size the console ran a compute stage with: what its `[WaveSize]` declares (resolved
-/// as vkd3d-proton resolves a declared size; a range it leaves to the driver gets 64), else 64
-/// lanes, the console's default for programs without one. No heuristic: dxil-spirv's guess put
-/// console 64-lane programs on 32 lanes and darkened interior lighting (84ccf3e7, bisect3).
-/// INVARIANT (#196): Shaders requiring console 64-lane cross-lane semantics or >32-thread wave-shared
-/// LDS already carry an explicit `[WaveSize(64)]` (`w.min == 64`) from `vkshader`. When `w.min == 0`
-/// and `dxil-spirv` reports `w.heuristic_max == 32` (all <= 32-thread groups), run at native 32 lanes
-/// instead of half-empty Wave64 waves.
-pub fn console_size(w: crate::shader::Waves) -> u32 {
+/// The subgroup size the console ran a compute stage with, parameterized by the active device's
+/// `limits` (`None`: default Wave64 bounds). On 64-lane devices (`max >= 64`), identical to
+/// [`console_size`]; on 32-lane devices (`engine_wave_size() == Some(32)`), returns `32` cleanly.
+///
+/// INVARIANT (#196, #497): Shaders requiring console 64-lane cross-lane semantics or >32-thread
+/// wave-shared LDS carry `[WaveSize(64)]` (`w.min == 64`) on Wave64 hosts. When `w.min == 0`
+/// and `dxil-spirv` reports `w.heuristic_max == 32` (all <= 32-thread groups), run at native 32
+/// lanes instead of half-empty Wave64 waves.
+pub fn console_size_for(limits: Option<umem::gpusel::SubgroupLimits>, w: crate::shader::Waves) -> u32 {
+    let (_, lanes_max) = effective_wave_bounds(limits);
     if w.min == 0 {
-        return if w.heuristic_max == 32 { 32 } else { 64 };
+        return if lanes_max <= 32 || w.heuristic_max == 32 { 32 } else { 64 };
     }
-    subgroup_size(crate::shader::Waves { heuristic_min: 0, heuristic_max: 0, ..w }, true).unwrap_or(64)
+    subgroup_size_for(limits, crate::shader::Waves { heuristic_min: 0, heuristic_max: 0, ..w }, true).unwrap_or(lanes_max)
 }
 
-/// The subgroup size vkd3d-proton requires for a compute stage on a device with waves of 32 to 64
-/// lanes (RDNA), `None` where it requires none and lets the driver choose. Mirrors
+/// [`console_size_for`] with default Wave64 (`32..=64`) bounds.
+pub fn console_size(w: crate::shader::Waves) -> u32 {
+    console_size_for(None, w)
+}
+
+/// The subgroup size vkd3d-proton requires for a compute stage on a device with `limits` (`None`:
+/// RDNA `32..=64`), `None` where it requires none and lets the driver choose. Mirrors
 /// vkd3d-shader dxil.c:1713-1765 (`promote_wave_size_heuristics`: with no `[WaveSize]`,
 /// dxil-spirv's heuristic maximum, else minimum, becomes the preferred size) and state.c:3195-3283
 /// (`vkd3d_setup_shader_stage`: only for shaders with subgroup operations or a `[WaveSize]`; the
-/// preferred size if the device has it; a range the device exceeds clamped to its top on AMD).
-/// Left out: the wave64-only and Intel branches and the app quirks (no such device or app here).
-/// Where vkd3d-proton requires nothing, RADV chooses (64 lanes for this title's 64-thread groups,
-/// `<scratch>/gpu3/sh/stats-w0`).
-pub fn subgroup_size(w: crate::shader::Waves, subgroups: bool) -> Option<u32> {
-    const LANES_MIN: u32 = 32;
-    const LANES_MAX: u32 = 64;
+/// preferred size if the device has it; a range the device exceeds clamped to its top).
+pub fn subgroup_size_for(limits: Option<umem::gpusel::SubgroupLimits>, w: crate::shader::Waves, subgroups: bool) -> Option<u32> {
+    let (lanes_min, lanes_max) = effective_wave_bounds(limits);
     let mut preferred = w.preferred;
     if w.min == 0 {
-        if w.heuristic_max != 0 && LANES_MAX > w.heuristic_max && LANES_MIN <= w.heuristic_max {
+        if w.heuristic_max != 0 && lanes_max > w.heuristic_max && lanes_min <= w.heuristic_max {
             preferred = w.heuristic_max;
-        } else if w.heuristic_min != 0 && LANES_MAX >= w.heuristic_min && LANES_MIN < w.heuristic_min {
+        } else if w.heuristic_min != 0 && lanes_max >= w.heuristic_min && lanes_min < w.heuristic_min {
             preferred = w.heuristic_min;
         }
     }
@@ -209,15 +227,20 @@ pub fn subgroup_size(w: crate::shader::Waves, subgroups: bool) -> Option<u32> {
     if !(subgroups || w.min != 0) {
         return None;
     }
-    if preferred != 0 && (LANES_MIN..=LANES_MAX).contains(&preferred) {
+    if preferred != 0 && (lanes_min..=lanes_max).contains(&preferred) {
         Some(preferred)
-    } else if max != 0 && max < LANES_MIN {
+    } else if max != 0 && max < lanes_min {
         None
-    } else if w.min != 0 && (w.min > LANES_MIN || max < LANES_MAX) {
-        Some(max.min(LANES_MAX))
+    } else if w.min != 0 && (w.min > lanes_min || max < lanes_max) {
+        Some(max.min(lanes_max))
     } else {
         None
     }
+}
+
+/// [`subgroup_size_for`] with default Wave64 (`32..=64`) bounds.
+pub fn subgroup_size(w: crate::shader::Waves, subgroups: bool) -> Option<u32> {
+    subgroup_size_for(None, w, subgroups)
 }
 
 /// Makes the pipeline of `job` (any thread).
@@ -1238,10 +1261,46 @@ mod wave_tests {
     fn stage_size_wants_64_for_mesh_and_task_and_the_console_size_for_compute() {
         use super::stage_size_for;
         use ash::vk::ShaderStageFlags as S;
-        assert_eq!((stage_size_for(S::MESH_EXT, None), stage_size_for(S::TASK_EXT, None)), (Some(64), Some(64)));
-        assert_eq!(stage_size_for(S::FRAGMENT, None), None);
-        assert_eq!(stage_size_for(S::COMPUTE, Some(w([32, 0, 0], [0, 0]))), Some(32));
-        assert_eq!(stage_size_for(S::COMPUTE, None), Some(64));
+        use umem::gpusel::SubgroupLimits as L;
+        for limits in [None, Some(L::RDNA)] {
+            assert_eq!((stage_size_for(limits, S::MESH_EXT, None), stage_size_for(limits, S::TASK_EXT, None)), (Some(64), Some(64)));
+            assert_eq!(stage_size_for(limits, S::FRAGMENT, None), None);
+            assert_eq!(stage_size_for(limits, S::COMPUTE, Some(w([32, 0, 0], [0, 0]))), Some(32));
+            assert_eq!(stage_size_for(limits, S::COMPUTE, None), Some(64));
+        }
+    }
+
+    /// INVARIANT (#497): On 32-lane GPUs (NVIDIA `32..=32`, Intel `8..=32`), `stage_size_for`
+    /// requests `32` cleanly for compute, mesh, and task stages so `validate_size` never triggers
+    /// spurious `SUBGROUP_CLAMPED` or `SUBGROUP_DROPPED` warnings.
+    #[test]
+    fn wave32_devices_request_32_without_clamping_497() {
+        use super::{console_size_for, stage_size_for, validate_size, SUBGROUP_CLAMPED, SUBGROUP_DROPPED};
+        use ash::vk::ShaderStageFlags as S;
+        use std::sync::atomic::Ordering::Relaxed;
+        use umem::gpusel::SubgroupLimits as L;
+        let nv = Some(L { min: 32, max: 32, stages: L::ENGINE_STAGES });
+        let intel = Some(L { min: 8, max: 32, stages: L::ENGINE_STAGES });
+        let (c0, d0) = (SUBGROUP_CLAMPED.load(Relaxed), SUBGROUP_DROPPED.load(Relaxed));
+        for limits in [nv, intel] {
+            for (st, waves) in [
+                (S::MESH_EXT, None),
+                (S::TASK_EXT, None),
+                (S::COMPUTE, None),
+                (S::COMPUTE, Some(w([0, 0, 0], [0, 0]))),
+                (S::COMPUTE, Some(w([32, 0, 0], [0, 0]))),
+                (S::COMPUTE, Some(w([64, 0, 0], [0, 0]))),
+                (S::COMPUTE, Some(w([32, 64, 64], [0, 0]))),
+            ] {
+                let want = stage_size_for(limits, st, waves).expect("engine stage wants 32");
+                assert_eq!(want, 32, "stage {st:?} waves {waves:?}");
+                assert_eq!(validate_size(limits, st, want), Some(32));
+            }
+            assert_eq!(stage_size_for(limits, S::FRAGMENT, None), None);
+            assert_eq!(console_size_for(limits, w([0, 0, 0], [0, 0])), 32);
+            assert_eq!(console_size_for(limits, w([64, 0, 0], [0, 0])), 32);
+        }
+        assert_eq!((SUBGROUP_CLAMPED.load(Relaxed), SUBGROUP_DROPPED.load(Relaxed)), (c0, d0), "no spurious clamping on Wave32 devices");
     }
 
     #[test]
