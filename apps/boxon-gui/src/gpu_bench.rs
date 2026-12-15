@@ -245,8 +245,54 @@ impl Drop for BenchCtx {
     }
 }
 
+/// Environment variable that disables the broken OEM `VK_LAYER_AMD_switchable_graphics`
+/// implicit Vulkan 1.2 layer on Windows hybrid-GPU laptops (`#508`).
+#[cfg(any(windows, test))]
+pub(crate) const DISABLE_AMD_SWITCHABLE_LAYER_ENV: &str =
+    "DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1";
+
+/// Sets [`DISABLE_AMD_SWITCHABLE_LAYER_ENV`] to `"1"` only when absent from the environment,
+/// preserving explicit user overrides (e.g. `=0`).
+#[cfg(any(windows, test))]
+fn apply_disable_broken_windows_vk_layers_in<F, G>(get: F, set: G)
+where
+    F: FnOnce(&str) -> Option<std::ffi::OsString>,
+    G: FnOnce(&str, &str),
+{
+    // INVARIANT (#508): Never overwrite an explicit user setting (such as `=0`); only set `=1`
+    // when the variable is absent from the environment.
+    if get(DISABLE_AMD_SWITCHABLE_LAYER_ENV).is_none() {
+        set(DISABLE_AMD_SWITCHABLE_LAYER_ENV, "1");
+    }
+}
+
+/// Disables known-broken Windows OEM implicit Vulkan layers before `vulkan-1.dll` /
+/// `vkCreateInstance` initializes (`#508`).
+///
+/// No-op on non-Windows targets.
+pub(crate) fn disable_broken_windows_vk_layers() {
+    #[cfg(windows)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            apply_disable_broken_windows_vk_layers_in(
+                |k| std::env::var_os(k),
+                |k, v| {
+                    // SAFETY: Guarded by `Once` and invoked at startup (`main`) and before
+                    // `ash::Entry::load()` so no concurrent Vulkan loader readers race on
+                    // `DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1`.
+                    unsafe { std::env::set_var(k, v) };
+                },
+            );
+        });
+    }
+}
+
 impl BenchCtx {
     fn create(gpu_selector: Option<&str>) -> Option<Self> {
+        // INVARIANT (#508): Disable `VK_LAYER_AMD_switchable_graphics` on Windows when unset
+        // before loading `vulkan-1.dll` / creating a `VkInstance`.
+        disable_broken_windows_vk_layers();
         // SAFETY: Dynamically loads the platform Vulkan loader (`libvulkan.so.1` / `vulkan-1.dll`).
         let entry = unsafe { ash::Entry::load() }.ok()?;
         let app_name = CString::new("boxon-gpu-bench").ok()?;
@@ -2514,5 +2560,31 @@ mod tests {
         assert!(timestamp_delta_secs(100, 200, 0.0, 64).is_none());
         assert!(timestamp_delta_secs(100, 200, 10.0, 0).is_none());
         assert!(timestamp_delta_secs(100, 200, f32::NAN, 64).is_none());
+    }
+
+    #[test]
+    fn disable_broken_windows_vk_layers_sets_default_and_preserves_override_508() {
+        let mut applied: Option<(String, String)> = None;
+        apply_disable_broken_windows_vk_layers_in(
+            |_| None,
+            |k, v| applied = Some((k.to_owned(), v.to_owned())),
+        );
+        assert_eq!(
+            applied,
+            Some((DISABLE_AMD_SWITCHABLE_LAYER_ENV.to_owned(), "1".to_owned()))
+        );
+
+        let mut overridden: Option<(String, String)> = None;
+        apply_disable_broken_windows_vk_layers_in(
+            |k| {
+                assert_eq!(k, DISABLE_AMD_SWITCHABLE_LAYER_ENV);
+                Some(std::ffi::OsString::from("0"))
+            },
+            |k, v| overridden = Some((k.to_owned(), v.to_owned())),
+        );
+        assert!(
+            overridden.is_none(),
+            "explicit user value `=0` must not be overwritten"
+        );
     }
 }

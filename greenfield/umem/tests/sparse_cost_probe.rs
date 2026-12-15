@@ -11,7 +11,7 @@ use std::time::Instant;
 #[ignore = "GPU probe, prints timings"]
 fn bind_cost_per_bind_against_per_page() {
     unsafe {
-        let entry = ash::Entry::load().unwrap();
+        let entry = umem::load_entry().unwrap();
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let inst = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None).unwrap();
         let pdev = *inst.enumerate_physical_devices().unwrap().iter()
@@ -94,7 +94,7 @@ fn bind_cost_is_per_buffer() {
     // (title-like: between bound ranges) and into an empty buffer B are timed. If B stays cheap with A full, the cost is
     // per buffer and smaller windows (umem WIN_SHIFT) cut it.
     unsafe {
-        let entry = ash::Entry::load().unwrap();
+        let entry = umem::load_entry().unwrap();
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let inst = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None).unwrap();
         let pdev = *inst.enumerate_physical_devices().unwrap().iter()

@@ -2245,6 +2245,25 @@ pub fn run_isolated_child_with_output(
     run_isolated_child_streaming(program, args, env, cwd, ctrl, |_| {})
 }
 
+/// Returns `Some(("DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1", "1"))` when neither the parent
+/// process environment nor the explicit child `env` overrides it (`#508`).
+#[cfg(any(windows, test))]
+pub(crate) fn default_windows_vk_layer_env(
+    parent_lookup: impl FnOnce(&str) -> Option<std::ffi::OsString>,
+    child_env: &[(String, String)],
+) -> Option<(&'static str, &'static str)> {
+    const KEY: &str = crate::gpu_bench::DISABLE_AMD_SWITCHABLE_LAYER_ENV;
+    // INVARIANT (#508): Propagate `DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1=1` to Windows child
+    // processes (`boxon.exe`, `vk-store.exe`, etc.) only when absent from both the parent
+    // environment and explicit child env (case-insensitive on Windows), preserving user overrides.
+    let in_child = child_env.iter().any(|(k, _)| k.eq_ignore_ascii_case(KEY));
+    if !in_child && parent_lookup(KEY).is_none() {
+        Some((KEY, "1"))
+    } else {
+        None
+    }
+}
+
 /// Runs a cancellable child process, invoking `on_line` for each stdout or stderr line as it arrives.
 pub fn run_isolated_child_streaming<F>(
     program: &Path,
@@ -2265,6 +2284,10 @@ where
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    if let Some((k, v)) = default_windows_vk_layer_env(|k| std::env::var_os(k), env) {
+        cmd.env(k, v);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -4454,5 +4477,31 @@ INVALID_LINE
         assert_eq!(env_get("BOXON_FRAME_INTERVAL_MS"), Some("0"));
         assert_eq!(env_get("VKB_VRS_MODE"), Some("native"));
         assert_eq!(env_get("VKB_DYNAMIC_PROFILE"), Some("off"));
+    }
+
+    #[test]
+    fn default_windows_vk_layer_env_sets_when_unset_and_respects_overrides_508() {
+        use crate::gpu_bench::DISABLE_AMD_SWITCHABLE_LAYER_ENV as KEY;
+        use std::ffi::OsString;
+
+        assert_eq!(default_windows_vk_layer_env(|_| None, &[]), Some((KEY, "1")));
+        assert_eq!(
+            default_windows_vk_layer_env(|_| Some(OsString::from("0")), &[]),
+            None,
+            "explicit parent env override must be preserved"
+        );
+        assert_eq!(
+            default_windows_vk_layer_env(|_| None, &[(KEY.to_owned(), "0".to_owned())]),
+            None,
+            "explicit child env override must be preserved"
+        );
+        assert_eq!(
+            default_windows_vk_layer_env(
+                |_| None,
+                &[(KEY.to_ascii_lowercase(), "0".to_owned())]
+            ),
+            None,
+            "case-insensitive Windows env override must be preserved"
+        );
     }
 }
