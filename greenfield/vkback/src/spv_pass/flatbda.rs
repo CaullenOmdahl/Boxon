@@ -20,9 +20,13 @@
 //! - Out-of-window addresses (`slice >= FLAT_VIEWS`, i.e. `va >= 1 << 37`) are redirected once
 //!   per `flat_ssbo` via a single 32-bit `OpULessThan` + `OpSelect` to a permanently unbound 4 GiB
 //!   sparse buffer (`null_slice_da`, 0 bytes physical VRAM, `residencyNonResidentStrict` reads `0`
-//!   and drops writes). Per-element pointer arithmetic remains purely linear (`sbase + (dw << 2)`),
-//!   allowing RADV ACO to auto-coalesce adjacent loads into `global_load_dwordx4` with zero VGPR
-//!   bloat.
+//!   and drops writes).
+//! - When `slice` comes from `(hi8 << 1) | (lo >> 31)` (with `hi8` masked `<= 0x7fff_ffff`) and
+//!   every element's `dw` comes from `(((lo & 0x7fff_ffff) + byte_k) >> 2) + dw_k` with 4-byte-
+//!   aligned constant offsets `< 64 KiB`, the pass reconstructs the 64-bit address directly via
+//!   `pack64(win_lo, win_hi + hi8)` and `lo & !3` (+ constant byte offset), bypassing the 2 GiB
+//!   slice-split/reconstruct round-trip (`v_lshlrev_b64 ..., 31`, `v_bfe_u32 ..., 2, 29`) on RADV.
+//!   All other shapes fall back to `sbase + (u64(dw) << 2)`.
 //! - `[window_da, null_slice_da]` are read once in `main`'s entry block from the uniform
 //!   descriptor slot `mem_base + FLAT_BDA_INFO`, keeping `VkPipelineCache` entries stable across
 //!   runs (no runtime device addresses are baked into SPIR-V constants).
@@ -44,6 +48,7 @@ const OP_MEMORY_MODEL: u32 = 14;
 const OP_CAPABILITY: u32 = 17;
 const OP_TYPE_BOOL: u32 = 20;
 const OP_TYPE_INT: u32 = 21;
+const OP_TYPE_VECTOR: u32 = 23;
 const OP_TYPE_POINTER: u32 = 32;
 const OP_CONSTANT: u32 = 43;
 const OP_FUNCTION: u32 = 54;
@@ -52,14 +57,17 @@ const OP_LOAD: u32 = 61;
 const OP_STORE: u32 = 62;
 const OP_ACCESS_CHAIN: u32 = 65;
 const OP_DECORATE: u32 = 71;
+const OP_COMPOSITE_CONSTRUCT: u32 = 80;
 const OP_UCONVERT: u32 = 113;
 const OP_CONVERT_UTOPTR: u32 = 120;
+const OP_BITCAST: u32 = 124;
 const OP_IADD: u32 = 128;
 const OP_SELECT: u32 = 169;
 const OP_ULESS_THAN: u32 = 176;
 const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
 const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
 const OP_BITWISE_OR: u32 = 197;
+const OP_BITWISE_AND: u32 = 199;
 const OP_LABEL: u32 = 248;
 const OP_BRANCH: u32 = 249;
 const OP_BRANCH_CONDITIONAL: u32 = 250;
@@ -75,6 +83,9 @@ const DEC_NON_UNIFORM: u32 = 5300;
 const GLSL_UMIN: u32 = 38;
 const MEM_ACCESS_ALIGNED: u32 = 0x2;
 const HEAP_MAX: u32 = 2_097_151;
+const LO_SLICE_MASK: u32 = 0x7fff_ffff;
+const DIRECT_HI_LIMIT: u32 = FLAT_VIEWS / 2;
+const DIRECT_MAX_BYTE_OFF: u32 = 1 << 16;
 
 /// Cache salt folded into `pipejob::post_translation_pass_hash` when `VKB_FLAT_BDA=0` opts out.
 const CACHE_SALT_OFF: u32 = 0x4244_4130;
@@ -136,6 +147,22 @@ struct FlatSsbo {
     hidx_id: u32,
     slice_id: u32,
     mem_base_id: u32,
+    /// When the slice came from `(hi8 << 1) | (lo >> 31)` with `hi8` masked to `<= 0x7fff_ffff`,
+    /// holds `(hi8, lo)` so we can reconstruct the 64-bit address directly without slice shifts.
+    direct_hi_lo: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectMode {
+    /// Existing fallback: `sbase = in_win ? (win_da + (slice << 31)) : null_da`, `addr = sbase + (dw << 2)`.
+    SliceFallback,
+    /// All elements have `byte_off == 0`: `sbase = (hi8 < 32) ? (win_da + (hi8 << 32)) : null_da`,
+    /// `addr = sbase + u64(lo & !3)`. Sharing `hi8` across adjacent loads lets RADV CSE `sbase`
+    /// and coalesce `lo | 52` / `lo | 56` into `global_load_dwordx2 ..., offset:52`.
+    HiBaseOnly { hi8: u32, lo: u32 },
+    /// Multi-load run (`byte_off > 0` present): `sbase = (hi8 < 32) ? (win_da + ((hi8 << 32) | (lo & !3))) : null_da`,
+    /// `addr = sbase + u64(byte_off)`. Constant `byte_off` folds directly into `global_load offset:`.
+    FullBase { hi8: u32, lo: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -143,6 +170,7 @@ struct FlatElem {
     ssbo_id: u32,
     elem_ptr_ty: u32,
     dw_id: u32,
+    direct_byte_off: Option<u32>,
 }
 
 fn push_inst(out: &mut Vec<u32>, op: u32, operands: &[u32]) {
@@ -195,6 +223,7 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
     let mut glsl_ext: Option<u32> = None;
     let mut bool_ty: Option<u32> = None;
     let mut uint_ty: Option<u32> = None;
+    let mut uvec2_ty: Option<u32> = None;
     let mut ulong_ty: Option<u32> = None;
     let mut psb_uint_ptr_ty: Option<u32> = None;
     let mut sb_ptrs: HashMap<u32, u32> = HashMap::new(); // ptr_ty -> pointee_ty
@@ -237,6 +266,11 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
                     uint_ty = Some(ws[1]);
                 } else if ws[2] == 64 && ws[3] == 0 {
                     ulong_ty = Some(ws[1]);
+                }
+            }
+            OP_TYPE_VECTOR if len == 4 => {
+                if Some(ws[2]) == uint_ty && ws[3] == 2 {
+                    uvec2_ty = Some(ws[1]);
                 }
             }
             OP_TYPE_POINTER if len == 4 => {
@@ -285,6 +319,7 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
             OP_EXT_INST
                 | OP_IADD
                 | OP_BITWISE_OR
+                | OP_BITWISE_AND
                 | OP_SHIFT_LEFT_LOGICAL
                 | OP_SHIFT_RIGHT_LOGICAL
                 | OP_ACCESS_CHAIN
@@ -359,26 +394,50 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
                 continue;
             }
             let (a, b) = (or_ws[3], or_ws[4]);
-            let is_hi_lo = |x: u32, y: u32| -> bool {
-                let (Some(&xi), Some(&yi)) = (defs.get(&x), defs.get(&y)) else { return false };
+            let match_hi_lo = |x: u32, y: u32| -> Option<(u32, u32)> {
+                let (Some(&xi), Some(&yi)) = (defs.get(&x), defs.get(&y)) else { return None };
                 let xw = &code[spans[xi].0..spans[xi].0 + spans[xi].1];
                 let yw = &code[spans[yi].0..spans[yi].0 + spans[yi].1];
-                spans[xi].2 == OP_SHIFT_LEFT_LOGICAL
+                if spans[xi].2 == OP_SHIFT_LEFT_LOGICAL
                     && xw.len() == 5
                     && u32_consts.get(&xw[4]) == Some(&1)
                     && spans[yi].2 == OP_SHIFT_RIGHT_LOGICAL
                     && yw.len() == 5
                     && u32_consts.get(&yw[4]) == Some(&31)
+                {
+                    Some((xw[3], yw[3]))
+                } else {
+                    None
+                }
             };
-            if is_hi_lo(a, b) || is_hi_lo(b, a) {
-                matched = Some((base_cand, slice_id));
+            if let Some((hi_id, lo_id)) = match_hi_lo(a, b).or_else(|| match_hi_lo(b, a)) {
+                // INVARIANT (#228): `hi_id < 32` is equivalent to `((hi_id << 1) | (lo >> 31)) < 64`
+                // only when `hi_id << 1` cannot overflow 32 bits (`hi_id` masked to `<= 0x7fff_ffff`,
+                // e.g. `vkshader`'s `hi & 0xFF`). Without this proof, fall back to `SliceFallback`.
+                let hi_no_wrap = defs.get(&hi_id).is_some_and(|&hi_si| {
+                    let hw = &code[spans[hi_si].0..spans[hi_si].0 + spans[hi_si].1];
+                    spans[hi_si].2 == OP_BITWISE_AND
+                        && hw.len() == 5
+                        && (u32_consts.get(&hw[3]).is_some_and(|&m| m <= LO_SLICE_MASK)
+                            || u32_consts.get(&hw[4]).is_some_and(|&m| m <= LO_SLICE_MASK))
+                });
+                let direct_hi_lo = hi_no_wrap.then_some((hi_id, lo_id));
+                matched = Some((base_cand, slice_id, direct_hi_lo));
                 break;
             }
         }
-        if let Some((mem_base_id, slice_id)) = matched {
+        if let Some((mem_base_id, slice_id, direct_hi_lo)) = matched {
             cand_ssbos.insert(
                 ssbo_id,
-                FlatSsbo { ssbo_id, ssbo_ptr_ty: ptr_ty, var_id, hidx_id, slice_id, mem_base_id },
+                FlatSsbo {
+                    ssbo_id,
+                    ssbo_ptr_ty: ptr_ty,
+                    var_id,
+                    hidx_id,
+                    slice_id,
+                    mem_base_id,
+                    direct_hi_lo,
+                },
             );
         }
     }
@@ -432,7 +491,12 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
             if sb_ptrs.get(&ws[1]) == Some(&uint_ty) && u32_consts.get(&ws[4]) == Some(&0) {
                 cand_elems.insert(
                     ws[2],
-                    FlatElem { ssbo_id: ws[3], elem_ptr_ty: ws[1], dw_id: ws[5] },
+                    FlatElem {
+                        ssbo_id: ws[3],
+                        elem_ptr_ty: ws[1],
+                        dw_id: ws[5],
+                        direct_byte_off: None,
+                    },
                 );
             } else {
                 bad_ssbos.insert(ws[3]);
@@ -528,6 +592,103 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
         return Stats::default();
     }
 
+    // Classify each surviving `FlatSsbo` for direct 64-bit VA reconstruction: if `slice` came
+    // from `(hi8 << 1) | (lo >> 31)` and every element's `dw` came from
+    // `(((lo & 0x7fff_ffff) + byte_k) >> 2) + dw_k` with 4-byte-aligned constant offsets
+    // `< 64 KiB`, bypass the slice-split/reconstruct round-trip completely.
+    let is_lo_masked = |id: u32, lo_id: u32| -> bool {
+        defs.get(&id).is_some_and(|&si| {
+            let ws = &code[spans[si].0..spans[si].0 + spans[si].1];
+            spans[si].2 == OP_BITWISE_AND
+                && ws.len() == 5
+                && ((ws[3] == lo_id && u32_consts.get(&ws[4]) == Some(&LO_SLICE_MASK))
+                    || (ws[4] == lo_id && u32_consts.get(&ws[3]) == Some(&LO_SLICE_MASK)))
+        })
+    };
+    let extract_shifted = |id: u32, lo_id: u32| -> Option<u32> {
+        let &si = defs.get(&id)?;
+        let ws = &code[spans[si].0..spans[si].0 + spans[si].1];
+        if spans[si].2 != OP_SHIFT_RIGHT_LOGICAL || ws.len() != 5 || u32_consts.get(&ws[4]) != Some(&2) {
+            return None;
+        }
+        let inner = ws[3];
+        if is_lo_masked(inner, lo_id) {
+            return Some(0);
+        }
+        let &isi = defs.get(&inner)?;
+        let iws = &code[spans[isi].0..spans[isi].0 + spans[isi].1];
+        if spans[isi].2 == OP_IADD && iws.len() == 5 {
+            for (m, c) in [(iws[3], iws[4]), (iws[4], iws[3])] {
+                if is_lo_masked(m, lo_id)
+                    && let Some(&k) = u32_consts.get(&c)
+                    && k & 3 == 0
+                    && k < DIRECT_MAX_BYTE_OFF
+                {
+                    return Some(k);
+                }
+            }
+        }
+        None
+    };
+    let extract_byte_off = |dw_id: u32, lo_id: u32| -> Option<u32> {
+        if let Some(k) = extract_shifted(dw_id, lo_id) {
+            return Some(k);
+        }
+        let &si = defs.get(&dw_id)?;
+        let ws = &code[spans[si].0..spans[si].0 + spans[si].1];
+        if spans[si].2 == OP_IADD && ws.len() == 5 {
+            for (base_dw, c) in [(ws[3], ws[4]), (ws[4], ws[3])] {
+                if let Some(&dw_k) = u32_consts.get(&c)
+                    && dw_k < DIRECT_MAX_BYTE_OFF / 4
+                    && let Some(byte_k) = extract_shifted(base_dw, lo_id)
+                {
+                    let total = byte_k.checked_add(dw_k << 2)?;
+                    if total < DIRECT_MAX_BYTE_OFF {
+                        return Some(total);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let mut ssbo_elem_info: HashMap<u32, (bool, bool)> = HashMap::with_capacity(cand_ssbos.len());
+    for elem in cand_elems.values_mut() {
+        let entry = ssbo_elem_info.entry(elem.ssbo_id).or_insert((true, false));
+        if let Some((_, lo_id)) = cand_ssbos[&elem.ssbo_id].direct_hi_lo {
+            if let Some(off) = extract_byte_off(elem.dw_id, lo_id) {
+                elem.direct_byte_off = Some(off);
+                if off > 0 {
+                    entry.1 = true;
+                }
+            } else {
+                entry.0 = false;
+            }
+        } else {
+            entry.0 = false;
+        }
+    }
+    let mut ssbo_mode: HashMap<u32, DirectMode> = HashMap::with_capacity(cand_ssbos.len());
+    let mut extra_u64_offsets: Vec<u64> = Vec::new();
+    for (&sid, fs) in &cand_ssbos {
+        let mode = match (fs.direct_hi_lo, ssbo_elem_info.get(&sid).copied()) {
+            (Some((hi8, lo)), Some((true, false))) => DirectMode::HiBaseOnly { hi8, lo },
+            (Some((hi8, lo)), Some((true, true))) => DirectMode::FullBase { hi8, lo },
+            _ => DirectMode::SliceFallback,
+        };
+        ssbo_mode.insert(sid, mode);
+    }
+    for elem in cand_elems.values() {
+        if matches!(ssbo_mode[&elem.ssbo_id], DirectMode::FullBase { .. })
+            && let Some(off) = elem.direct_byte_off
+            && off > 0
+        {
+            extra_u64_offsets.push(u64::from(off));
+        }
+    }
+    extra_u64_offsets.sort_unstable();
+    extra_u64_offsets.dedup();
+
     // Pick a deterministic `(var_id, ssbo_ptr_ty, elem_ptr_ty)` from the first matched ssbo/elem
     // for loading `FlatBdaInfo` at `mem_base + FLAT_BDA_INFO`.
     let first_elem = cand_elems.values().copied().min_by_key(|e| e.ssbo_id).unwrap();
@@ -554,6 +715,15 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
             let id = next_id;
             next_id += 1;
             push_inst(&mut globals_add, OP_TYPE_INT, &[id, 64, 0]);
+            id
+        }
+    };
+    let uvec2_ty = match uvec2_ty {
+        Some(id) => id,
+        None => {
+            let id = next_id;
+            next_id += 1;
+            push_inst(&mut globals_add, OP_TYPE_VECTOR, &[id, uint_ty, 2]);
             id
         }
     };
@@ -593,11 +763,15 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
     let c_u2 = get_u32(2, &mut globals_add, &mut next_id, &mut u32_const_by_val);
     let c_u3 = get_u32(3, &mut globals_add, &mut next_id, &mut u32_const_by_val);
     let c_flat_views = get_u32(FLAT_VIEWS, &mut globals_add, &mut next_id, &mut u32_const_by_val);
+    let c_direct_hi_lim = get_u32(DIRECT_HI_LIMIT, &mut globals_add, &mut next_id, &mut u32_const_by_val);
+    let c_u_not3 = get_u32(!3u32, &mut globals_add, &mut next_id, &mut u32_const_by_val);
     let c_bda_slot = get_u32(FLAT_BDA_INFO, &mut globals_add, &mut next_id, &mut u32_const_by_val);
     let c_heap_max = get_u32(HEAP_MAX, &mut globals_add, &mut next_id, &mut u32_const_by_val);
     let c_ul2 = get_u64(2, &mut globals_add, &mut next_id, &mut u64_const_by_val);
     let c_ul31 = get_u64(31, &mut globals_add, &mut next_id, &mut u64_const_by_val);
-    let c_ul32 = get_u64(32, &mut globals_add, &mut next_id, &mut u64_const_by_val);
+    for off in extra_u64_offsets {
+        let _ = get_u64(off, &mut globals_add, &mut next_id, &mut u64_const_by_val);
+    }
 
     let mut alloc = || {
         let id = next_id;
@@ -605,9 +779,13 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
         id
     };
 
-    // Pre-allocate IDs for the hoisted `FlatBdaInfo` load (`window_da`, `null_slice_da`) and
-    // per-ssbo bounds-selected `slice_base`.
+    // Pre-allocate IDs for the hoisted `FlatBdaInfo` load (`win_lo/hi`, `null_lo/hi`,
+    // `win_da`, `null_da`) and per-ssbo bounds-selected `slice_base`.
+    let win_lo_id = alloc();
+    let win_hi_id = alloc();
     let win_da_id = alloc();
+    let null_lo_id = alloc();
+    let null_hi_id = alloc();
     let null_da_id = alloc();
     let mut slice_base_of: HashMap<u32, u32> = HashMap::with_capacity(cand_ssbos.len());
     for &sid in cand_ssbos.keys() {
@@ -641,22 +819,18 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
                          info_ssbo_id: u32,
                          c_lo: u32,
                          c_hi: u32,
+                         v_lo: u32,
+                         v_hi: u32,
                          dst_id: u32| {
         let p_lo = alloc();
-        let v_lo = alloc();
         let p_hi = alloc();
-        let v_hi = alloc();
-        let lo64 = alloc();
-        let hi64 = alloc();
-        let hi_sh = alloc();
+        let vec_id = alloc();
         push_inst(out, OP_ACCESS_CHAIN, &[info_elem_ptr_ty, p_lo, info_ssbo_id, c_u0, c_lo]);
         push_inst(out, OP_LOAD, &[uint_ty, v_lo, p_lo]);
         push_inst(out, OP_ACCESS_CHAIN, &[info_elem_ptr_ty, p_hi, info_ssbo_id, c_u0, c_hi]);
         push_inst(out, OP_LOAD, &[uint_ty, v_hi, p_hi]);
-        push_inst(out, OP_UCONVERT, &[ulong_ty, lo64, v_lo]);
-        push_inst(out, OP_UCONVERT, &[ulong_ty, hi64, v_hi]);
-        push_inst(out, OP_SHIFT_LEFT_LOGICAL, &[ulong_ty, hi_sh, hi64, c_ul32]);
-        push_inst(out, OP_BITWISE_OR, &[ulong_ty, dst_id, lo64, hi_sh]);
+        push_inst(out, OP_COMPOSITE_CONSTRUCT, &[uvec2_ty, vec_id, v_lo, v_hi]);
+        push_inst(out, OP_BITCAST, &[ulong_ty, dst_id, vec_id]);
     };
 
     let mem_base_si = defs[&mem_base_id];
@@ -686,36 +860,98 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
             }
         }
 
-        // Replace flat_ssbo OpAccessChain once per slice with bounds-selected `sbase`:
-        // `in_win ? (win_da + (u64(slice) << 31)) : null_slice_da`.
+        // Replace flat_ssbo OpAccessChain once per flat lookup with bounds-selected `sbase`.
         if op == OP_ACCESS_CHAIN && len == 5 && cand_ssbos.contains_key(&ws[2]) {
             let fs = cand_ssbos[&ws[2]];
-            let in_win = alloc();
-            let sl64 = alloc();
-            let sl_off = alloc();
-            let w_base = alloc();
             let sbase = slice_base_of[&fs.ssbo_id];
-            push_inst(&mut out, OP_ULESS_THAN, &[bool_ty, in_win, fs.slice_id, c_flat_views]);
-            push_inst(&mut out, OP_UCONVERT, &[ulong_ty, sl64, fs.slice_id]);
-            push_inst(&mut out, OP_SHIFT_LEFT_LOGICAL, &[ulong_ty, sl_off, sl64, c_ul31]);
-            push_inst(&mut out, OP_IADD, &[ulong_ty, w_base, win_da_id, sl_off]);
-            push_inst(&mut out, OP_SELECT, &[ulong_ty, sbase, in_win, w_base, null_da_id]);
+            match ssbo_mode[&fs.ssbo_id] {
+                DirectMode::HiBaseOnly { hi8, .. } => {
+                    // `in_win ? pack64(win_lo, win_hi + hi8) : pack64(null_lo, null_hi)`.
+                    // Adding `hi8 << 32` only touches the high 32 bits (zero carry from low),
+                    // eliminating the 64-bit shift and carry-add chain on RADV ACO.
+                    let in_win = alloc();
+                    let w_hi = alloc();
+                    let b_lo = alloc();
+                    let b_hi = alloc();
+                    let b_vec = alloc();
+                    push_inst(&mut out, OP_ULESS_THAN, &[bool_ty, in_win, hi8, c_direct_hi_lim]);
+                    push_inst(&mut out, OP_IADD, &[uint_ty, w_hi, win_hi_id, hi8]);
+                    push_inst(&mut out, OP_SELECT, &[uint_ty, b_lo, in_win, win_lo_id, null_lo_id]);
+                    push_inst(&mut out, OP_SELECT, &[uint_ty, b_hi, in_win, w_hi, null_hi_id]);
+                    push_inst(&mut out, OP_COMPOSITE_CONSTRUCT, &[uvec2_ty, b_vec, b_lo, b_hi]);
+                    push_inst(&mut out, OP_BITCAST, &[ulong_ty, sbase, b_vec]);
+                }
+                DirectMode::FullBase { hi8, lo } => {
+                    // `in_win ? (pack64(win_lo, win_hi + hi8) + u64(lo & !3)) : null_slice_da`.
+                    let in_win = alloc();
+                    let w_hi = alloc();
+                    let w_vec = alloc();
+                    let w_hi64 = alloc();
+                    let lo_al = alloc();
+                    let lo64 = alloc();
+                    let w_ptr = alloc();
+                    push_inst(&mut out, OP_ULESS_THAN, &[bool_ty, in_win, hi8, c_direct_hi_lim]);
+                    push_inst(&mut out, OP_IADD, &[uint_ty, w_hi, win_hi_id, hi8]);
+                    push_inst(&mut out, OP_COMPOSITE_CONSTRUCT, &[uvec2_ty, w_vec, win_lo_id, w_hi]);
+                    push_inst(&mut out, OP_BITCAST, &[ulong_ty, w_hi64, w_vec]);
+                    push_inst(&mut out, OP_BITWISE_AND, &[uint_ty, lo_al, lo, c_u_not3]);
+                    push_inst(&mut out, OP_UCONVERT, &[ulong_ty, lo64, lo_al]);
+                    push_inst(&mut out, OP_IADD, &[ulong_ty, w_ptr, w_hi64, lo64]);
+                    push_inst(&mut out, OP_SELECT, &[ulong_ty, sbase, in_win, w_ptr, null_da_id]);
+                }
+                DirectMode::SliceFallback => {
+                    // `in_win ? (win_da + (u64(slice) << 31)) : null_slice_da`.
+                    let in_win = alloc();
+                    let sl64 = alloc();
+                    let sl_off = alloc();
+                    let w_base = alloc();
+                    push_inst(&mut out, OP_ULESS_THAN, &[bool_ty, in_win, fs.slice_id, c_flat_views]);
+                    push_inst(&mut out, OP_UCONVERT, &[ulong_ty, sl64, fs.slice_id]);
+                    push_inst(&mut out, OP_SHIFT_LEFT_LOGICAL, &[ulong_ty, sl_off, sl64, c_ul31]);
+                    push_inst(&mut out, OP_IADD, &[ulong_ty, w_base, win_da_id, sl_off]);
+                    push_inst(&mut out, OP_SELECT, &[ulong_ty, sbase, in_win, w_base, null_da_id]);
+                }
+            }
             continue;
         }
 
-        // Replace elem OpAccessChain with purely linear PhysicalStorageBuffer pointer
-        // (`sbase + (u64(dw) << 2)`) so RADV auto-coalesces adjacent loads into `dwordx4`.
+        // Replace elem OpAccessChain with purely linear PhysicalStorageBuffer pointer.
         if op == OP_ACCESS_CHAIN && len == 6 && cand_elems.contains_key(&ws[2]) {
             let eid = ws[2];
             let elem = cand_elems[&eid];
             let sbase = slice_base_of[&elem.ssbo_id];
-            let dw64 = alloc();
-            let bo = alloc();
-            let addr = alloc();
-            push_inst(&mut out, OP_UCONVERT, &[ulong_ty, dw64, elem.dw_id]);
-            push_inst(&mut out, OP_SHIFT_LEFT_LOGICAL, &[ulong_ty, bo, dw64, c_ul2]);
-            push_inst(&mut out, OP_IADD, &[ulong_ty, addr, sbase, bo]);
-            push_inst(&mut out, OP_CONVERT_UTOPTR, &[psb_uint_ptr_ty, eid, addr]);
+            match ssbo_mode[&elem.ssbo_id] {
+                DirectMode::HiBaseOnly { lo, .. } => {
+                    let lo_al = alloc();
+                    let lo64 = alloc();
+                    let addr = alloc();
+                    push_inst(&mut out, OP_BITWISE_AND, &[uint_ty, lo_al, lo, c_u_not3]);
+                    push_inst(&mut out, OP_UCONVERT, &[ulong_ty, lo64, lo_al]);
+                    push_inst(&mut out, OP_IADD, &[ulong_ty, addr, sbase, lo64]);
+                    push_inst(&mut out, OP_CONVERT_UTOPTR, &[psb_uint_ptr_ty, eid, addr]);
+                }
+                DirectMode::FullBase { .. } => {
+                    let off = elem.direct_byte_off.unwrap_or(0);
+                    let addr = if off == 0 {
+                        sbase
+                    } else {
+                        let a = alloc();
+                        let c_off = u64_const_by_val[&u64::from(off)];
+                        push_inst(&mut out, OP_IADD, &[ulong_ty, a, sbase, c_off]);
+                        a
+                    };
+                    push_inst(&mut out, OP_CONVERT_UTOPTR, &[psb_uint_ptr_ty, eid, addr]);
+                }
+                DirectMode::SliceFallback => {
+                    let dw64 = alloc();
+                    let bo = alloc();
+                    let addr = alloc();
+                    push_inst(&mut out, OP_UCONVERT, &[ulong_ty, dw64, elem.dw_id]);
+                    push_inst(&mut out, OP_SHIFT_LEFT_LOGICAL, &[ulong_ty, bo, dw64, c_ul2]);
+                    push_inst(&mut out, OP_IADD, &[ulong_ty, addr, sbase, bo]);
+                    push_inst(&mut out, OP_CONVERT_UTOPTR, &[psb_uint_ptr_ty, eid, addr]);
+                }
+            }
             continue;
         }
 
@@ -744,8 +980,8 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
             push_inst(&mut out, OP_IADD, &[uint_ty, info_slot, mem_base_id, c_bda_slot]);
             push_inst(&mut out, OP_EXT_INST, &[uint_ty, info_idx, glsl_ext, GLSL_UMIN, info_slot, c_heap_max]);
             push_inst(&mut out, OP_ACCESS_CHAIN, &[info_ssbo.ssbo_ptr_ty, info_ssbo_id, info_ssbo.var_id, info_idx]);
-            emit_u64_pair(&mut out, &mut alloc, info_ssbo_id, c_u0, c_u1, win_da_id);
-            emit_u64_pair(&mut out, &mut alloc, info_ssbo_id, c_u2, c_u3, null_da_id);
+            emit_u64_pair(&mut out, &mut alloc, info_ssbo_id, c_u0, c_u1, win_lo_id, win_hi_id, win_da_id);
+            emit_u64_pair(&mut out, &mut alloc, info_ssbo_id, c_u2, c_u3, null_lo_id, null_hi_id, null_da_id);
         }
     }
 
@@ -1047,5 +1283,156 @@ mod tests {
         assert_eq!(st, Stats { ssbos_rewritten: 1, loads_rewritten: 1, stores_rewritten: 1 });
         assert_eq!(crate::spv_pass::coherent::device_scope(&mut cow), 1);
         validate(&cow);
+    }
+
+    /// Validates direct-VA `HiBaseOnly` (`byte_off == 0`) and `FullBase` (multi-load run with
+    /// constant byte and dword offsets) lowering through `spirv-val --target-env vulkan1.3`,
+    /// asserting zero `OpShiftLeftLogical(..., 31)` slice-reconstruction shifts are emitted.
+    #[test]
+    fn direct_va_hi_base_and_full_base_pass_spirv_val_228() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let mut m = vec![0x0723_0203, 0x0001_0600, 0, 160, 0];
+        let mut add = |op: u32, ops: &[u32]| m.extend(inst(op, ops));
+
+        add(OP_CAPABILITY, &[1]); // Shader
+        add(OP_CAPABILITY, &[5301]); // ShaderNonUniform
+        add(OP_CAPABILITY, &[5302]); // RuntimeDescriptorArray
+        add(OP_CAPABILITY, &[5305]); // StorageBufferArrayNonUniformIndexing
+        add(OP_CAPABILITY, &[5345]); // VulkanMemoryModel
+        add(OP_CAPABILITY, &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES]);
+        let mut ext_ops = vec![10];
+        ext_ops.extend(encode_str("GLSL.std.450"));
+        add(OP_EXT_INST_IMPORT, &ext_ops);
+        add(OP_MEMORY_MODEL, &[ADDR_PHYSICAL_STORAGE_BUFFER64, MEM_VULKAN]);
+
+        let mut ep = vec![5, 1];
+        ep.extend(encode_str("main"));
+        ep.push(14);
+        ep.push(15);
+        add(15, &ep);
+        add(16, &[1, 17, 1, 1, 1]);
+
+        add(OP_DECORATE, &[5, 6, 4]);
+        add(OP_DECORATE, &[6, 2]);
+        add(72, &[6, 0, 35, 0]);
+        add(OP_DECORATE, &[14, 34, 0]);
+        add(OP_DECORATE, &[14, 33, 4]);
+        add(OP_DECORATE, &[11, 2]);
+        add(72, &[11, 0, 35, 0]);
+        add(72, &[11, 1, 35, 4]);
+        add(72, &[11, 2, 35, 8]);
+
+        add(19, &[2]); // void
+        add(33, &[3, 2]); // fn () -> void
+        add(OP_TYPE_INT, &[4, 32, 0]); // uint
+        add(29, &[5, 4]); // runtimearr uint
+        add(30, &[6, 5]); // SSBO struct
+        add(29, &[7, 6]); // runtimearr SSBO
+        add(OP_TYPE_POINTER, &[8, SC_STORAGE_BUFFER, 7]);
+        add(OP_TYPE_POINTER, &[9, SC_STORAGE_BUFFER, 6]);
+        add(OP_TYPE_POINTER, &[16, SC_STORAGE_BUFFER, 4]);
+        add(30, &[11, 4, 4, 4]);
+        add(OP_TYPE_POINTER, &[12, 9, 11]);
+        add(OP_TYPE_POINTER, &[13, 9, 4]);
+        add(OP_CONSTANT, &[4, 20, 0]);
+        add(OP_CONSTANT, &[4, 21, 1]);
+        add(OP_CONSTANT, &[4, 22, 2]);
+        add(OP_CONSTANT, &[4, 26, 31]);
+        add(OP_CONSTANT, &[4, 23, FLAT_VIEWS]);
+        add(OP_CONSTANT, &[4, 24, HEAP_MAX]);
+        add(OP_CONSTANT, &[4, 25, 0xff]); // hi8 mask
+        add(OP_CONSTANT, &[4, 27, LO_SLICE_MASK]); // 0x7fff_ffff
+        add(OP_CONSTANT, &[4, 28, 16]); // +16 byte offset
+        add(59, &[8, 14, SC_STORAGE_BUFFER]);
+        add(59, &[12, 15, 9]);
+
+        add(OP_FUNCTION, &[2, 1, 0, 3]);
+        add(OP_LABEL, &[30]);
+        add(OP_ACCESS_CHAIN, &[13, 60, 15, 20]);
+        add(OP_LOAD, &[4, 31, 60]); // mem_base
+        add(OP_ACCESS_CHAIN, &[13, 61, 15, 21]);
+        add(OP_LOAD, &[4, 32, 61]); // lo
+        add(OP_ACCESS_CHAIN, &[13, 62, 15, 22]);
+        add(OP_LOAD, &[4, 33, 62]); // hi
+        add(OP_BITWISE_AND, &[4, 34, 33, 25]); // hi8 = hi & 0xff
+        add(OP_SHIFT_LEFT_LOGICAL, &[4, 40, 34, 21]); // hi8 << 1
+        add(OP_SHIFT_RIGHT_LOGICAL, &[4, 41, 32, 26]); // lo >> 31
+        add(OP_BITWISE_OR, &[4, 42, 40, 41]); // slice
+        add(OP_EXT_INST, &[4, 43, 10, GLSL_UMIN, 42, 23]);
+        add(OP_IADD, &[4, 44, 31, 43]);
+        add(OP_EXT_INST, &[4, 45, 10, GLSL_UMIN, 44, 24]);
+
+        // SSBO #1 (HiBaseOnly): single load at dw = (lo & 0x7fffffff) >> 2.
+        add(OP_ACCESS_CHAIN, &[9, 46, 14, 45]);
+        add(OP_BITWISE_AND, &[4, 70, 32, 27]); // lo & 0x7fffffff
+        add(OP_SHIFT_RIGHT_LOGICAL, &[4, 71, 70, 22]); // dw0 = (lo & 0x7fffffff) >> 2
+        add(OP_ACCESS_CHAIN, &[16, 47, 46, 20, 71]);
+        add(OP_LOAD, &[4, 50, 47]);
+
+        // SSBO #2 (FullBase): multi-load run at +0, +16, +20 bytes.
+        add(OP_ACCESS_CHAIN, &[9, 80, 14, 45]);
+        add(OP_ACCESS_CHAIN, &[16, 81, 80, 20, 71]); // +0
+        add(OP_LOAD, &[4, 82, 81]);
+        add(OP_IADD, &[4, 83, 70, 28]); // (lo & 0x7fffffff) + 16
+        add(OP_SHIFT_RIGHT_LOGICAL, &[4, 84, 83, 22]); // >> 2
+        add(OP_ACCESS_CHAIN, &[16, 85, 80, 20, 84]); // +16
+        add(OP_LOAD, &[4, 86, 85]);
+        add(OP_IADD, &[4, 87, 84, 21]); // +1 dword (+20 bytes)
+        add(OP_ACCESS_CHAIN, &[16, 88, 80, 20, 87]);
+        add(OP_STORE, &[88, 50]);
+        add(253, &[]);
+        add(OP_FUNCTION_END, &[]);
+
+        let validate = |words: &[u32]| {
+            let strict = std::env::var("VKB_STRICT").is_ok_and(|v| v == "1");
+            let mut child = match Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.3", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !strict => return,
+                Err(e) => panic!("failed to spawn spirv-val: {e}"),
+            };
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            child.stdin.take().unwrap().write_all(&bytes).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "spirv-val failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        };
+
+        validate(&m);
+        let mut cow = Cow::Borrowed(&m[..]);
+        let st = apply(&mut cow);
+        assert_eq!(st, Stats { ssbos_rewritten: 2, loads_rewritten: 3, stores_rewritten: 1 });
+        validate(&cow);
+
+        // Verify direct-VA path emitted OpCompositeConstruct + OpBitcast (pack64) and no u64(slice) << 31.
+        let mut saw_pack = false;
+        let mut u64_consts = HashMap::new();
+        let mut ulong_ty = None;
+        let mut i = 5;
+        while i < cow.len() {
+            let op = cow[i] & 0xffff;
+            let len = (cow[i] >> 16) as usize;
+            let ws = &cow[i..i + len];
+            if op == OP_TYPE_INT && len == 4 && ws[2] == 64 {
+                ulong_ty = Some(ws[1]);
+            }
+            if op == OP_CONSTANT && len == 5 && Some(ws[1]) == ulong_ty {
+                u64_consts.insert(ws[2], u64::from(ws[3]) | (u64::from(ws[4]) << 32));
+            }
+            if op == OP_COMPOSITE_CONSTRUCT {
+                saw_pack = true;
+            }
+            if op == OP_SHIFT_LEFT_LOGICAL && len == 5 && u64_consts.get(&ws[4]) == Some(&31) {
+                panic!("direct-VA path must not emit u64(slice) << 31");
+            }
+            i += len;
+        }
+        assert!(saw_pack, "expected pack64 OpCompositeConstruct on direct-VA path");
     }
 }
