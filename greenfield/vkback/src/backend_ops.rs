@@ -129,6 +129,7 @@ impl Backend for VulkanBackend {
         }
         self.res.target_va.remove(&id);
         self.res.target_last_used.remove(&id);
+        self.res.life.target_destroyed(id);
         if tex_changed {
             self.bump_tex_epoch();
         }

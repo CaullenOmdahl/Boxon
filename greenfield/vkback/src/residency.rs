@@ -535,6 +535,9 @@ impl VulkanBackend {
             _ => {
                 let (mut t, mut s) = (0u64, 0u64);
                 for i in self.res.images.values() {
+                    if self.res.life.is_gtt(i.image) {
+                        continue;
+                    }
                     if i.desc.flags & 7 != 0 {
                         t += img_bytes(i);
                     } else {
@@ -634,12 +637,16 @@ impl VulkanBackend {
             .is_none_or(|v| has_safety_floor(v.heap_usage, v.heap_budget))
     }
 
-    /// Marks a live `flags & 7 != 0` target as used on the current present (`#503` Phase 0).
-    /// O(1) lookup-only fast path: non-target IDs never allocate or insert into `target_last_used`.
+    /// Marks a live `flags & 7 != 0` target as used on the current present (`#503` Phase 0/5).
+    /// O(1) lookup-only fast path: non-target IDs never allocate or insert into `target_last_used`,
+    /// and `gtt_targets` is only checked when at least one target has been demoted to GTT.
     #[inline]
     pub(crate) fn touch_target(&mut self, id: u64) {
         if let Some(last) = self.res.target_last_used.get_mut(&id) {
             *last = self.present_no;
+            if !self.res.life.gtt_targets.is_empty() && self.res.life.gtt_targets.contains(&id) {
+                self.res.life.gtt_target_touched.insert(id);
+            }
         }
     }
 
@@ -666,6 +673,8 @@ impl VulkanBackend {
         let completed = self.completed_serial();
         self.compact_sparse_arena_block(completed);
         self.promote_hot_gtt_textures(completed, high_pressure);
+        self.promote_touched_gtt_targets(completed, high_pressure);
+        self.demote_stale_targets(completed, high_pressure);
         let reclaimed = self.reclaim_arena_with_pool(completed, high_pressure);
         if reclaimed > 0 {
             self.res.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
@@ -898,10 +907,14 @@ impl VulkanBackend {
         let idle_census = census_idle_targets(
             self.present_no,
             IDLE_TARGET_FRAMES,
-            self.res.images.iter().filter(|(_, i)| i.desc.flags & 7 != 0).map(|(&id, i)| {
-                let last = self.res.target_last_used.get(&id).copied().unwrap_or(self.present_no);
-                (approx(i), last, self.res.naming.contains_key(&id))
-            }),
+            self.res
+                .images
+                .iter()
+                .filter(|(_, i)| i.desc.flags & 7 != 0 && !self.res.life.is_gtt(i.image))
+                .map(|(&id, i)| {
+                    let last = self.res.target_last_used.get(&id).copied().unwrap_or(self.present_no);
+                    (approx(i), last, self.res.naming.contains_key(&id))
+                }),
         );
         let mut pw = self.res.pressure_win.get();
         let pw_snap = pw.take_window();
