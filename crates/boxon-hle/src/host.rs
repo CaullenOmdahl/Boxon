@@ -118,19 +118,47 @@ pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
     imp::resolve(dll, &name)
 }
 
+/// Returns `true` when `dll` is a standard Microsoft Visual C++ 2015–2022 Redistributable
+/// runtime DLL (`vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140*.dll`) that may fall back to
+/// `LOAD_LIBRARY_SEARCH_APPLICATION_DIR` if absent from `System32` (`#527`).
+///
+/// Core OS DLLs (`kernel32.dll`, `ntdll.dll`, `ucrtbase.dll`, ...) and private .NET Framework
+/// copies (`vcruntime140_clr0400.dll`, `msvcp140_clr0400.dll`) always return `false`.
+// INVARIANT (#527): Core OS passthrough DLLs in `crates/boxon-hle/src/host.rs` remain strictly
+// `LOAD_LIBRARY_SEARCH_SYSTEM32`-only (no CWD/PATH DLL hijacking); only `vcruntime140*` /
+// `msvcp140*` redistributable DLLs may fall back to `LOAD_LIBRARY_SEARCH_APPLICATION_DIR`, and
+// missing VC++ redistributable DLLs must be diagnosed explicitly rather than silently binding
+// hundreds of reporting thunks.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_vc_redist_dll(dll: &str) -> bool {
+    matches!(
+        dll.to_ascii_lowercase().as_str(),
+        "vcruntime140.dll"
+            | "vcruntime140_1.dll"
+            | "msvcp140.dll"
+            | "msvcp140_1.dll"
+            | "msvcp140_2.dll"
+            | "msvcp140_atomic_wait.dll"
+            | "msvcp140_codecvt_ids.dll"
+    )
+}
+
 #[cfg(windows)]
 mod imp {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::CString;
     use std::sync::{LazyLock, Mutex};
 
     use boxon_pe::ImportSymbol;
     use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+        GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LoadLibraryExA,
     };
 
     /// Module handles by lower-case DLL name (stored as usize: Send + Sync).
     static MODULES: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+    /// Missing VC++ redistributable DLLs already logged once to avoid spamming per-import.
+    static LOGGED_MISSING_VC: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
     pub(super) fn resolve(dll: &str, symbol: &ImportSymbol) -> Option<usize> {
         let module = module(dll)?;
@@ -153,15 +181,36 @@ mod imp {
             return Some(m);
         }
         let name = CString::new(key.as_str()).ok()?;
-        // System32 only: never pick up a same-named DLL from the current folder or PATH.
+        // System32 only for all core OS DLLs: never pick up a same-named DLL from CWD or PATH.
         // SAFETY: NUL-terminated DLL name; only allow-listed system DLLs get here.
-        let handle = unsafe {
+        let mut handle = unsafe {
             LoadLibraryExA(
                 name.as_ptr().cast(),
                 std::ptr::null_mut(),
                 LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         } as usize;
+        // INVARIANT (#527): Narrow application-directory fallback strictly for official VC++
+        // 2015-2022 Redistributable DLLs when System32 lacks them (never CWD or PATH).
+        if handle == 0 && super::is_vc_redist_dll(&key) {
+            // SAFETY: NUL-terminated DLL name restricted by `is_vc_redist_dll`.
+            handle = unsafe {
+                LoadLibraryExA(
+                    name.as_ptr().cast(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
+                )
+            } as usize;
+            if handle == 0 {
+                let mut logged = LOGGED_MISSING_VC.lock().unwrap_or_else(|e| e.into_inner());
+                if logged.insert(key.clone()) {
+                    tracing::error!(
+                        dll = %key,
+                        "missing Microsoft Visual C++ 2015-2022 Redistributable (x64) DLL — install via `winget install Microsoft.VCRedist.2015+.x64` or https://aka.ms/vs/17/release/vc_redist.x64.exe"
+                    );
+                }
+            }
+        }
         (handle != 0).then(|| *cache.entry(key).or_insert(handle))
     }
 }
@@ -170,6 +219,37 @@ mod imp {
 mod imp {
     pub(super) fn resolve(_dll: &str, _symbol: &boxon_pe::ImportSymbol) -> Option<usize> {
         None
+    }
+}
+
+#[cfg(test)]
+mod vc_redist_tests {
+    use super::is_vc_redist_dll;
+
+    #[test]
+    fn is_vc_redist_dll_matches_official_redist_and_rejects_os_and_clr_527() {
+        for ok in [
+            "vcruntime140.dll",
+            "VCRUNTIME140.DLL",
+            "vcruntime140_1.dll",
+            "VCRUNTIME140_1.dll",
+            "msvcp140.dll",
+            "MSVCP140.DLL",
+            "msvcp140_atomic_wait.dll",
+        ] {
+            assert!(is_vc_redist_dll(ok), "expected VC++ redist match for {ok}");
+        }
+        for bad in [
+            "kernel32.dll",
+            "ntdll.dll",
+            "ucrtbase.dll",
+            "vcruntime140_clr0400.dll",
+            "msvcp140_clr0400.dll",
+            "advapi32.dll",
+            "",
+        ] {
+            assert!(!is_vc_redist_dll(bad), "must reject non-redist DLL {bad}");
+        }
     }
 }
 

@@ -385,11 +385,123 @@ pub fn detect_hardware(
         }
     }
 
+    #[cfg(windows)]
+    {
+        // INVARIANT (#527): Surface missing Microsoft Visual C++ 2015-2022 Redistributable (x64)
+        // DLLs upfront in `HardwareReport::checks` so clean Windows hosts get actionable install
+        // guidance before launching a title into `0xC0000409`.
+        let missing = probe_missing_vc_redist_dlls();
+        checks.push(vc_redist_check_from_missing(&missing));
+    }
+
     HardwareReport {
         gpus,
         selected_gpu,
         checks,
         hdr10,
+    }
+}
+
+/// Required x64 Microsoft Visual C++ 2015–2022 Redistributable runtime DLLs for Windows titles (`#527`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const REQUIRED_VC_REDIST_DLLS: &[&str] = &[
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+];
+
+/// Formats an actionable launch error when required VC++ 2015–2022 Redistributable DLLs are absent (`#527`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn format_missing_vc_redist_error(missing: &[&str]) -> String {
+    format!(
+        "Missing Microsoft Visual C++ 2015-2022 Redistributable (x64) DLLs ({}). \
+         Install it via `winget install Microsoft.VCRedist.2015+.x64` or \
+         https://aka.ms/vs/17/release/vc_redist.x64.exe and try again.",
+        missing.join(", ")
+    )
+}
+
+/// Builds the Windows Visual C++ 2015–2022 Redistributable [`SetupHealthCheck`] from `missing` (`#527`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn vc_redist_check_from_missing(missing: &[&str]) -> SetupHealthCheck {
+    if missing.is_empty() {
+        SetupHealthCheck {
+            id: "vc_redist".to_owned(),
+            label: "Visual C++ 2015-2022 Redistributable (x64)".to_owned(),
+            ok: true,
+            why: "Microsoft Visual C++ 2015-2022 Redistributable (x64) is installed.".to_owned(),
+            steps: Vec::new(),
+        }
+    } else {
+        SetupHealthCheck {
+            id: "vc_redist".to_owned(),
+            label: "Visual C++ 2015-2022 Redistributable (x64)".to_owned(),
+            ok: false,
+            why: format!(
+                "Missing required Windows runtime DLL(s): {}. Titles linked against MSVC will fail to start without the x64 Visual C++ 2015-2022 Redistributable.",
+                missing.join(", ")
+            ),
+            steps: vec![
+                "Install it in PowerShell or Terminal: `winget install Microsoft.VCRedist.2015+.x64`."
+                    .to_owned(),
+                "Or download and run Microsoft's official installer: https://aka.ms/vs/17/release/vc_redist.x64.exe"
+                    .to_owned(),
+                "Restart Boxon (or click Detect graphics) after installation completes.".to_owned(),
+            ],
+        }
+    }
+}
+
+/// Probes `System32` (and narrowly `LOAD_LIBRARY_SEARCH_APPLICATION_DIR`) for each required
+/// Microsoft Visual C++ 2015–2022 Redistributable DLL on Windows (`#527`).
+#[cfg(windows)]
+pub(crate) fn probe_missing_vc_redist_dlls() -> Vec<&'static str> {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+
+    let mut missing = Vec::new();
+    for &dll in REQUIRED_VC_REDIST_DLLS {
+        let wide: Vec<u16> = dll.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `wide` is NUL-terminated; probing System32 first then app dir only (no CWD/PATH).
+        let mut handle = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if handle.is_null() {
+            // SAFETY: NUL-terminated VC++ redistributable DLL name restricted to app dir.
+            handle = unsafe {
+                LoadLibraryExW(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
+                )
+            };
+        }
+        if handle.is_null() {
+            missing.push(dll);
+        } else {
+            // SAFETY: `handle` was just returned by `LoadLibraryExW`.
+            unsafe {
+                FreeLibrary(handle);
+            }
+        }
+    }
+    missing
+}
+
+/// Pre-launch Windows gate ensuring VC++ 2015–2022 Redistributable DLLs are present (`#527`).
+#[cfg(windows)]
+pub(crate) fn check_windows_vc_redist() -> Result<(), String> {
+    let missing = probe_missing_vc_redist_dlls();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format_missing_vc_redist_error(&missing))
     }
 }
 
@@ -2205,6 +2317,40 @@ mod tests {
 
         let present = x11_display_check_from_env(Some(":0"), true).expect("present display");
         assert!(present.ok);
+    }
+
+    #[test]
+    fn windows_vc_redist_preflight_check_527() {
+        let ok_check = vc_redist_check_from_missing(&[]);
+        assert_eq!(ok_check.id, "vc_redist");
+        assert!(ok_check.ok);
+        assert!(ok_check.steps.is_empty());
+
+        let bad_check = vc_redist_check_from_missing(&[
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "msvcp140.dll",
+        ]);
+        assert_eq!(bad_check.id, "vc_redist");
+        assert!(!bad_check.ok);
+        assert!(bad_check.why.contains("vcruntime140.dll"));
+        assert!(bad_check.why.contains("msvcp140.dll"));
+        assert!(
+            bad_check
+                .steps
+                .iter()
+                .any(|s| s.contains("winget install Microsoft.VCRedist.2015+.x64"))
+        );
+        assert!(
+            bad_check
+                .steps
+                .iter()
+                .any(|s| s.contains("https://aka.ms/vs/17/release/vc_redist.x64.exe"))
+        );
+
+        let err = format_missing_vc_redist_error(&["vcruntime140.dll", "msvcp140.dll"]);
+        assert!(err.contains("Visual C++ 2015-2022 Redistributable"));
+        assert!(err.contains("winget install Microsoft.VCRedist.2015+.x64"));
     }
 
     #[test]

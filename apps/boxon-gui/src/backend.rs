@@ -1171,6 +1171,8 @@ impl AppCore {
         if plan_needs_host_x11(&plan, &runtime) {
             check_x11_display(std::env::var("DISPLAY").ok().as_deref())?;
         }
+        #[cfg(windows)]
+        crate::gpu::check_windows_vc_redist()?;
         let pending_stamp = warm_first.then(|| {
             compute_warm_stamp(
                 &scan_dir,
