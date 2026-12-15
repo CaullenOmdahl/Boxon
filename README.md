@@ -29,11 +29,11 @@
 
 | Preset | Mean | Median (p50) | p95 | p99 | 1% Low | VRAM |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Bare** | **`32.6 FPS`** (`30.7 ms`) | **`33.0 FPS`** (`30.3 ms`) | `36.7 ms` | `42.6 ms` | **`22.6 FPS`** (`44.2 ms`) | `7.0 / 13.6 GB` |
-| **Whiskey** | **`32.6 FPS`** (`30.7 ms`) | **`32.6 FPS`** (`30.7 ms`) | `35.8 ms` | `39.1 ms` | **`24.5 FPS`** (`40.8 ms`) | `7.3 / 13.6 GB` |
-| **Series S** | **`32.1 FPS`** (`31.2 ms`) | **`32.3 FPS`** (`31.0 ms`) | `38.6 ms` | `44.1 ms` | **`21.6 FPS`** (`46.3 ms`) | `7.9 / 13.6 GB` |
-| **Series X** | **`25.1 FPS`** (`39.8 ms`) | **`25.1 FPS`** (`39.8 ms`) | `45.9 ms` | `49.4 ms` | **`19.8 FPS`** (`50.5 ms`) | `11.1 / 13.6 GB` |
-| **Max** | **`25.2 FPS`** (`39.7 ms`) | **`25.3 FPS`** (`39.5 ms`) | `45.8 ms` | `55.2 ms` | **`16.9 FPS`** (`59.2 ms`) | `10.8 / 13.6 GB` |
+| **Bare** | **`29.4 FPS`** (`34.0 ms`) | **`30.7 FPS`** (`32.6 ms`) | `46.1 ms` | `56.3 ms` | **`16.6 FPS`** (`60.2 ms`) | `7.2 / 14.6 GB` |
+| **Whiskey** | **`32.6 FPS`** (`30.7 ms`) | **`32.7 FPS`** (`30.6 ms`) | `37.7 ms` | `40.8 ms` | **`22.1 FPS`** (`45.2 ms`) | `7.6 / 14.6 GB` |
+| **Series S** | **`32.2 FPS`** (`31.1 ms`) | **`32.8 FPS`** (`30.5 ms`) | `39.1 ms` | `44.4 ms` | **`20.2 FPS`** (`49.5 ms`) | `8.6 / 14.5 GB` |
+| **Series X** | **`24.6 FPS`** (`40.7 ms`) | **`24.8 FPS`** (`40.3 ms`) | `48.3 ms` | `57.6 ms` | **`15.7 FPS`** (`63.7 ms`) | `11.3 / 14.5 GB` |
+| **Max** | **`23.9 FPS`** (`41.8 ms`) | **`24.6 FPS`** (`40.7 ms`) | `52.6 ms` | `62.9 ms` | **`13.8 FPS`** (`72.5 ms`) | `11.1 / 14.5 GB` |
 
 `0.0 s` warm shader stalls · `0` GPUVM faults · `0` dropped lists
 
@@ -41,21 +41,21 @@
 
 ```mermaid
 xychart-beta
-    title "Steady 60-Frame Budget (39.8 ms/f median)"
+    title "Steady 60-Frame Budget (40.3 ms/f median)"
     x-axis ["Descriptor Slots", "GPU / Sync", "List Recording", "Texture Refills", "Present / Signal"]
     y-axis "ms per frame" 0 --> 25
-    bar [10.0, 20.3, 5.2, 1.6, 2.8]
+    bar [10.9, 19.7, 5.4, 1.4, 2.9]
 ```
 
 | Stage | ms / frame | Share | Subsystem |
 | :--- | :--- | :--- | :--- |
-| **GPU / Sync / Title** | **`20.3 ms`** | `51.0%` | RADV GPU execution & frame pacing |
-| **Descriptor Slots** | **`10.0 ms`** | `25.1%` | `SlotPrepPool` prep, `commit`, `fast_parallel` |
-| **List Recording** | **`5.2 ms`** | `13.1%` | `execpar` Stage 1–3 list translation |
-| **Present / Signal / Other** | **`2.8 ms`** | `7.0%` | Swapchain blit, `vkQueuePresent`, `Signal`, submit |
-| **Texture Refills** | **`1.6 ms`** | `4.0%` | `TexWatch` write-watch + `refresh_dirty` |
+| **GPU / Sync / Title** | **`19.7 ms`** | `48.9%` | RADV GPU execution & frame pacing |
+| **Descriptor Slots** | **`10.9 ms`** | `27.0%` | `SlotPrepPool` prep, `commit`, `fast_parallel` |
+| **List Recording** | **`5.4 ms`** | `13.3%` | `execpar` Stage 1–3 list translation |
+| **Present / Signal / Other** | **`2.9 ms`** | `7.3%` | Swapchain blit, `vkQueuePresent`, `Signal`, submit |
+| **Texture Refills** | **`1.4 ms`** | `3.5%` | `TexWatch` write-watch + `refresh_dirty` |
 
-Overlapped off-thread work (outside `vkback-live` critical path): `liststage` `8.3 ms/f` · `descjob` `7.4 ms/f` · `tape` replay `1.9 ms/f`
+Overlapped off-thread work (outside `vkback-live` critical path): `liststage` `8.9 ms/f` · `descjob` `8.3 ms/f` · `tape` replay `1.9 ms/f`
 
 ### Benchmark Preset Standards
 
@@ -126,7 +126,7 @@ flowchart LR
 - **Parallel Bindless Descriptor Resolution (`SlotPrepPool` + `descjob`):** 12-thread descriptor preparation across `>1M` bindless slots with 4-way sharded descriptor writes, key-only diffing, and zero-write null/stale-slot elision.
 - **Zero-Copy Unified Memory (`umem`):** Sparse `dma-buf` VA allocation with outside-lock chunk creation, lock-free host range caching (`umem` lock contention reduced `795×`, `3,022 → 3.8 ms`), and ReBAR upload heaps.
 - **RDNA2 / DXIL → SPIR-V Compiler (`vkshader`):** Wave-wide `v_readlane_b32` lowering with zero `kept_per_lane` spills, 2-bank ping-pong LDS, vectorized SMEM, and a `2 GiB`-capped `VkPipelineCache` (`<0.5 s` warm load, `0.0 s` shader stalls).
-- **VRAM-Aware Residency & Async Streaming:** Lifetime-split arena pools with hysteresis, GPU detile compute passes with batched dirty-texture refills, and optional async compute/transfer queue offload (`VKB_ASYNC_QUEUES`).
+- **VRAM-Aware Residency, Low-VRAM Tiering & Async Streaming:** Unified usable `heap_budget` sizing across `umem` and `vkback` with smooth piecewise-linear pressure hysteresis, budget-relative evictable `SrvShadowCache` (2-hit admission on `<= 8 GiB` budgets), warm VRAM ↔ GTT texture and stale idle-target tiering with auto-promotion, `VK_EXT_memory_priority` residency hints, GPU detile compute passes with batched dirty-texture refills, and optional async compute/transfer queue offload (`VKB_ASYNC_QUEUES`).
 - **Custom Wine / Proton Stack:** 128-way `vm_prot_stripes`, lockless `PAGEMAP_SCAN`, and native `VK_EXT_map_memory_placed` support.
 
 <picture>
@@ -207,7 +207,7 @@ BOXON_BIN_DIR="$HOME/.cache/boxon-vulkan/bin" \
 ```
 
 - **GPU Selection:** `BOXON_GPU=pci:0000:03:00.0` or `[gpu] device` in `boxon.toml`; run `boxon config` (or `./target/release/boxon config`) to inspect detected GPUs ([docs/gpu-selection.md](docs/gpu-selection.md)).
-- **Controls & Overlay:** XInput, DualSense / Edge, DualShock 4 / 3 and Switch Pro controllers, plus any HID pad with an `SDL_GameControllerDB`-format line in your own file (`BOXON_PAD_DB`); per-family remapping, Nintendo label swap, player LEDs and prompt-style preference in `boxon-gui` Settings -> Controllers (`BOXON_PAD_REMAP`, `BOXON_PAD_NINTENDO_LABELS`, `BOXON_PAD_LEDS`, `BOXON_PROMPT_STYLE`); **per-device stick and trigger calibration** in the same panel (`BOXON_PAD_CAL`, keyed by `vendor:product[:serial]` or `all`): per-axis centre and range captured live from the pad (the launcher's Gamepad API reading; the capture buttons say why when it cannot see the pad), radial dead zone, anti-dead zone, outer range, gate shape (circle / square / octagon), trigger dead zone and full point, and reset to factory; the defaults pass readings through unchanged, full diagonals included; a Switch Pro's own factory stick calibration is read from its flash on the HID path (`BOXON_INPUT_BACKEND=hid` / native Windows) and applied by SDL3 under `unixlib`, never both; `BOXON_PAD_DEADZONE` (#284) is replaced and its saved value moves to `all`; DualSense / DualShock 4 rumble and lightbar, DualSense adaptive triggers (`BOXON_DS_TRIGGER_STRENGTH=strong|medium|weak|off`, `BOXON_DS_LIGHTBAR=dynamic|off|blue|red|green|white|purple`, `BOXON_HAPTICS_GAIN_DB=-30..6`; the launcher's Custom panel sets the first two), Xbox One / Series / Elite impulse triggers at the same strength through `Windows.Gaming.Input` on native Windows, **under Wine / Proton through Boxon's native SDL3 input library** (`libboxon_input_unix.so`, a Wine unix library like `libvkback_unix.so`; it loads the system's SDL3 at run time and reads each physical pad once, with impulse triggers, paddles, the DualSense mic / Series share button, adaptive triggers, lightbar, player LEDs and hot-plug; gyro is not passed on; `BOXON_INPUT_BACKEND=auto|unixlib|hid|native`, Settings -> Controllers -> Input backend; `auto` falls back to Wine's HID / XInput path when the library or SDL3 is missing and the log says why), connected-pad detection in the launcher on Linux (sysfs) and Windows (HID + XInput), keyboard fallback (`WASD`/`IJKL`, `Enter`/`O`, `Alt+Enter`/`F11` fullscreen; bound by physical key position, so the movement and D-pad keys are the same keys on AZERTY and QWERTZ; the keyboard layout setting (`auto` = the host's, `qwerty`, `azerty`, `qwertz`) moves only the defaults named after a letter (X, Y, left trigger follow the key with that label, e.g. Y and left trigger swap on QWERTZ), never a key you rebound; rebindable in `boxon-gui` Settings -> Keyboard or with `BOXON_KEY_BINDINGS`, e.g. `layout=qwertz;a=39`), and **`F10` / 250 ms `View + Menu` hold** (or `boxon-gui`) for frame limiter, resolution/shadow scale, `rt_enabled`, `vrs_mode` (Variable Rate Shading, `native`|`off`, disabled on GPUs without `VK_KHR_fragment_shading_rate`), and VRAM presets.
+- **Controls & Overlay:** XInput, DualSense / Edge, DualShock 4 / 3 and Switch Pro controllers, plus any HID pad with an `SDL_GameControllerDB`-format line in your own file (`BOXON_PAD_DB`); per-family remapping, Nintendo label swap, player LEDs and prompt-style preference in `boxon-gui` Settings -> Controllers (`BOXON_PAD_REMAP`, `BOXON_PAD_NINTENDO_LABELS`, `BOXON_PAD_LEDS`, `BOXON_PROMPT_STYLE`); **per-device stick and trigger calibration** in the same panel (`BOXON_PAD_CAL`, keyed by `vendor:product[:serial]` or `all`): per-axis centre and range captured live from the pad (the launcher's Gamepad API reading; the capture buttons say why when it cannot see the pad), radial dead zone, anti-dead zone, outer range, gate shape (circle / square / octagon), trigger dead zone and full point, and reset to factory; the defaults pass readings through unchanged, full diagonals included; a Switch Pro's own factory stick calibration is read from its flash on the HID path (`BOXON_INPUT_BACKEND=hid` / native Windows) and applied by SDL3 under `unixlib`, never both; `BOXON_PAD_DEADZONE` (#284) is replaced and its saved value moves to `all`; DualSense / DualShock 4 rumble and lightbar, DualSense adaptive triggers (`BOXON_DS_TRIGGER_STRENGTH=strong|medium|weak|off`, `BOXON_DS_LIGHTBAR=dynamic|off|blue|red|green|white|purple`, `BOXON_HAPTICS_GAIN_DB=-30..6`; the launcher's Custom panel sets the first two), Xbox One / Series / Elite impulse triggers at the same strength through `Windows.Gaming.Input` on native Windows, **under Wine / Proton through Boxon's native SDL3 input library** (`libboxon_input_unix.so`, a Wine unix library like `libvkback_unix.so`; it loads the system's SDL3 at run time and reads each physical pad once, with impulse triggers, paddles, the DualSense mic / Series share button, adaptive triggers, lightbar, player LEDs and hot-plug; gyro is not passed on; `BOXON_INPUT_BACKEND=auto|unixlib|hid|native`, Settings -> Controllers -> Input backend; `auto` falls back to Wine's HID / XInput path when the library or SDL3 is missing and the log says why), connected-pad detection in the launcher on Linux (sysfs) and Windows (HID + XInput), **full PC Keyboard & Mouse support** (`Universal KB+M` default preset with `WASD` + `Mouse1`/`Mouse2` + raw `WM_INPUT` mouse-to-right-stick look + native `GameInputKindMouse`, plus `Legacy` preset; `F6` cursor lock/unlock, `[`/`]` live sensitivity step, `F8` on-screen Control Legend HUD, dynamic `F10` Quick Menu keycaps that flip automatically between keyboard keycaps and controller glyphs, interactive key/mouse capture modal in `boxon-gui` Settings -> Keyboard & Mouse, live mid-session mouse/sprint/legend controls in Quick Menu, physical-position QWERTY/AZERTY/QWERTZ layouts, `BOXON_KEY_BINDINGS`, `BOXON_MOUSE_*`, `BOXON_SPRINT_MODE`, `BOXON_CONTROL_LEGEND`, and `Alt+Enter`/`F11` fullscreen), and **`F10` / 250 ms `View + Menu` hold** (or `boxon-gui`) for frame limiter, resolution/shadow scale (`native`|`half`|`quarter`), `mip_drop` (`0..=3`), `max_tex_dim`, `rt_enabled`, `vrs_mode` (Variable Rate Shading, `native`|`off`, disabled on GPUs without `VK_KHR_fragment_shading_rate`), and VRAM presets.
 
 ## Local CI & Release Builds
 
