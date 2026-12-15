@@ -681,6 +681,42 @@ impl Arena {
         Self::take_ready_excluding(&mut self.blocks, ty, is_target, req, done, Some(exclude_blk), false)
     }
 
+    /// Non-blocking suballocation from a ready block of `(ty, is_target)` (including blocks just
+    /// completed by the background `vkback-arena` maker thread). When no ready block fits, queues
+    /// one background spare on `vkback-arena` and returns `None` without ever blocking the
+    /// renderer thread on a synchronous `vkAllocateMemory` (`#503` Phase 4).
+    pub(crate) fn alloc_ready_or_queue_spare(
+        &mut self,
+        dev: &ash::Device,
+        ty: u32,
+        is_target: bool,
+        req: vk::MemoryRequirements,
+        done: u64,
+        next: u64,
+    ) -> Option<(vk::DeviceMemory, u64, Piece)> {
+        if req.size > self.max_piece_for(is_target) {
+            return None;
+        }
+        if let Some(hit) = Self::take_ready(&mut self.blocks, ty, is_target, req, done) {
+            return Some(hit);
+        }
+        self.take_made(next);
+        if let Some(hit) = Self::take_ready(&mut self.blocks, ty, is_target, req, done) {
+            return Some(hit);
+        }
+        let has_unready = self.blocks.iter().any(|b| {
+            b.memory != vk::DeviceMemory::null()
+                && b.ty == ty
+                && b.is_target == is_target
+                && b.ready > done
+        });
+        if !has_unready && !self.pending.contains(&(ty, is_target)) {
+            let blk_size = self.block_for(is_target);
+            self.queue_maker_spare(Some(dev), ty, is_target, blk_size);
+        }
+        None
+    }
+
     /// Picks the sparsest ready streamed-texture (`is_target == false`) VRAM block with
     /// `0 < live_used <= b.size / 2` whenever other ready partially-occupied streamed VRAM blocks
     /// collectively hold `>= live_used + 16 MiB` free bytes to absorb its surviving images (`#194`).

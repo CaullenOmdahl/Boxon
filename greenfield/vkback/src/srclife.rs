@@ -104,6 +104,13 @@ pub(crate) struct Life {
     /// Textures made in GTT, refused past both lines (counters).
     pub(crate) spilled: u64,
     pub(crate) refused_both: u64,
+    /// Warm VRAM <-> GTT tiering counters (`#503` Phase 4).
+    pub(crate) warm_demoted: u64,
+    pub(crate) warm_demoted_bytes: u64,
+    pub(crate) warm_promoted: u64,
+    pub(crate) warm_promoted_bytes: u64,
+    /// Consecutive active-sweep streak per named GTT texture ID for hot promotion (`#503` Phase 4).
+    pub(crate) gtt_hot: HashMap<u64, u8>,
     /// Copies whose first page was found unmapped, since when.
     gone: HashMap<u64, Instant>,
     /// Where the walk over the copies goes on (an id: the walk is in id order).
@@ -148,6 +155,14 @@ impl Life {
 
     pub(crate) fn is_gtt(&self, image: vk::Image) -> bool {
         self.gtt.contains_key(&image)
+    }
+
+    pub(crate) fn remove_gtt(&mut self, image: vk::Image) -> Option<u64> {
+        self.gtt.remove(&image)
+    }
+
+    pub(crate) fn gtt_is_empty(&self) -> bool {
+        self.gtt.is_empty()
     }
 }
 
@@ -332,8 +347,8 @@ impl VulkanBackend {
             w.partial_never[0], w.partial_never[1], w.partial_named_now(|id| self.res.naming.contains_key(&id)), l.partial_copied, l.gap_unmap_ahead, l.gap_mapped_later, l.gaps.len()
         );
         format!(
-            "  texture life: in GTT {} (~{} MB; spilled {}, refused past both lines {}); copies whose first page is unmapped {n} (~{} MB), named {named} (~{} MB); let go for a source gone {} unnamed {} named ({} MB, {} slots nulled, {} slot writes kept null while gone); stale texture-seconds: no contents {:.0} ({} now), an older fill {:.0} ({} now), partial {:.0} ({} now); partial fills {} (reads skipped, nothing new mapped: {})",
-            l.gtt.len(), gtt_b >> 20, l.spilled, l.refused_both, b >> 20, named_b >> 20, l.freed.0, l.freed.1, l.freed.2 >> 20, l.slots_nulled, l.still_gone,
+            "  texture life: in GTT {} (~{} MB; spilled {}, refused past both lines {}, warm demoted {} ~{} MB, promoted {} ~{} MB); copies whose first page is unmapped {n} (~{} MB), named {named} (~{} MB); let go for a source gone {} unnamed {} named ({} MB, {} slots nulled, {} slot writes kept null while gone); stale texture-seconds: no contents {:.0} ({} now), an older fill {:.0} ({} now), partial {:.0} ({} now); partial fills {} (reads skipped, nothing new mapped: {})",
+            l.gtt.len(), gtt_b >> 20, l.spilled, l.refused_both, l.warm_demoted, l.warm_demoted_bytes >> 20, l.warm_promoted, l.warm_promoted_bytes >> 20, b >> 20, named_b >> 20, l.freed.0, l.freed.1, l.freed.2 >> 20, l.slots_nulled, l.still_gone,
             secs[0], now[0], secs[1], now[1], secs[2], now[2], self.res.texw.partial_fills, self.res.texw.partial_skipped
         ) + &parity
     }
