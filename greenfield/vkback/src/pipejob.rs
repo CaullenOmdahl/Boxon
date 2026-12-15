@@ -14,6 +14,10 @@
 //! The `VkPipelineCache` is shared by the workers (it is internally synchronised) and saved to
 //! `~/.cache/boxon/vkback/` (`$XDG_CACHE_HOME` first); the driver checks that saved data
 //! belongs to this device and driver and ignores it otherwise.
+//!
+//! **Two-lane priority scheduling (`#485`):** [`Workers`] dispatches queued [`Job`]s in strict
+//! [`Lane::Urgent`] > [`Lane::Background`] FIFO order with O(1) lazy-tombstone promotion by
+//! pipeline `id` (`by_id`), plus one-time in-flight nice boosting guarded by `InflightGuard`.
 use ash::vk;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -609,17 +613,129 @@ pub fn busy_threads() -> usize {
     )
 }
 
-/// Jobs not taken yet: those a draw waits for go first, the warm-up's after them (a draw that
-/// wants a pipeline still queued for the warm-up moves it forward, `promote`), plus active worker
-/// tracking so `promote` can inherit priority when a frame stalls on an in-flight worker.
+/// Priority lane for queued Vulkan pipeline compilations (`#485`).
+///
+/// `Urgent` jobs (actively waited on by a live draw/dispatch) drain FIFO ahead of `Background`
+/// jobs (store warm-up, warm list, probes, opt-in async PSO).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Urgent = 0,
+    Background = 1,
+}
+
+impl Lane {
+    #[inline]
+    const fn from_urgent(urgent: bool) -> Self {
+        if urgent { Self::Urgent } else { Self::Background }
+    }
+
+    #[inline]
+    const fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+struct QueuedJob {
+    lane: Lane,
+    job: Job,
+}
+
+/// Jobs not taken yet: those a draw waits for (`Lane::Urgent`) go first, the warm-up's
+/// (`Lane::Background`) after them (a draw that wants a pipeline still queued for the warm-up
+/// promotes it in O(1) via `by_id`), plus active worker tracking so `promote` can inherit
+/// priority when a frame stalls on an in-flight worker.
+///
+/// INVARIANT (#485): Strict Urgent-before-Background FIFO drain, O(1) idempotent promotion by
+/// pipeline `id` with lazy tombstones (single claim per handle), in-flight nice boost once with
+/// `InflightGuard` cleanup on normal exit and panic, and closed-send returning the rejected `Job`
+/// unchanged without mutating any lane.
 #[derive(Default)]
 struct Queues {
-    urgent: std::collections::VecDeque<Job>,
-    warm: std::collections::VecDeque<Job>,
+    next_handle: u64,
+    lanes: [std::collections::VecDeque<u64>; 2],
+    slots: std::collections::HashMap<u64, QueuedJob>,
+    /// Pipeline `Job::id` -> live queued handle for O(1) `promote`.
+    by_id: std::collections::HashMap<u64, u64>,
+    live_counts: [usize; 2],
     inflight: std::collections::HashMap<u64, (u32, bool)>,
     closed: bool,
     /// Workers with an index below this take jobs; the others wait ([`Workers::set_active`]).
     active: usize,
+}
+
+impl Queues {
+    fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    fn queued_counts(&self) -> (usize, usize) {
+        (self.live_counts[Lane::Urgent.idx()], self.live_counts[Lane::Background.idx()])
+    }
+
+    // reason: the rejected job is handed back whole so the caller can run it inline.
+    #[allow(clippy::result_large_err)]
+    fn push(&mut self, job: Job, lane: Lane) -> Result<(), Job> {
+        if self.closed {
+            return Err(job);
+        }
+        let handle = self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1);
+        self.by_id.insert(job.id, handle);
+        self.slots.insert(handle, QueuedJob { lane, job });
+        self.lanes[lane.idx()].push_back(handle);
+        self.live_counts[lane.idx()] += 1;
+        Ok(())
+    }
+
+    /// Pops the next live job in strict `Urgent` -> `Background` FIFO order, skipping stale
+    /// tombstones left behind by O(1) promotions.
+    fn pop(&mut self) -> Option<Job> {
+        for lane in [Lane::Urgent, Lane::Background] {
+            while let Some(handle) = self.lanes[lane.idx()].pop_front() {
+                if self.slots.get(&handle).is_some_and(|s| s.lane == lane) {
+                    let slot = self.slots.remove(&handle).unwrap();
+                    self.live_counts[lane.idx()] -= 1;
+                    if self.by_id.get(&slot.job.id) == Some(&handle) {
+                        self.by_id.remove(&slot.job.id);
+                    }
+                    return Some(slot.job);
+                }
+            }
+        }
+        None
+    }
+
+    /// Promotes a queued `Background` job for `id` to `Lane::Urgent` in O(1) via lazy tombstone.
+    /// Returns `true` iff `id` was queued in `Background` and moved to `Urgent`.
+    fn promote_queued(&mut self, id: u64) -> bool {
+        let Some(&handle) = self.by_id.get(&id) else {
+            return false;
+        };
+        let Some(slot) = self.slots.get_mut(&handle) else {
+            return false;
+        };
+        if slot.lane == Lane::Urgent {
+            return false;
+        }
+        self.live_counts[slot.lane.idx()] -= 1;
+        slot.lane = Lane::Urgent;
+        self.live_counts[Lane::Urgent.idx()] += 1;
+        self.lanes[Lane::Urgent.idx()].push_back(handle);
+        true
+    }
+
+    /// Marks an in-flight worker compiling `id` as boosted once and returns its OS tid for
+    /// `set_worker_nice` (called outside the queue lock).
+    fn promote_inflight(&mut self, id: u64) -> Option<u32> {
+        if let Some(&mut (tid, ref mut boosted)) = self.inflight.get_mut(&id)
+            && !*boosted
+            && tid != 0
+        {
+            *boosted = true;
+            return Some(tid);
+        }
+        None
+    }
 }
 
 fn current_worker_tid() -> u32 {
@@ -679,11 +795,11 @@ impl Workers {
                     let job = {
                         let mut q = umem::lockwait::lock(&queue.0).unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if q.closed && q.urgent.is_empty() && q.warm.is_empty() {
+                            if q.closed && q.is_empty() {
                                 return;
                             }
                             if i < q.active
-                                && let Some(j) = q.urgent.pop_front().or_else(|| q.warm.pop_front()) {
+                                && let Some(j) = q.pop() {
                                     q.inflight.insert(j.id, (my_tid, false));
                                     break j;
                                 }
@@ -716,41 +832,34 @@ impl Workers {
         }
     }
 
-    /// Jobs not taken by a worker yet (urgent, warm-up).
+    /// Jobs not taken by a worker yet (`Urgent`, `Background`), excluding stale tombstones.
     pub fn queued(&self) -> (usize, usize) {
-        let q = umem::lockwait::lock(&self.queue.0).unwrap_or_else(|e| e.into_inner());
-        (q.urgent.len(), q.warm.len())
+        umem::lockwait::lock(&self.queue.0).unwrap_or_else(|e| e.into_inner()).queued_counts()
     }
 
-    /// Queues `job`: first in line when a draw waits for it (`urgent`), else behind those.
+    /// Queues `job`: in `Lane::Urgent` when a draw waits for it (`urgent`), else `Lane::Background`.
     // reason: the rejected job is handed back whole so the caller can run it inline.
     #[allow(clippy::result_large_err)]
     pub fn send(&self, job: Job, urgent: bool) -> Result<(), Job> {
         let mut q = umem::lockwait::lock(&self.queue.0).unwrap_or_else(|e| e.into_inner());
-        if q.closed {
-            return Err(job);
-        }
-        if urgent { q.urgent.push_back(job) } else { q.warm.push_back(job) }
+        q.push(job, Lane::from_urgent(urgent))?;
         drop(q);
         // All: a waiting worker above the active count would take the wake-up and wait again.
         self.queue.1.notify_all();
         Ok(())
     }
 
-    /// A draw waits for pipeline `id`: if the warm-up queued it and no worker took it yet, it
-    /// goes first; if a worker is already compiling `id`, boost that worker's priority until done.
+    /// A draw waits for pipeline `id`: if the warm-up queued it and no worker took it yet, promote
+    /// it to `Lane::Urgent` in O(1); if a worker is already compiling `id`, boost that worker's
+    /// priority once until done.
     pub fn promote(&self, id: u64) {
         let mut q = umem::lockwait::lock(&self.queue.0).unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = q.warm.iter().position(|j| j.id == id) {
-            let job = q.warm.remove(at).unwrap();
-            q.urgent.push_back(job);
+        if q.promote_queued(id) {
+            drop(q);
+            self.queue.1.notify_all();
             return;
         }
-        if let Some(&mut (tid, ref mut boosted)) = q.inflight.get_mut(&id)
-            && !*boosted
-            && tid != 0
-        {
-            *boosted = true;
+        if let Some(tid) = q.promote_inflight(id) {
             drop(q);
             set_worker_nice(tid, -5);
         }
@@ -1172,6 +1281,76 @@ mod wave_tests {
             assert_eq!(umem::lockwait::lock(&queue).unwrap().inflight.get(&42), Some(&(0, true)));
         }
         assert!(umem::lockwait::lock(&queue).unwrap().inflight.is_empty());
+    }
+
+    fn dummy_job(id: u64) -> super::Job {
+        super::Job {
+            id,
+            n: 1,
+            stages: Vec::new(),
+            layout: ash::vk::PipelineLayout::null(),
+            sampler_key: [0u8; 16],
+            gfx: None,
+        }
+    }
+
+    #[test]
+    fn pipejob_promote_moves_warm_to_urgent_o1_and_notifies_485() {
+        use super::{Lane, Queues};
+        let mut q = Queues::default();
+        for id in 1..=64u64 {
+            assert!(q.push(dummy_job(id), Lane::Background).is_ok());
+        }
+        assert_eq!(q.queued_counts(), (0, 64));
+        // Promote tail id from Background -> Urgent in O(1).
+        assert!(q.promote_queued(64));
+        assert_eq!(q.queued_counts(), (1, 63));
+        // Idempotent on repeat promotion and missing id.
+        assert!(!q.promote_queued(64));
+        assert!(!q.promote_queued(999));
+
+        // Urgent pops first, then remaining Background jobs FIFO, skipping the stale tombstone.
+        let mut popped = Vec::with_capacity(64);
+        while let Some(job) = q.pop() {
+            popped.push(job.id);
+        }
+        let mut expected = vec![64u64];
+        expected.extend(1..=63u64);
+        assert_eq!(popped, expected);
+        assert!(q.is_empty());
+        assert_eq!(q.queued_counts(), (0, 0));
+
+        // Closed queue returns the rejected Job unchanged without entering any lane.
+        q.closed = true;
+        let rejected = q.push(dummy_job(777), Lane::Urgent).expect_err("closed queue must return Err(job)");
+        assert_eq!(rejected.id, 777);
+        assert!(q.is_empty());
+        assert_eq!(q.queued_counts(), (0, 0));
+    }
+
+    #[test]
+    fn pipejob_inflight_promote_boosts_once_and_guard_clears_485() {
+        use super::{InflightGuard, Mutex, Queues};
+        let queue = Mutex::new(Queues::default());
+        {
+            let mut q = umem::lockwait::lock(&queue).unwrap();
+            q.inflight.insert(42, (12345, false));
+            assert_eq!(q.promote_inflight(42), Some(12345));
+            // Second promotion of the same in-flight pipeline is a no-op.
+            assert_eq!(q.promote_inflight(42), None);
+            assert_eq!(q.inflight.get(&42), Some(&(12345, true)));
+        }
+        // InflightGuard clears the entry even on panic unwind (use tid=0 so drop never signals a real OS tid).
+        {
+            let mut q = umem::lockwait::lock(&queue).unwrap();
+            q.inflight.insert(99, (0, true));
+        }
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = InflightGuard { queue: &queue, id: 99, tid: 0 };
+            panic!("worker panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(!umem::lockwait::lock(&queue).unwrap().inflight.contains_key(&99));
     }
 
     #[test]

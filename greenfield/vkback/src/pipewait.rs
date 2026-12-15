@@ -357,6 +357,10 @@ impl VulkanBackend {
 
     /// Live: waits for the next translation job to end (5 ms at most, then the caller looks
     /// again); false once the draw's wait is [`STUCK`].
+    ///
+    /// INVARIANT (#485): Only live waits promote queued translation/pipeline work; promotion never
+    /// resets caller `wait_began` or translation `Job::Running` timestamps, and both promoted and
+    /// non-promoted background jobs execute once `Lane::Urgent` drains.
     pub(crate) fn wait_translation(&mut self, what: &'static str) -> bool {
         if self.wait_stuck() {
             return false;
@@ -393,6 +397,9 @@ impl VulkanBackend {
     }
 
     /// Live: waits for `id` until it is made (or failed, or [`STUCK`]); nothing is dropped.
+    ///
+    /// INVARIANT (#485): Live pipeline waiters promote queued `Background` work to `Lane::Urgent`
+    /// in O(1) (or boost the in-flight worker once) without resetting `wait_began`.
     pub(crate) fn wait_made(&mut self, id: u64) -> Result<(), NotMade> {
         loop {
             self.collect_made(Duration::ZERO);
