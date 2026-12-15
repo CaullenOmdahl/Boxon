@@ -100,5 +100,10 @@ done
 echo "==> glibc symbol floor"
 "$REPO/packaging/check-glibc-floor.sh" "${BOXON_GLIBC_FLOOR:-2.35}" "$STAGE/usr/bin" "$STAGE/usr/lib/boxon"
 
+# INVARIANT (#479): every staged Windows PE binary must statically link the MSVC CRT (+crt-static / /MT)
+# with zero dynamic imports on VCRUNTIME140*.dll or MSVCP140*.dll.
+echo "==> Windows static CRT check"
+"$REPO/packaging/check-win-crt.sh" "$STAGE/windows" "$STAGE/usr/lib/boxon/boxon-release.exe"
+
 echo "==> staged from $(git rev-parse --short HEAD)$(git diff --quiet || echo ' (dirty tree)')"
 find "$STAGE" -type f -printf '%10s  %P\n' | sort -k2
