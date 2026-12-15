@@ -450,7 +450,7 @@ impl<'a> Lower<'a> {
             self.s.m.bounded(a, 12).is_some(),
             self.s.m.bounded(b, 12).is_some(),
         );
-        let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+        let not_zero = |l: &Self, x: V| l.s.m.finite_nonzero_f32(x, 8);
         // INVARIANT (#228): the guard may be elided only where the product
         // cannot differ from it. Any other case moved to the plain product
         // brings back NaN where D3D9 says 0.
@@ -462,16 +462,22 @@ impl<'a> Lower<'a> {
             return m;
         }
         let z = match (fa, fb) {
-            // One factor is finite: only it can be the zero that makes an
-            // infinity or no number of the other the product's zero, so one
-            // comparison asks it.
-            (true, _) => self.s.m.cmp(c, pred::OEQ, a, zero),
-            (_, true) => self.s.m.cmp(c, pred::OEQ, b, zero),
+            // INVARIANT (#228): On RDNA hosts (`rdna::LEGACY`), always emit the
+            // `fmin(|a|, |b|) == 0` shape whenever a zero guard is needed, even
+            // when one factor is statically finite: RADV NIR pattern-matches
+            // `fmin(|a|, |b|) == 0 ? 0 : a * b` into a single `v_mul_legacy_f32`
+            // instruction (0 SGPR masks), whereas a one-sided `(a == 0)` compare
+            // breaks pattern matching and lowers to 3 VALU ops plus a live SGPR mask.
             _ if host_rdna() & super::rdna::LEGACY != 0 => {
                 let (a, b) = (self.unary(6, a), self.unary(6, b));
                 let asked = self.binary(36, a, b);
                 self.s.m.cmp(c, pred::OEQ, asked, zero)
             }
+            // Non-RDNA hosts with one finite factor: only the finite factor can
+            // be the zero that turns an infinity or NaN of the other into 0, so
+            // one comparison suffices.
+            (true, _) => self.s.m.cmp(c, pred::OEQ, a, zero),
+            (_, true) => self.s.m.cmp(c, pred::OEQ, b, zero),
             _ => {
                 let az = self.s.m.cmp(c, pred::OEQ, a, zero);
                 let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
