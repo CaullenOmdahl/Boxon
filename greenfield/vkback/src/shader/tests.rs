@@ -888,3 +888,36 @@ fn footprint_buckets_count_a_queued_container_once() {
     assert_eq!((b.containers, b.writer_queue), (0, 0));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn no_window_command_and_shader_tool_spawns_522() {
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = super::no_window_command("sh");
+        c.args(["-c", "printf 'vkback-headless-ok'"]);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = super::no_window_command("cmd");
+        c.args(["/C", "echo vkback-headless-ok"]);
+        c
+    };
+    let out = cmd.output().expect("spawn no_window_command");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("vkback-headless-ok"));
+
+    // Source-level regression guard (#522): ensure production spawns in `shader.rs` and
+    // `shader/tools.rs` route through `no_window_command` rather than raw `Command::new`.
+    let shader_src = include_str!("../shader.rs");
+    let raw_in_shader = shader_src.matches("Command::new(").count();
+    assert_eq!(
+        raw_in_shader, 1,
+        "only `no_window_command` itself may call `Command::new(` in shader.rs (found {raw_in_shader})"
+    );
+    let tools_src = include_str!("tools.rs");
+    assert!(
+        !tools_src.contains("Command::new("),
+        "shader/tools.rs must route every subprocess spawn through `super::no_window_command` (#522)"
+    );
+}

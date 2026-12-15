@@ -970,6 +970,18 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
         if duplicated {
             command.env(RELAUNCHED_FROM, (me as usize).to_string());
         }
+        // INVARIANT (#522): When `boxon.exe` has no attached console (e.g. launched headless from
+        // `boxon-gui.exe`), apply `CREATE_NO_WINDOW` to `XLaunchNewGame` relaunches so they do
+        // not pop open a blank console window; terminal-launched CLI runs keep inheriting stdout.
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Console::GetConsoleWindow;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            // SAFETY: `GetConsoleWindow` takes no arguments and returns null when detached.
+            if unsafe { GetConsoleWindow() }.is_null() {
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+        }
         command.spawn()
     });
     match spawned {

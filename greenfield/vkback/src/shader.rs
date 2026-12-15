@@ -239,6 +239,26 @@ pub fn cache_folder(translate_dir: &Path, probe: &Path, host: ComputeDerivatives
     cache_folder_for_profile(translate_dir, probe, HostShaderProfile { derivatives: host, ..HostShaderProfile::RDNA })
 }
 
+/// Constructs a [`Command`] for shader-toolchain subprocesses (`translate-dir`, `dxil-probe`,
+/// `rect-gs`) with `CREATE_NO_WINDOW` (`0x0800_0000`) on Windows so headless `vk-store` and
+/// GUI-launched `boxon` runs never flash transient console windows (`#522`).
+///
+/// // INVARIANT (#522): Every production subprocess spawn in `shader.rs`, `shader/tools.rs`,
+/// // and `bin/vk-xlcost.rs` MUST route through `no_window_command`. Coupled with
+/// // `boxon-gui::desktop::apply_no_window`: suppressing `vk-store.exe`'s console without
+/// // setting `CREATE_NO_WINDOW` here causes tens of thousands of per-shader console flashes.
+pub fn no_window_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// [`cache_folder`] parameterized by the full [`HostShaderProfile`] (`derivatives`, `subgroup`,
 /// `is_rdna`) so Wave32 and Wave64 caches never collide while AMD RDNA2+ Wave64 keeps an identical
 /// cache key (`#497`).
@@ -248,7 +268,7 @@ pub fn cache_folder(translate_dir: &Path, probe: &Path, host: ComputeDerivatives
 /// // empty, so the BLAKE3 input is byte-for-byte identical to the pre-#497 Wave64 key.
 pub fn cache_folder_for_profile(translate_dir: &Path, probe: &Path, profile: HostShaderProfile) -> Result<(String, String), String> {
     let build = tools_fingerprint(translate_dir, probe).ok_or_else(|| format!("{} or {} cannot be read", translate_dir.display(), probe.display()))?;
-    let mut cmd = Command::new(translate_dir);
+    let mut cmd = no_window_command(translate_dir);
     cmd.arg("--fingerprint");
     cmd.args(translate_host_args(profile));
     apply_rt_env(&mut cmd);

@@ -4,7 +4,6 @@ use super::*;
 use crate::fx::{FxMap, FxSet};
 use crate::shaderdb::{self, Kind, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use umem::derivatives::{ComputeDerivatives, HostShaderProfile};
@@ -712,7 +711,7 @@ impl Tools {
                         stage_of.insert(hash, stage);
                     }
             }
-            let mut cmd = Command::new(&self.translate_dir);
+            let mut cmd = super::no_window_command(&self.translate_dir);
             cmd.args(crate::shader::translate_host_args(self.host_profile));
             cmd.arg(&tin).arg(&tout);
             super::apply_rt_env(&mut cmd);
@@ -790,7 +789,7 @@ impl Tools {
         std::fs::create_dir_all(&tmp_in).map_err(|e| e.to_string())?;
         let name = format!("{stage}-{hash}.bin");
         std::fs::write(tmp_in.join(&name), container).map_err(|e| format!("{}: {e}", tmp_in.display()))?;
-        let mut cmd = Command::new(&self.translate_dir);
+        let mut cmd = super::no_window_command(&self.translate_dir);
         cmd.args(crate::shader::translate_host_args(self.host_profile));
         cmd.arg(&tmp_in).arg(&tmp_out);
         super::apply_rt_env(&mut cmd);
@@ -821,7 +820,7 @@ impl Tools {
         let (dwords, roots) = interface(&meta)?;
         let root_arg = roots.iter().map(|(c, s)| format!("{c}:{s}")).collect::<Vec<_>>().join(",");
         let dxil = dir.join(format!("{hash}.dxil"));
-        let mut cmd = Command::new(&self.probe);
+        let mut cmd = super::no_window_command(&self.probe);
         cmd.arg(&dxil).arg(spv).arg("--push-base").arg(base.to_string()).arg("--user-dwords").arg(dwords.to_string());
         cmd.args(crate::shader::derivative_args(self.derivatives));
         cmd.args(crate::shader::subgroup_probe_args(self.host_profile));
@@ -958,12 +957,12 @@ impl Tools {
         };
         let gs_dxil = dir.join("gs.dxil");
         let tool = self.translate_dir.with_file_name(format!("rect-gs{}", std::env::consts::EXE_SUFFIX));
-        let o = Command::new(&tool).arg(&vs_dxil).arg(&ps_dxil).arg(&gs_dxil).output().map_err(|e| format!("{}: {e}", tool.display()))?;
+        let o = super::no_window_command(&tool).arg(&vs_dxil).arg(&ps_dxil).arg(&gs_dxil).output().map_err(|e| format!("{}: {e}", tool.display()))?;
         if !o.status.success() {
             return Err(format!("rect-gs: {}", String::from_utf8_lossy(&o.stderr).trim()));
         }
         let spv = dir.join("gs.spv");
-        let o = Command::new(&self.probe)
+        let o = super::no_window_command(&self.probe)
             .arg(&gs_dxil)
             .arg(&spv)
             .arg("--push-base")

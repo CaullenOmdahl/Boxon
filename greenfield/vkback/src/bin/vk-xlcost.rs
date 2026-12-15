@@ -224,7 +224,7 @@ fn one(d: &Dev, sets: [vk::DescriptorSetLayout; 2], a: &Args, hash: &str, tmp: &
     let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(stage_dir.join(format!("{hash}.meta.json"))).map_err(|e| format!("meta: {e}"))?).map_err(|e| format!("meta: {e}"))?;
     let (dwords, roots) = shader::interface(&meta)?;
     let spv = tmp.join(format!("{hash}.spv"));
-    let mut cmd = std::process::Command::new(&a.probe);
+    let mut cmd = shader::no_window_command(&a.probe);
     cmd.arg(stage_dir.join(format!("{hash}.dxil"))).arg(&spv).arg("--push-base").arg(shader::push_base_of(a.stage.push_stage()).to_string()).arg("--user-dwords").arg(dwords.to_string());
     if a.stage == Stage::Cs {
         cmd.args(shader::derivative_args(d.compute_derivatives));
