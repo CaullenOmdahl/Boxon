@@ -1173,6 +1173,17 @@ impl AppCore {
         }
         #[cfg(windows)]
         crate::gpu::check_windows_vc_redist()?;
+        // INVARIANT (#532): Fail fast before spawning `vk-store` when the user's explicit
+        // `gpu_selector` targets an adapter reported as `usable == false`.
+        if !cfg.gpu_selector.trim().is_empty() {
+            let hw_gpus = self
+                .hardware
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .gpus
+                .clone();
+            crate::gpu::validate_selected_gpu(&hw_gpus, Some(cfg.gpu_selector.as_str()))?;
+        }
         let pending_stamp = warm_first.then(|| {
             compute_warm_stamp(
                 &scan_dir,

@@ -182,9 +182,109 @@ impl HardwareReport {
     }
 }
 
-/// The "Graphics adapter" setup check: the first usable adapter (with its non-fatal warnings), else why no adapter can run Boxon.
-fn graphics_check(gpus: &[DetectedGpu]) -> SetupHealthCheck {
-    if let Some(g) = gpus.iter().find(|g| g.usable) {
+/// Finds the adapter matching `selected` (case-insensitive selector/name or legacy numeric index).
+pub(crate) fn find_selected_gpu<'a>(
+    gpus: &'a [DetectedGpu],
+    selected: Option<&str>,
+) -> Option<&'a DetectedGpu> {
+    let pref = selected.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Some(g) = gpus
+        .iter()
+        .find(|g| g.selector.eq_ignore_ascii_case(pref) || g.name.eq_ignore_ascii_case(pref))
+    {
+        return Some(g);
+    }
+    if let Ok(idx) = pref.parse::<usize>() {
+        return gpus.get(idx);
+    }
+    None
+}
+
+/// Display label for an adapter in the GPU selector dropdown (`#532`).
+pub(crate) fn gpu_choice_label(g: &DetectedGpu) -> String {
+    if g.usable {
+        g.name.clone()
+    } else {
+        format!("{} (unsupported)", g.name)
+    }
+}
+
+/// Validates that an explicitly selected GPU adapter can run Boxon before spawning `vk-store` (`#532`).
+///
+/// INVARIANT (#532): Selecting an adapter reported as `usable == false` by `boxon config --gpu-json`
+/// must fail `graphics_check` and fail fast before `vk-store` launch, naming the missing extensions
+/// and any available usable GPU.
+pub(crate) fn validate_selected_gpu(
+    gpus: &[DetectedGpu],
+    selected: Option<&str>,
+) -> Result<(), String> {
+    let Some(g) = find_selected_gpu(gpus, selected) else {
+        return Ok(());
+    };
+    if g.usable {
+        return Ok(());
+    }
+    let detail = if g.detail.starts_with(LACKS_MARK) {
+        format!("Selected graphics adapter {} {}.", g.name, g.detail)
+    } else {
+        format!(
+            "Selected graphics adapter {} cannot run Boxon (missing required Vulkan 1.3 capabilities).",
+            g.name
+        )
+    };
+    let hint = if let Some(usable) = gpus.iter().find(|u| u.usable) {
+        format!(
+            " Switch Settings > System > Graphics card to Automatic or {} and retry.",
+            usable.name
+        )
+    } else {
+        " Install or update your Vulkan 1.3 driver and retry.".to_owned()
+    };
+    Err(format!("{detail}{hint}"))
+}
+
+/// The "Graphics adapter" setup check: fails if the explicitly selected adapter is unusable (`#532`),
+/// otherwise reports the selected/first usable adapter (with its non-fatal warnings), else why no
+/// adapter can run Boxon.
+fn graphics_check(gpus: &[DetectedGpu], selected_gpu: Option<&str>) -> SetupHealthCheck {
+    // INVARIANT (#532): An explicitly selected `usable == false` adapter must fail the health check
+    // even when another usable GPU exists on a dual-GPU system.
+    if let Some(g) = find_selected_gpu(gpus, selected_gpu)
+        && !g.usable
+    {
+        let usable = gpus.iter().find(|u| u.usable);
+        let why = match validate_selected_gpu(gpus, selected_gpu) {
+            Err(msg) => msg,
+            Ok(()) => unreachable!(),
+        };
+        let steps = if let Some(u) = usable {
+            vec![
+                format!(
+                    "Open Settings > System > Graphics card and select Automatic or {}.",
+                    u.name
+                ),
+                "Then click Detect graphics again or launch your title.".to_owned(),
+            ]
+        } else {
+            vec![
+                "Install or update Mesa RADV / AMD, Intel, or NVIDIA Vulkan 1.3 drivers."
+                    .to_owned(),
+                "Reconnect your external GPU if one was detached, then click Detect graphics again."
+                    .to_owned(),
+            ]
+        };
+        return SetupHealthCheck {
+            id: "graphics".to_owned(),
+            label: "Graphics adapter".to_owned(),
+            ok: false,
+            why,
+            steps,
+        };
+    }
+    if let Some(g) = find_selected_gpu(gpus, selected_gpu)
+        .filter(|g| g.usable)
+        .or_else(|| gpus.iter().find(|g| g.usable))
+    {
         // A non-fatal warning (resizable BAR off) stays in the line: the adapter works, slower.
         let warn = g.detail.split_once(WARNING_MARK).map_or(String::new(), |(_, w)| format!(" Warning: {w}"));
         SetupHealthCheck {
@@ -266,7 +366,7 @@ pub fn detect_hardware(
     let selected_gpu = resolve_selected_gpu(&gpus, preferred_gpu);
 
     let mut checks = Vec::new();
-    checks.push(graphics_check(&gpus));
+    checks.push(graphics_check(&gpus, selected_gpu.as_deref()));
 
     let lib_ok = library_root.as_os_str().is_empty() || library_root.is_dir();
     checks.push(SetupHealthCheck {
@@ -1752,12 +1852,12 @@ mod tests {
         assert_eq!(extract_json_str_array(r#": ["a\"b","c"], "x":["no"]"#), Some(vec!["a\"b".to_owned(), "c".to_owned()]));
         assert_eq!(extract_json_str_array(": []"), Some(vec![]));
         assert_eq!(extract_json_str_array(": null"), None);
-        let bad = graphics_check(&nv[..1]);
+        let bad = graphics_check(&nv[..1], None);
         assert!(!bad.ok);
         assert!(bad.why.contains("RTX 4060 cannot run Boxon, it lacks 64-lane subgroups (AMD RDNA2+ RADV required; device max is 32)"), "{}", bad.why);
-        let good = graphics_check(&nv);
+        let good = graphics_check(&nv, None);
         assert!(good.ok && good.why.starts_with("RX 6600 is available. Warning: Resizable BAR is off"), "{}", good.why);
-        assert!(!graphics_check(&[]).ok);
+        assert!(!graphics_check(&[], None).ok);
 
         // The display's HDR10 answer (#217) is report-wide and does not disturb the devices.
         let hdr = r#"{"devices":[{"name":"A","type":"Discrete","pci":"0000:01:00.0","able":true,"vrs":true}],"chosen":0,"hdr10":true}"#;
@@ -1879,7 +1979,55 @@ mod tests {
         assert_eq!(parsed[0].vram_mb, Some(16368));
         assert_eq!(parsed[0].vrs, Some(true));
         assert!(!parsed[0].detail.contains(WARNING_MARK));
-        assert!(graphics_check(&parsed).ok);
+        assert!(graphics_check(&parsed, None).ok);
+    }
+
+    #[test]
+    fn unsupported_selected_gpu_fails_graphics_check_and_launch_guard_532() {
+        let gpus = vec![
+            DetectedGpu {
+                selector: "name:AMD Radeon(TM) Graphics".to_owned(),
+                name: "AMD Radeon(TM) Graphics".to_owned(),
+                kind: "Integrated".to_owned(),
+                detail: "cannot run Boxon, it lacks VK_EXT_descriptor_buffer, VK_EXT_mesh_shader".to_owned(),
+                usable: false,
+                vram_mb: Some(512),
+                local_heap_bytes: Some(512 << 20),
+                effective_budget_bytes: Some(512 << 20),
+                vrs: Some(false),
+            },
+            DetectedGpu {
+                selector: "name:NVIDIA GeForce RTX 2060 Max-Q".to_owned(),
+                name: "NVIDIA GeForce RTX 2060 Max-Q".to_owned(),
+                kind: "Discrete".to_owned(),
+                detail: "Discrete".to_owned(),
+                usable: true,
+                vram_mb: Some(6144),
+                local_heap_bytes: Some(6144 << 20),
+                effective_budget_bytes: Some(6144 << 20),
+                vrs: Some(true),
+            },
+        ];
+
+        // Auto / usable discrete GPU succeeds.
+        assert!(graphics_check(&gpus, None).ok);
+        assert!(validate_selected_gpu(&gpus, None).is_ok());
+        assert!(graphics_check(&gpus, Some("name:NVIDIA GeForce RTX 2060 Max-Q")).ok);
+        assert!(validate_selected_gpu(&gpus, Some("name:NVIDIA GeForce RTX 2060 Max-Q")).is_ok());
+
+        // Explicitly selecting the unsupported iGPU fails both health check and pre-launch guard.
+        let check = graphics_check(&gpus, Some("name:AMD Radeon(TM) Graphics"));
+        assert!(!check.ok);
+        assert!(check.why.contains("AMD Radeon(TM) Graphics"), "{}", check.why);
+        assert!(check.why.contains("VK_EXT_descriptor_buffer"), "{}", check.why);
+        assert!(check.why.contains("NVIDIA GeForce RTX 2060 Max-Q"), "{}", check.why);
+        let err = validate_selected_gpu(&gpus, Some("name:AMD Radeon(TM) Graphics")).unwrap_err();
+        assert!(err.contains("VK_EXT_mesh_shader"), "{err}");
+        assert!(err.contains("NVIDIA GeForce RTX 2060 Max-Q"), "{err}");
+
+        // Dropdown label clearly marks unsupported adapters only.
+        assert_eq!(gpu_choice_label(&gpus[0]), "AMD Radeon(TM) Graphics (unsupported)");
+        assert_eq!(gpu_choice_label(&gpus[1]), "NVIDIA GeForce RTX 2060 Max-Q");
     }
 
     #[test]

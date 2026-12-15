@@ -2167,7 +2167,7 @@ impl ControllerState {
 
         let mut gpu_labels = vec!["Automatic".to_owned()];
         for g in &hw.gpus {
-            gpu_labels.push(g.name.clone());
+            gpu_labels.push(crate::gpu::gpu_choice_label(g));
         }
         let gpu_idx = gpu_selector_choice_index(&hw.gpus, &cfg.gpu_selector);
 
