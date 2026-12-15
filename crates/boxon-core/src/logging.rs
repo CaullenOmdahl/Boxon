@@ -7,6 +7,8 @@
 //! diagnostics build at the default `info` must not enable debug/trace
 //! callsites the filter would drop (their field formatting is not free).
 
+use std::io::IsTerminal;
+
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -37,6 +39,16 @@ fn cap_for(filtered: LevelFilter) -> LevelFilter {
     }
 }
 
+/// Whether `tracing_subscriber` should emit ANSI color escape sequences on `stderr`.
+///
+/// Interactive terminal sessions keep colorized output unless `NO_COLOR` is set; piped
+/// GUI/log sessions always emit plain text so raw `\x1b[...m` sequences never leak into
+/// crash modals or telemetry reports (`#528`).
+// INVARIANT (#528): Non-TTY tracing output in `boxon-core::logging` never emits ANSI escapes.
+fn ansi_enabled(is_terminal: bool, no_color_set: bool) -> bool {
+    is_terminal && !no_color_set
+}
+
 pub fn init(default_level: &str) {
     let filter = crate::env::var("BOXON_LOG")
         .or_else(|| std::env::var("RUST_LOG").ok())
@@ -45,11 +57,16 @@ pub fn init(default_level: &str) {
     let filtered = filter.max_level_hint().unwrap_or(LevelFilter::INFO);
     let cap = cap_for(filtered);
     let threads = crate::env::flag("BOXON_LOG_THREADS");
+    let ansi = ansi_enabled(
+        std::io::stderr().is_terminal(),
+        std::env::var_os("NO_COLOR").is_some(),
+    );
     let _ = tracing_subscriber::registry()
         .with(cap)
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
+                .with_ansi(ansi)
                 .with_target(true)
                 .with_thread_ids(threads)
                 .with_thread_names(threads)
@@ -87,5 +104,13 @@ mod tests {
             );
             assert!(tracing::enabled!(Level::INFO));
         });
+    }
+
+    #[test]
+    fn ansi_is_disabled_when_piped_or_no_color_set_528() {
+        assert!(ansi_enabled(true, false));
+        assert!(!ansi_enabled(false, false));
+        assert!(!ansi_enabled(true, true));
+        assert!(!ansi_enabled(false, true));
     }
 }

@@ -170,9 +170,10 @@ pub(crate) fn infer_report_kind(notes: &str) -> &'static str {
     }
 }
 
-/// Derives a concise summary line for a launcher/overlay report draft (#369).
+/// Derives a concise summary line for a launcher/overlay report draft (#369, #528).
 pub(crate) fn default_report_summary(kind: &str, notes: &str) -> String {
-    let trimmed = notes.trim();
+    let clean = crate::telemetry::strip_ansi_escapes(notes);
+    let trimmed = clean.trim();
     if trimmed.is_empty() || (kind == "compat" && trimmed == "[Hardware Verification]") {
         return if kind == "compat" {
             "Hardware & Performance Verification report".to_owned()

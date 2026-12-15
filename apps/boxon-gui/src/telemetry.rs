@@ -1054,7 +1054,48 @@ fn infer_gpu_vendor_driver(name: &str) -> (Option<String>, Option<String>) {
     (vendor, driver)
 }
 
-/// Redacts home paths, usernames, explicit title/library strings, and non-Boxon `.exe` filenames.
+/// Strips ANSI CSI escape sequences (`ESC [ <params> <intermediates> <final>`) from `text`.
+///
+/// Preserves all plain ASCII and multi-byte UTF-8 text verbatim, and safely drops truncated or
+/// malformed CSI prefixes at end-of-string without panicking.
+// INVARIANT (#528): Non-TTY tracing output in `boxon-core::logging` never emits ANSI escapes,
+// `sanitize_telemetry_text` strips ANSI CSI sequences, and `LaunchStatus::Failed` non-zero exit
+// details prefer the tail fatal/`ERROR` line rather than line 1 of `stderr`.
+pub fn strip_ansi_escapes(text: &str) -> String {
+    if !text.as_bytes().contains(&0x1b) {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            out.push_str(&text[seg_start..i]);
+            i += 2;
+            // Parameter bytes: 0x30..=0x3f (0-9:;<=>?)
+            while i < bytes.len() && (0x30..=0x3f).contains(&bytes[i]) {
+                i += 1;
+            }
+            // Intermediate bytes: 0x20..=0x2f
+            while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+                i += 1;
+            }
+            // Final byte: 0x40..=0x7e (@-~)
+            if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&text[seg_start..]);
+    out
+}
+
+/// Redacts home paths, usernames, explicit title/library strings, and non-Boxon `.exe` filenames,
+/// and strips ANSI CSI escape sequences (`#528`).
 // INVARIANT (#318): Every telemetry string, metric error, and log excerpt MUST pass through
 // `sanitize_telemetry_text` before persisting locally, previewing, uploading, or exporting.
 pub fn sanitize_telemetry_text(
@@ -1063,7 +1104,7 @@ pub fn sanitize_telemetry_text(
     user_name: Option<&str>,
     extra_redactions: &[String],
 ) -> String {
-    let mut out = text.to_owned();
+    let mut out = strip_ansi_escapes(text);
 
     // Redact longest explicit title/path tokens first so nested paths don't partially leak.
     let mut sorted_extras: Vec<&str> = extra_redactions
@@ -1385,7 +1426,7 @@ pub fn parse_vk_log_metrics(vk_log: &str, frametimes_csv: Option<&str>) -> Sessi
             }
         }
         if line.contains("ERROR") || line.contains("device lost") || line.contains("DeviceLost") {
-            m.last_error = Some(line.trim().to_owned());
+            m.last_error = Some(strip_ansi_escapes(line.trim()));
         }
     }
 
@@ -2658,5 +2699,99 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
         .unwrap();
         assert!(fault_ev.auto_prompt);
         assert_eq!(fault_ev.kind, "crash");
+    }
+
+    #[test]
+    fn strip_ansi_escapes_handles_sgr_utf8_and_truncated_528() {
+        let sgr = "\x1b[2m2026-12-15T19:09:59.848140Z\x1b[0m \x1b[31mERROR\x1b[0m \x1b[2mboxon_loader::thunks\x1b[0m: unimplemented import";
+        assert_eq!(
+            strip_ansi_escapes(sgr),
+            "2026-12-15T19:09:59.848140Z ERROR boxon_loader::thunks: unimplemented import"
+        );
+        // Plain ASCII and multi-byte UTF-8 pass through unchanged.
+        let utf8 = "Boxon: café — 日本語 100% clean";
+        assert_eq!(strip_ansi_escapes(utf8), utf8);
+        // Truncated/malformed CSI at end of string is dropped safely without panicking.
+        assert_eq!(strip_ansi_escapes("hello \x1b[31"), "hello ");
+        assert_eq!(strip_ansi_escapes("hello \x1b["), "hello ");
+        assert_eq!(strip_ansi_escapes("hello \x1b"), "hello \x1b");
+    }
+
+    #[test]
+    fn telemetry_summary_and_last_error_strip_ansi_and_surface_fatal_528() {
+        let tmp = std::env::temp_dir().join(format!(
+            "boxon-telemetry-ansi-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data_dir = tmp.join("data");
+        let log_dir = tmp.join("logs");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&log_dir).unwrap();
+
+        let ansi_err = "\x1b[2m2026-12-15T19:09:59.848140Z\x1b[0m \x1b[31mERROR\x1b[0m boxon_loader::thunks: unimplemented import called dll=VCRUNTIME140.dll symbol=memset";
+        let snap = CaptureSnapshot {
+            cfg: GlobalConfig {
+                diagnostic_log: false,
+                launch_mode: "normal".to_owned(),
+                ..GlobalConfig::default()
+            },
+            library: DiscoveryReport::default(),
+            hw: HardwareReport {
+                gpus: Vec::new(),
+                selected_gpu: None,
+                checks: Vec::new(),
+                hdr10: None,
+            },
+            launch_status: LaunchStatus::Failed(
+                "process exited with code -1073740791: \x1b[31mBoxon: unimplemented import VCRUNTIME140.dll!memset called\x1b[0m"
+                    .to_owned(),
+            ),
+            session_logs: vec![
+                "\x1b[2m2026-12-15T19:09:59.778034Z\x1b[0m \x1b[32mINFO\x1b[0m boxon_loader: image mapped".to_owned(),
+                ansi_err.to_owned(),
+                "Boxon: unimplemented import VCRUNTIME140.dll!memset called".to_owned(),
+            ],
+            connected_controllers: Vec::new(),
+        };
+
+        let ev = capture_session_report_in(
+            &snap,
+            &data_dir,
+            &log_dir,
+            "stable",
+            false,
+            CaptureTitle {
+                name: None,
+                root: None,
+                exe: None,
+            },
+        )
+        .unwrap();
+        let saved = load_local_report(&reports_dir(&data_dir), &ev.report_id).unwrap();
+        assert!(
+            !saved.summary.contains('\x1b'),
+            "summary must contain zero ESC bytes: {:?}",
+            saved.summary
+        );
+        assert!(
+            saved.summary.contains("VCRUNTIME140.dll!memset"),
+            "summary must surface fatal line: {:?}",
+            saved.summary
+        );
+        let last_err = saved.metrics.last_error.as_deref().unwrap_or("");
+        assert!(
+            !last_err.contains('\x1b'),
+            "metrics.last_error must contain zero ESC bytes: {last_err:?}"
+        );
+        assert!(
+            last_err.contains("unimplemented import called"),
+            "metrics.last_error must preserve actual ERROR line: {last_err:?}"
+        );
+        assert!(
+            !saved.logs.session_log.as_deref().unwrap_or("").contains('\x1b'),
+            "session_log must contain zero ESC bytes"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

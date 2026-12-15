@@ -2455,7 +2455,7 @@ where
         }
         Some(Ok(st)) => {
             let code = st.code().unwrap_or(-1);
-            let detail = stderr.trim();
+            let detail = extract_failure_detail(&stderr);
             if detail.is_empty() {
                 LaunchStatus::Failed(format!("process exited with code {code}"))
             } else {
@@ -2466,6 +2466,40 @@ where
         None => LaunchStatus::Stopped,
     };
     (status, stdout)
+}
+
+/// Extracts the highest-signal single failure line from a child process's `stderr` (`#528`).
+///
+/// Strips ANSI CSI escapes from every line and prefers, in order from the tail:
+/// 1. The last line starting with `Boxon:` or containing `fatal` / `panic` (ASCII case-insensitive).
+/// 2. The last line containing `ERROR`.
+/// 3. The last non-empty line.
+// INVARIANT (#528): `LaunchStatus::Failed` non-zero exit details prefer the tail fatal/`ERROR`
+// line (ANSI-stripped) rather than line 1 (`INFO` startup chatter) of `stderr`.
+pub(crate) fn extract_failure_detail(stderr: &str) -> String {
+    let mut last_fatal: Option<String> = None;
+    let mut last_error: Option<String> = None;
+    let mut last_non_empty: Option<String> = None;
+
+    for raw_line in stderr.lines() {
+        let clean = crate::telemetry::strip_ansi_escapes(raw_line);
+        let line = clean.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        if line.starts_with("Boxon:") || low.contains("fatal") || low.contains("panic") {
+            last_fatal = Some(line.to_owned());
+        } else if line.contains("ERROR") {
+            last_error = Some(line.to_owned());
+        }
+        last_non_empty = Some(line.to_owned());
+    }
+
+    last_fatal
+        .or(last_error)
+        .or(last_non_empty)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -4540,5 +4574,23 @@ INVALID_LINE
             None,
             "case-insensitive Windows env override must be preserved"
         );
+    }
+
+    #[test]
+    fn extract_failure_detail_prefers_tail_fatal_and_strips_ansi_528() {
+        let stderr = "\x1b[2m2026-12-15T19:09:59.778034Z\x1b[0m \x1b[32mINFO\x1b[0m boxon_loader: image mapped\n\
+            \x1b[2m2026-12-15T19:09:59.848140Z\x1b[0m \x1b[31mERROR\x1b[0m boxon_loader::thunks: unimplemented import called dll=VCRUNTIME140.dll symbol=memset\n\
+            Boxon: unimplemented import VCRUNTIME140.dll!memset called\n";
+        assert_eq!(
+            extract_failure_detail(stderr),
+            "Boxon: unimplemented import VCRUNTIME140.dll!memset called"
+        );
+
+        let error_only = "INFO starting\n\x1b[31mERROR\x1b[0m vk-store: setup failed\nINFO cleanup done\n";
+        assert_eq!(extract_failure_detail(error_only), "ERROR vk-store: setup failed");
+
+        let plain_tail = "line 1\n\x1b[2mline 2\x1b[0m\n   \n";
+        assert_eq!(extract_failure_detail(plain_tail), "line 2");
+        assert_eq!(extract_failure_detail("  \n  "), "");
     }
 }
