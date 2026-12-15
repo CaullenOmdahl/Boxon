@@ -501,6 +501,13 @@ pub fn system_sections(opts: SystemOptions) -> Vec<SettingSection> {
             StatusTone::Ok,
         ),
         readout("support.wine", "Wine runtime", "", "Ready", StatusTone::Ok),
+        button(
+            "support.runtime-install",
+            "Boxon runtime",
+            "Managed Linux Proton runtime with Boxon performance patches.",
+            "Install",
+            "",
+        ),
         readout(
             "support.gamepad",
             "Controller access",

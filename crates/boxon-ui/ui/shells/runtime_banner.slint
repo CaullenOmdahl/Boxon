@@ -1,0 +1,79 @@
+// Managed Linux Wine/Proton runtime installer banner (#373): shown on Library when no
+// Wine/Proton runner is found on Linux (with a prominent 1-click install CTA) or while a
+// managed Boxon runtime download/extraction is actively running.
+
+import { Surface } from "../tokens/surface.slint";
+import { Scale } from "../tokens/scale.slint";
+import { Panel } from "../kit/panel.slint";
+import { Badge, BadgeTone } from "../kit/badge.slint";
+import { BoxonButton, ButtonKind } from "../kit/button.slint";
+import { ProgressBar } from "../kit/progress_bar.slint";
+import { AppState } from "../model/state.slint";
+
+export component RuntimeBanner inherits Rectangle {
+    in property <bool> active: true;
+
+    preferred-height: lay.preferred-height;
+    min-height: lay.min-height;
+    background: transparent;
+
+    Panel {
+        width: 100%;
+        height: 100%;
+    }
+
+    lay := HorizontalLayout {
+        padding: Scale.u * 4;
+        spacing: Scale.u * 3;
+
+        Badge {
+            y: (parent.height - self.height) / 2;
+            text: AppState.runtime-tag;
+            tone: (AppState.runtime-missing && !AppState.runtime-installing) ? BadgeTone.fault : BadgeTone.slate;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: Scale.u;
+            Text {
+                text: AppState.runtime-title;
+                color: Surface.ink;
+                font-family: Scale.f-ui;
+                font-size: Scale.t-body;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            Text {
+                visible: AppState.runtime-detail != "";
+                text: AppState.runtime-detail;
+                color: Surface.muted;
+                font-family: Scale.f-ui;
+                font-size: Scale.t-caption;
+                font-weight: Scale.w-body;
+                wrap: word-wrap;
+            }
+            if AppState.runtime-installing: ProgressBar {
+                value: AppState.runtime-progress;
+                horizontal-stretch: 1;
+            }
+        }
+
+        if !AppState.runtime-installing: BoxonButton {
+            y: (parent.height - self.height) / 2;
+            label: AppState.runtime-action-label;
+            kind: ButtonKind.primary;
+            node-id: "runtime.install";
+            active: root.active;
+            clicked => { AppState.activate("runtime.install"); }
+        }
+        if AppState.runtime-installing: BoxonButton {
+            y: (parent.height - self.height) / 2;
+            label: "Cancel";
+            kind: ButtonKind.quiet;
+            node-id: "runtime.cancel";
+            active: root.active;
+            clicked => { AppState.activate("runtime.cancel"); }
+        }
+    }
+}

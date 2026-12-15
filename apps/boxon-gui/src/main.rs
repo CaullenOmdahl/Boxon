@@ -27,6 +27,7 @@ mod library;
 mod overlay_worker;
 mod presets;
 mod runner;
+mod runtime_installer;
 mod saves;
 mod telemetry;
 mod ui_controller;

@@ -59,6 +59,10 @@ use crate::runner::{
     ensure_live_log_dir, live_log_dir, parse_progress_line, plan_needs_host_x11,
     proton_prefix_ready, run_isolated_child_streaming,
 };
+use crate::runtime_installer::{
+    ManagedRuntimeStatus, RuntimeInstallProgress, detect_runtime_status,
+    install_runtime_from_repo_sync, managed_runtime_dir, runtime_repo,
+};
 use crate::telemetry::{
     self, CaptureSnapshot, CaptureTitle, MAX_VK_LOG_BYTES, SessionMetrics, SessionReportReadyEvent,
     parse_vk_log_metrics, resolve_reports_base_dir,
@@ -139,6 +143,12 @@ pub struct AppCore {
     /// Set while the self-updater is downloading or installing a release so `launch_title` and
     /// `warm_title` cannot race with runtime binary replacement (`#326`).
     pub updating: Arc<AtomicBool>,
+    /// Current Linux Wine/Proton runtime availability (`#373`).
+    pub runtime_status: Mutex<ManagedRuntimeStatus>,
+    /// Set while the managed Linux Wine/Proton runtime installer is running (`#373`).
+    pub runtime_installing: Arc<AtomicBool>,
+    /// Cooperative cancel signal for an in-flight managed runtime installation (`#373`).
+    pub runtime_install_cancel: Arc<AtomicBool>,
     pub selected_title_id: Mutex<Option<String>>,
     /// Per-title shader readiness cache keyed by Rule 10 `WarmStamp` inputs + stamp metadata (#377).
     shader_ready_cache: Mutex<HashMap<String, (ShaderReadyCacheKey, bool)>>,
@@ -185,6 +195,13 @@ impl AppCore {
             user_stopped: Arc::new(AtomicBool::new(false)),
             session_logs: Arc::new(Mutex::new(Vec::new())),
             updating: Arc::new(AtomicBool::new(false)),
+            runtime_status: Mutex::new(if cfg!(windows) {
+                ManagedRuntimeStatus::NotApplicable
+            } else {
+                ManagedRuntimeStatus::Missing
+            }),
+            runtime_installing: Arc::new(AtomicBool::new(false)),
+            runtime_install_cancel: Arc::new(AtomicBool::new(false)),
             selected_title_id: Mutex::new(None),
             shader_ready_cache: Mutex::new(HashMap::new()),
             pending_overlay_restore: Mutex::new(None),
@@ -242,6 +259,13 @@ impl AppCore {
             user_stopped: Arc::new(AtomicBool::new(false)),
             session_logs: Arc::new(Mutex::new(Vec::new())),
             updating: Arc::new(AtomicBool::new(false)),
+            runtime_status: Mutex::new(if cfg!(windows) {
+                ManagedRuntimeStatus::NotApplicable
+            } else {
+                ManagedRuntimeStatus::Missing
+            }),
+            runtime_installing: Arc::new(AtomicBool::new(false)),
+            runtime_install_cancel: Arc::new(AtomicBool::new(false)),
             selected_title_id: Mutex::new(first_id),
             shader_ready_cache: Mutex::new(HashMap::new()),
             pending_overlay_restore: Mutex::new(None),
@@ -524,7 +548,82 @@ impl AppCore {
             (!cfg.gpu_selector.trim().is_empty()).then_some(cfg.gpu_selector.as_str()),
         );
         *self.hardware.lock().unwrap_or_else(|e| e.into_inner()) = hw.clone();
+        self.refresh_runtime_status();
         hw
+    }
+
+    /// Re-probes host Linux Wine/Proton runtime status (`#373`).
+    pub fn refresh_runtime_status(&self) -> ManagedRuntimeStatus {
+        let cfg = self.config();
+        let override_wine = (!cfg.wine_path.is_empty()).then(|| PathBuf::from(&cfg.wine_path));
+        let status = detect_runtime_status(override_wine.as_deref());
+        *self
+            .runtime_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = status.clone();
+        status
+    }
+
+    /// Requests cooperative cancellation of any active managed runtime installation (`#373`).
+    pub fn cancel_runtime_install(&self) {
+        self.runtime_install_cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Downloads, verifies, extracts, and atomically installs the recommended Linux Boxon RADV
+    /// Proton runtime into `~/.local/share/boxon-proton/proton-custom/`, then immediately
+    /// refreshes runtime and hardware discovery without requiring a launcher restart (`#373`).
+    pub fn install_managed_runtime_sync(
+        &self,
+        on_progress: impl FnMut(RuntimeInstallProgress),
+    ) -> Result<(String, PathBuf), String> {
+        if cfg!(windows) {
+            return Err("Managed Linux Wine/Proton runtime is not required on Windows.".to_owned());
+        }
+        if self
+            .launch_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_active()
+        {
+            return Err("Stop the running game before installing the runtime.".to_owned());
+        }
+        if self
+            .runtime_installing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("Runtime installation is already in progress.".to_owned());
+        }
+        self.runtime_install_cancel.store(false, Ordering::Relaxed);
+
+        struct ResetFlag(Arc<AtomicBool>);
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _reset = ResetFlag(Arc::clone(&self.runtime_installing));
+
+        let target_dir = managed_runtime_dir().ok_or_else(|| {
+            "Could not resolve HOME directory for ~/.local/share/boxon-proton/proton-custom/."
+                .to_owned()
+        })?;
+        let repo = runtime_repo();
+        let cancel = Arc::clone(&self.runtime_install_cancel);
+        let result = install_runtime_from_repo_sync(&repo, &target_dir, cancel, on_progress)?;
+
+        // Clear any stale explicit wine_path override so the newly installed managed runtime is
+        // immediately selected by `RuntimeProbe::find_runtime_for_mode` (#373).
+        let mut cfg = self.config();
+        if !cfg.wine_path.is_empty() {
+            cfg.wine_path.clear();
+            let _ = self.save_and_sync_overlay(cfg);
+        }
+
+        // Refresh runtime & hardware discovery immediately (no restart required).
+        self.refresh_runtime_status();
+        self.refresh_hardware();
+        Ok(result)
     }
 
     /// Re-reads the latest live config, merges only Auto-Tune's recommended fields, saves the
@@ -857,6 +956,12 @@ impl AppCore {
                         .to_owned(),
                 );
             }
+            if self.runtime_installing.load(Ordering::Acquire) {
+                return Err(
+                    "The Boxon runtime is currently being installed; wait for it to finish before preparing shaders."
+                        .to_owned(),
+                );
+            }
             *lg = LaunchStatus::Warming;
         }
 
@@ -994,6 +1099,12 @@ impl AppCore {
             if self.updating.load(Ordering::Acquire) {
                 return Err(
                     "An update is currently being installed; wait for it to finish before launching."
+                        .to_owned(),
+                );
+            }
+            if self.runtime_installing.load(Ordering::Acquire) {
+                return Err(
+                    "The Boxon runtime is currently being installed; wait for it to finish before launching."
                         .to_owned(),
                 );
             }
