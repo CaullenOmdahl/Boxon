@@ -20,10 +20,19 @@
 //! # Switch
 //! `VKB_SRV_SHADOW` unset, empty, or `1` enables the cache with a 1536 MiB default budget; `0`
 //! disables it (zero allocation, no descriptor change); an integer `N >= 64` selects an `N` MiB
-//! budget. Slab growth requires `>= 3 GiB` free VRAM and `<= 78%` VRAM usage (`room_in_budget`).
+//! budget. Slab growth requires `>= clamp(cap / 4, 1 GiB, 3 GiB)` free VRAM and `<= 78%` VRAM
+//! usage (`room_in_budget`), enables 2-hit admission on `<= 8 GiB` usable budgets, and evicts the
+//! coldest slab when physical VRAM crosses `82%` (`#503`).
 //!
 //! # Obligations
-//! `O77` in `docs/wiki/obligations.md`, `// INVARIANT (#312)` anchors at the coupled sites.
+//! `O77` in `docs/wiki/obligations.md`, `// INVARIANT (#312)` and `// INVARIANT (#503)` anchors at
+//! the coupled sites.
+
+#[path = "srvshadow_reclaim.rs"]
+mod reclaim;
+pub(crate) use reclaim::{VkAllocator, VramState};
+#[cfg(test)]
+pub(crate) use reclaim::{EMERGENCY_EVICT_VRAM_PCT, EVICT_VRAM_PCT, MIN_HEADROOM};
 
 use crate::fx::{FxMap, FxSet};
 use crate::texwatch::{GUARD_REQUESTS, PAGE, UNGUARD};
@@ -68,6 +77,9 @@ pub(crate) const BITSET_LIMIT: u64 = 1u64 << 37;
 const BITSET_PAGES: u64 = BITSET_LIMIT >> 16;
 const BITSET_WORDS: usize = (BITSET_PAGES / 64) as usize;
 
+/// Maximum slabs tracked in the lockless per-slab recency table (`64 * 64 MiB = 4 GiB`, `#503`).
+const MAX_TRACKED_SLABS: usize = 64;
+
 /// A slab-backed buffer: persistently mapped, its base device address cached.
 #[derive(Clone, Copy)]
 pub(crate) struct Slab {
@@ -82,80 +94,8 @@ pub(crate) struct Slab {
 pub(crate) trait SlabAllocator: Send + Sync {
     /// Allocates one mapped slab, or `None` when the device has no covering memory type left.
     fn alloc(&self, size: u64) -> Option<Slab>;
-}
-
-/// The Vulkan implementation of [`SlabAllocator`].
-pub(crate) struct VkAllocator {
-    dev: ash::Device,
-    mem: vk::PhysicalDeviceMemoryProperties,
-    /// Distinct queue families for `VK_SHARING_MODE_CONCURRENT` slab buffers (`#264`).
-    sharing_families: ([u32; 2], usize),
-    /// `VK_EXT_memory_priority` enabled on the device (#453).
-    memory_priority: bool,
-}
-
-impl VkAllocator {
-    /// `None` when the physical device has no `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` memory
-    /// type (no ReBAR): mirroring is then cleanly disabled.
-    pub(crate) fn new(dev: &crate::Dev) -> Option<Self> {
-        let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let any = (0..dev.mem.memory_type_count).any(|i| dev.mem.memory_types[i as usize].property_flags.contains(want));
-        any.then(|| Self { dev: dev.dev.clone(), mem: dev.mem, sharing_families: dev.async_families_buf(), memory_priority: dev.memory_priority })
-    }
-}
-
-impl SlabAllocator for VkAllocator {
-    fn alloc(&self, size: u64) -> Option<Slab> {
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
-            | vk::BufferUsageFlags::TRANSFER_DST
-            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-        unsafe {
-            let (fams, fam_len) = self.sharing_families;
-            let mut bci = vk::BufferCreateInfo::default().size(size).usage(usage);
-            if fam_len > 1 {
-                bci = bci
-                    .sharing_mode(vk::SharingMode::CONCURRENT)
-                    .queue_family_indices(&fams[..fam_len]);
-            }
-            let buf = self.dev.create_buffer(&bci, None).ok()?;
-            let req = self.dev.get_buffer_memory_requirements(buf);
-            let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let ty = (0..self.mem.memory_type_count).find(|&i| {
-                req.memory_type_bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(want)
-            });
-            let Some(ty) = ty else {
-                self.dev.destroy_buffer(buf, None);
-                return None;
-            };
-            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(0.4);
-            let mut ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut flags);
-            if self.memory_priority { ai = ai.push_next(&mut prio); }
-            let mem = match self.dev.allocate_memory(&ai, None) {
-                Ok(m) => m,
-                Err(_) => {
-                    self.dev.destroy_buffer(buf, None);
-                    return None;
-                }
-            };
-            if self.dev.bind_buffer_memory(buf, mem, 0).is_err() {
-                self.dev.destroy_buffer(buf, None);
-                self.dev.free_memory(mem, None);
-                return None;
-            }
-            let ptr = match self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) {
-                Ok(p) => p as *mut u8,
-                Err(_) => {
-                    self.dev.destroy_buffer(buf, None);
-                    self.dev.free_memory(mem, None);
-                    return None;
-                }
-            };
-            let da = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
-            Some(Slab { buf, mem, ptr: ptr as usize, da })
-        }
-    }
+    /// Releases a previously allocated slab after its GPU fence has completed (`#503`).
+    fn free(&self, slab: Slab);
 }
 
 /// The guest range `(addr, len)` identifying a mirrored buffer view.
@@ -169,6 +109,7 @@ fn shard_of(key: Key) -> usize {
 #[derive(Clone)]
 struct MirroredEntry {
     id: u32,
+    slab: u16,
     da: u64,
     p0: u64,
     b0: u64,
@@ -196,6 +137,7 @@ pub(crate) struct MirrorLocal {
     skip_read: u64,
     skip_alloc: u64,
     skip_paced: u64,
+    slab_mask: u64,
     new_slots: Vec<(u32, u32)>,
 }
 
@@ -221,6 +163,7 @@ impl Entry {
         let b1 = *self.backing.last().unwrap_or(&b0);
         MirroredEntry {
             id: self.id,
+            slab: self.slab.min(u16::MAX as usize) as u16,
             da: self.da,
             p0,
             b0,
@@ -244,6 +187,9 @@ struct Free {
 struct Counters {
     cpu_inv: u64,
     gpu_copy_sync: u64,
+    cold_filtered: u64,
+    slabs_evicted: u64,
+    slabs_freed: u64,
 }
 
 #[derive(Default)]
@@ -281,8 +227,11 @@ struct Inner {
     dyn_prev: Vec<u64>,
     /// The allocator found no usable ReBAR slab: stop retrying (cleanly disabled mirroring).
     disabled: bool,
-    slabs: Vec<Slab>,
+    slabs: Vec<Option<Slab>>,
     slab_bytes: u64,
+    retiring_slabs: Vec<(u64, u64, Slab)>,
+    has_retiring: Arc<AtomicBool>,
+    admit_seen: FxSet<Key>,
     free: Vec<Free>,
     entries: FxMap<Key, Entry>,
     snap_shards: [Arc<FxMap<Key, MirroredEntry>>; SNAP_SHARDS],
@@ -338,7 +287,10 @@ pub(crate) struct SrvShadowCache {
     /// Serializes 64 MiB Vulkan ReBAR slab allocations off `inner`'s write lock (#231).
     alloc_mu: Mutex<()>,
     alloc: Box<dyn SlabAllocator>,
-    vram_room: Box<dyn Fn() -> Option<u64> + Send + Sync>,
+    vram_state: Box<dyn Fn() -> Option<VramState> + Send + Sync>,
+    has_retiring: Arc<AtomicBool>,
+    admit_two_hit: AtomicBool,
+    slab_last_serial: [AtomicU64; MAX_TRACKED_SLABS],
     excl_stamp: Mutex<ExclStamp>,
     snap_dirty: Arc<AtomicBool>,
     room_probe: Arc<AtomicU64>,
@@ -380,45 +332,53 @@ impl SrvShadowCache {
         v.parse::<u64>().ok().filter(|&n| n >= 64).map(|n| n << 20)
     }
 
-    /// Remaining VRAM bytes available for shadow slabs after enforcing both the `3 GiB` headroom
-    /// floor and the `78%` VRAM cap (staying safely below `residency::vram_high_pressure` at 85%).
-    // INVARIANT (#312): never grow shadow slabs past 78% of VRAM budget or within 3 GiB of cap so
-    // streamed texture arena blocks do not spill into GTT.
-    pub(crate) fn room_in_budget(used: u64, cap: u64) -> u64 {
-        let by_headroom = cap.saturating_sub(HEADROOM).saturating_sub(used);
-        let pct_cap = cap.saturating_mul(MAX_VRAM_PCT) / 100;
-        let by_pct = pct_cap.saturating_sub(used);
-        by_headroom.min(by_pct)
-    }
-
     /// Builds the cache from the switch and device (`is_uma` disables by default, `#362`).
     pub(crate) fn from_env_for(alloc: Option<Box<dyn SlabAllocator>>, num_slots: usize, is_uma: bool) -> Option<Arc<Self>> {
         let budget = Self::budget_from_env_for(is_uma)?;
         let alloc = alloc?;
-        let vram_room: Box<dyn Fn() -> Option<u64> + Send + Sync> = Box::new(|| {
+        let vram_state: Box<dyn Fn() -> Option<VramState> + Send + Sync> = Box::new(|| {
             let m = crate::selfread::UMEM.get()?;
-            let room = |b: umem::Budget| {
+            let state = |b: umem::Budget| {
                 let cap = if b.budget_ext { b.heap_budget } else { b.heap_size };
                 let used = if b.budget_ext { b.heap_usage } else { b.held };
-                Self::room_in_budget(used, cap)
+                Self::vram_state_from_pair(used, cap)
             };
-            let b_vram = m.budget(umem::Kind::Vram);
+            let s_vram = state(m.budget(umem::Kind::Vram));
             let b_phys = m.physical_line_budget();
-            let r = room(b_vram);
-            Some(if b_phys.budget_ext { r.min(room(b_phys)) } else { r })
+            Some(if b_phys.budget_ext {
+                let s_phys = state(b_phys);
+                VramState {
+                    room: s_vram.room.min(s_phys.room),
+                    cap: s_vram.cap.min(s_phys.cap),
+                    used_pct: s_vram.used_pct.max(s_phys.used_pct),
+                }
+            } else {
+                s_vram
+            })
         });
-        Some(Arc::new(Self::new_with_slots(alloc, budget, vram_room, num_slots)))
+        Some(Arc::new(Self::new_with_slots(alloc, budget, vram_state, num_slots)))
     }
 
     #[cfg(test)]
     pub(crate) fn new(alloc: Box<dyn SlabAllocator>, budget: u64, vram_room: Box<dyn Fn() -> Option<u64> + Send + Sync>) -> Self {
-        Self::new_with_slots(alloc, budget, vram_room, 1024)
+        let vram_state: Box<dyn Fn() -> Option<VramState> + Send + Sync> =
+            Box::new(move || vram_room().map(|room| VramState { room, cap: 16 << 30, used_pct: 0 }));
+        Self::new_with_slots(alloc, budget, vram_state, 1024)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_vram_state(
+        alloc: Box<dyn SlabAllocator>,
+        budget: u64,
+        vram_state: Box<dyn Fn() -> Option<VramState> + Send + Sync>,
+    ) -> Self {
+        Self::new_with_slots(alloc, budget, vram_state, 1024)
     }
 
     pub(crate) fn new_with_slots(
         alloc: Box<dyn SlabAllocator>,
         budget: u64,
-        vram_room: Box<dyn Fn() -> Option<u64> + Send + Sync>,
+        vram_state: Box<dyn Fn() -> Option<VramState> + Send + Sync>,
         num_slots: usize,
     ) -> Self {
         let serial = Arc::new(AtomicU64::new(0));
@@ -426,6 +386,8 @@ impl SrvShadowCache {
         let compute_done = Arc::new(AtomicU64::new(0));
         let snap_dirty = Arc::new(AtomicBool::new(false));
         let room_probe = Arc::new(AtomicU64::new(0));
+        let has_retiring = Arc::new(AtomicBool::new(false));
+        let initial_two_hit = vram_state().is_some_and(|st| st.cap <= reclaim::TWO_HIT_CAP_BYTES);
         let perm_excl_bits: Arc<[AtomicU64]> = std::iter::repeat_with(|| AtomicU64::new(0)).take(BITSET_WORDS).collect();
         let dyn_excl_bits: Arc<[AtomicU64]> = std::iter::repeat_with(|| AtomicU64::new(0)).take(BITSET_WORDS).collect();
         let high_excl = Arc::new(AtomicBool::new(false));
@@ -447,6 +409,9 @@ impl SrvShadowCache {
                 disabled: false,
                 slabs: vec![],
                 slab_bytes: 0,
+                retiring_slabs: vec![],
+                has_retiring: has_retiring.clone(),
+                admit_seen: FxSet::default(),
                 free: vec![],
                 entries: FxMap::default(),
                 snap_shards,
@@ -473,7 +438,10 @@ impl SrvShadowCache {
             }),
             alloc_mu: Mutex::new(()),
             alloc,
-            vram_room,
+            vram_state,
+            has_retiring,
+            admit_two_hit: AtomicBool::new(initial_two_hit),
+            slab_last_serial: std::array::from_fn(|_| AtomicU64::new(0)),
             excl_stamp: Mutex::new((usize::MAX, 0, 0, 0, 0)),
             snap_dirty,
             room_probe,
@@ -563,6 +531,15 @@ impl SrvShadowCache {
         }
         if local.skip_paced != 0 {
             self.stats.skip_paced.fetch_add(std::mem::take(&mut local.skip_paced), Relaxed);
+        }
+        let mut slab_mask = std::mem::take(&mut local.slab_mask);
+        if slab_mask != 0 {
+            let serial = self.serial.load(Relaxed);
+            while slab_mask != 0 {
+                let idx = slab_mask.trailing_zeros() as usize;
+                self.slab_last_serial[idx].store(serial, Relaxed);
+                slab_mask &= slab_mask - 1;
+            }
         }
         if local.new_slots.is_empty() {
             return;
@@ -908,6 +885,7 @@ impl SrvShadowCache {
             && (e.p0 == e.p1 || m.backing_of(e.p1 as usize).map(|x| x.0) == Some(e.b1))
         {
             self.record_slot_fast(slot, e.id, local);
+            local.slab_mask |= 1u64 << (e.slab as usize).min(MAX_TRACKED_SLABS - 1);
             local.hits += 1;
             return Some(e.da);
         }
@@ -933,6 +911,7 @@ impl SrvShadowCache {
             if let Some(e) = r.entries.get(&key) {
                 if Self::backing_matches(m, addr, len, e) {
                     self.record_slot_fast(slot, e.id, local);
+                    local.slab_mask |= 1u64 << e.slab.min(MAX_TRACKED_SLABS - 1);
                     local.hits += 1;
                     return Some(e.da);
                 }
@@ -952,8 +931,9 @@ impl SrvShadowCache {
                 }
                 if let Some(e) = s.entries.get(&key) {
                     if Self::backing_matches(m, addr, len, e) {
-                        let (da, id) = (e.da, e.id);
+                        let (da, id, slab) = (e.da, e.id, e.slab);
                         Self::bind_slot_locked(&mut s, slot, id);
+                        local.slab_mask |= 1u64 << slab.min(MAX_TRACKED_SLABS - 1);
                         local.hits += 1;
                         return Some(da);
                     }
@@ -996,7 +976,7 @@ impl SrvShadowCache {
                 let has_room = if (packed >> 1) == bucket {
                     (packed & 1) != 0
                 } else {
-                    let ok = (self.vram_room)().is_some_and(|room| room >= SLAB_BYTES);
+                    let ok = self.query_vram_state().is_some_and(|st| st.room >= SLAB_BYTES);
                     self.room_probe.store((bucket << 1) | u64::from(ok), Relaxed);
                     ok
                 };
@@ -1005,6 +985,10 @@ impl SrvShadowCache {
                     return None;
                 }
             }
+        }
+        // On <= 8 GiB usable budgets, require >= 2 touches before mirroring a cold SRV range (#503).
+        if !self.admit_check(key) {
+            return None;
         }
         // Pace cold-miss `read_backing` + ReBAR copies per present (#231) so cutscene streaming
         // bursts never stall `vkback-desc` -> `vkback-submit` -> `umem` remap release.
@@ -1053,11 +1037,15 @@ impl SrvShadowCache {
             }
             let da = slab_da + off;
             let mut s = self.lock();
+            let slab_alive = s.slabs.get(slab).is_some_and(Option::is_some);
             if let Some(e) = s.entries.get(&key) {
                 if Self::backing_matches(m, addr, len, e) {
-                    let (existing_da, id) = (e.da, e.id);
-                    Self::push_free_coalesced(&mut s.free, slab, off, need, 0, 0, serial, comp_done);
+                    let (existing_da, id, eslab) = (e.da, e.id, e.slab);
+                    if slab_alive {
+                        Self::push_free_coalesced(&mut s.free, slab, off, need, 0, 0, serial, comp_done);
+                    }
                     Self::bind_slot_locked(&mut s, slot, id);
+                    local.slab_mask |= 1u64 << eslab.min(MAX_TRACKED_SLABS - 1);
                     local.hits += 1;
                     return Some(existing_da);
                 }
@@ -1068,16 +1056,21 @@ impl SrvShadowCache {
             let backing_ok = m.backing_of(first as usize).map(|x| x.0) == backing.first().copied()
                 && m.backing_of(last as usize).map(|x| x.0) == backing.last().copied();
             if !backing_ok {
-                Self::push_free_coalesced(&mut s.free, slab, off, need, 0, 0, serial, comp_done);
+                if slab_alive {
+                    Self::push_free_coalesced(&mut s.free, slab, off, need, 0, 0, serial, comp_done);
+                }
                 local.skip_span += 1;
                 return None;
             }
-            if s.disabled
+            if !slab_alive
+                || s.disabled
                 || s.inv_gen != inv_gen
                 || Self::overlaps_desc_heap(&s, addr, len)
                 || Self::excluded(&s, Self::pages(addr, len))
             {
-                Self::push_free_coalesced(&mut s.free, slab, off, need, 0, 0, serial, comp_done);
+                if slab_alive {
+                    Self::push_free_coalesced(&mut s.free, slab, off, need, 0, 0, serial, comp_done);
+                }
                 local.skip_excl += 1;
                 return None;
             }
@@ -1108,6 +1101,8 @@ impl SrvShadowCache {
                 }
             }
             s.bytes += len;
+            s.admit_seen.remove(&key);
+            local.slab_mask |= 1u64 << slab.min(MAX_TRACKED_SLABS - 1);
             local.misses += 1;
             s.entries.insert(key, entry);
             Self::bind_slot_locked(&mut s, slot, id);
@@ -1118,12 +1113,17 @@ impl SrvShadowCache {
     }
 
     fn take_free_locked(s: &mut Inner, need: u64, serial: u64, comp_done: u64) -> Option<(usize, u64, usize, u64)> {
-        let i = s.free.iter().position(|f| f.retire_at <= serial && f.retire_comp <= comp_done && f.len >= need)?;
+        let i = s.free.iter().position(|f| {
+            f.retire_at <= serial
+                && f.retire_comp <= comp_done
+                && f.len >= need
+                && s.slabs.get(f.slab).is_some_and(Option::is_some)
+        })?;
         let f = s.free.remove(i);
         if f.len > need {
             s.free.push(Free { slab: f.slab, off: f.off + need, len: f.len - need, retire_at: f.retire_at, retire_comp: f.retire_comp });
         }
-        let slab = s.slabs[f.slab];
+        let slab = s.slabs[f.slab]?;
         Some((f.slab, f.off, slab.ptr, slab.da))
     }
 
@@ -1151,13 +1151,13 @@ impl SrvShadowCache {
                 return None;
             }
         }
-        // INVARIANT (#312): never take a slab without >= 3 GiB free and staying <= 78% of VRAM
-        // budget (below `residency::vram_high_pressure`'s 85% cliff); an unknown figure disables growth.
-        let Some(room) = (self.vram_room)() else {
+        // INVARIANT (#312, #503): never take a slab past `min(78% cap, cap - scaled_headroom)`;
+        // an unknown figure disables growth.
+        let Some(st) = self.query_vram_state() else {
             self.lock().disabled = true;
             return None;
         };
-        if room < SLAB_BYTES {
+        if st.room < SLAB_BYTES {
             return None;
         }
         let Some(slab) = self.alloc.alloc(SLAB_BYTES) else {
@@ -1166,11 +1166,17 @@ impl SrvShadowCache {
         };
         let mut s = self.lock();
         s.room_probe.store(0, Relaxed);
-        let idx = s.slabs.len();
+        let idx = if let Some(empty) = s.slabs.iter().position(Option::is_none) {
+            s.slabs[empty] = Some(slab);
+            empty
+        } else {
+            s.slabs.push(Some(slab));
+            s.slabs.len() - 1
+        };
+        self.slab_last_serial[idx.min(MAX_TRACKED_SLABS - 1)].store(serial, Relaxed);
         // INVARIANT (#312): slices are 256-byte aligned in device-address space too, so a slab whose
         // base is not 256-aligned starts its first slice at the next 256-byte boundary.
         let skip = (SLICE_ALIGN - slab.da % SLICE_ALIGN) % SLICE_ALIGN;
-        s.slabs.push(slab);
         s.slab_bytes += SLAB_BYTES;
         if s.disabled {
             if SLAB_BYTES > skip {
@@ -1413,7 +1419,9 @@ impl SrvShadowCache {
             // The copy is recorded even on the ban: the slice is retired for `serial + 64`, so it
             // is still valid for this submission and the descriptor keeps fresh bytes until the
             // retry rewrites it at the next Execute.
-            out.push(ShadowCopy { buf: s.slabs[slab].buf, shadow_off: eoff + entry_off, sub_off: copy_off, len: sub_len });
+            if let Some(slab_obj) = s.slabs.get(slab).and_then(|o| o.as_ref()) {
+                out.push(ShadowCopy { buf: slab_obj.buf, shadow_off: eoff + entry_off, sub_off: copy_off, len: sub_len });
+            }
             if ban {
                 for p in epages {
                     if s.gpu_written.insert(p) {
@@ -1435,58 +1443,6 @@ impl SrvShadowCache {
         v.dedup();
         v
     }
-
-    /// One telemetry line for the 60-present window.
-    pub(crate) fn telemetry_line(&self) -> String {
-        let s = self.read();
-        let (used, budget) = (s.bytes, s.budget);
-        format!(
-            "srv_shadow: entries={} ({:.1} / {:.1} MiB) hits={} misses={} cpu_inv={} gpu_copy_sync={} hot_banned={} retry_slots={} skip=(len:{},kind:{},span:{},excl:{},read:{},alloc:{},paced:{})",
-            s.entries.len(),
-            used as f64 / (1u64 << 20) as f64,
-            budget as f64 / (1u64 << 20) as f64,
-            self.stats.hits.load(Relaxed),
-            self.stats.misses.load(Relaxed),
-            s.counters.cpu_inv,
-            s.counters.gpu_copy_sync,
-            s.cpu_hot.len(),
-            s.pending_retry.len(),
-            self.stats.skip_len.load(Relaxed),
-            self.stats.skip_kind.load(Relaxed),
-            self.stats.skip_span.load(Relaxed),
-            self.stats.skip_excl.load(Relaxed),
-            self.stats.skip_read.load(Relaxed),
-            self.stats.skip_alloc.load(Relaxed),
-            self.stats.skip_paced.load(Relaxed),
-        )
-    }
-
-    /// Releases every slab; called from `VulkanBackend::drop` before the device is torn down.
-    pub(crate) fn shutdown(&self, dev: &crate::Dev) {
-        let mut s = self.lock();
-        s.disabled = true;
-        s.entries.clear();
-        s.id_slots.clear();
-        s.snap_pending.clear();
-        s.snap_dirty.store(false, Release);
-        s.snap_shards = std::array::from_fn(|_| Arc::new(FxMap::default()));
-        s.current_snap = Arc::new(ReadSnap { shards: s.snap_shards.clone() });
-        for slab in s.slabs.drain(..) {
-            unsafe {
-                if slab.ptr != 0 {
-                    dev.dev.unmap_memory(slab.mem);
-                }
-                dev.dev.destroy_buffer(slab.buf, None);
-                dev.dev.free_memory(slab.mem, None);
-            }
-        }
-        s.slab_bytes = 0;
-        s.free.clear();
-        s.page_entries.clear();
-        s.backing_pages.clear();
-        s.page_refs.clear();
-        s.bytes = 0;
-    }
 }
 
 fn push_guard(r: (u64, u64)) {
@@ -1502,6 +1458,14 @@ mod tests {
 
     struct FakeAlloc {
         next: AtomicU64,
+        freed: Arc<AtomicU64>,
+    }
+
+    impl FakeAlloc {
+        fn new() -> (Self, Arc<AtomicU64>) {
+            let freed = Arc::new(AtomicU64::new(0));
+            (Self { next: AtomicU64::new(0), freed: freed.clone() }, freed)
+        }
     }
 
     impl SlabAllocator for FakeAlloc {
@@ -1510,11 +1474,16 @@ mod tests {
             let _ = size;
             Some(Slab { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: 0, da: 0x1000_0000 + n * 64 })
         }
+
+        fn free(&self, _slab: Slab) {
+            self.freed.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn cache(budget_mb: u64) -> SrvShadowCache {
         // Test slabs have ptr 0: the mirror path's copy is only reached through a real umem.
-        SrvShadowCache::new(Box::new(FakeAlloc { next: AtomicU64::new(0) }), budget_mb << 20, Box::new(|| Some(u64::MAX)))
+        let (a, _) = FakeAlloc::new();
+        SrvShadowCache::new(Box::new(a), budget_mb << 20, Box::new(|| Some(u64::MAX)))
     }
 
     fn alloc(c: &SrvShadowCache, len: u64, serial: u64) -> Option<(usize, u64)> {
@@ -1925,6 +1894,7 @@ mod tests {
                 }
                 Some(Slab { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: 0, da: 0x2000_0000 })
             }
+            fn free(&self, _slab: Slab) {}
         }
         let saw_read_ok = Arc::new(AtomicBool::new(false));
         let slot = Arc::new(ReaderCheckAlloc { cache: std::sync::OnceLock::new(), saw_read_ok: saw_read_ok.clone() });
@@ -1933,6 +1903,7 @@ mod tests {
             fn alloc(&self, size: u64) -> Option<Slab> {
                 self.0.alloc(size)
             }
+            fn free(&self, _slab: Slab) {}
         }
         let c = Arc::new(SrvShadowCache::new(Box::new(Wrap(slot.clone())), 128 << 20, Box::new(|| Some(u64::MAX))));
         let _ = slot.cache.set(c.clone());
@@ -2011,5 +1982,137 @@ mod tests {
         assert_eq!(SrvShadowCache::budget_for_env_value(true, Some("0")), None);
         assert_eq!(SrvShadowCache::budget_for_env_value(true, Some("1")), Some(DEFAULT_BUDGET));
         assert_eq!(SrvShadowCache::budget_for_env_value(true, Some("512")), Some(512 << 20));
+    }
+
+    /// `#503` Phase 3: `scaled_headroom` keeps 3 GiB on >= 12 GiB GPUs while unlocking ReBAR slabs
+    /// on 6–8 GiB usable budgets (never exceeding `min(78% cap, cap - scaled_headroom)`).
+    #[test]
+    fn scaled_headroom_unlocks_6gib_vram_without_changing_16gib_503() {
+        let cap6 = 6u64 << 30;
+        let cap8 = 8u64 << 30;
+        let cap12 = 12u64 << 30;
+        let cap16 = 16u64 << 30;
+        assert_eq!(SrvShadowCache::scaled_headroom(cap6), 1536 << 20);
+        assert_eq!(SrvShadowCache::scaled_headroom(cap8), 2 << 30);
+        assert_eq!(SrvShadowCache::scaled_headroom(cap12), HEADROOM);
+        assert_eq!(SrvShadowCache::scaled_headroom(cap16), HEADROOM);
+        assert_eq!(SrvShadowCache::scaled_headroom(2 << 30), MIN_HEADROOM);
+
+        // On a 6 GiB usable budget at 3.5 GiB used, old flat 3 GiB headroom yielded 0 bytes;
+        // scaled headroom (1.5 GiB) yields 1.0 GiB so ReBAR slabs can allocate.
+        assert_eq!(SrvShadowCache::room_in_budget(3584 << 20, cap6), 1024 << 20);
+        // At 4.5 GiB used (cap - 1.5 GiB), room hits 0.
+        assert_eq!(SrvShadowCache::room_in_budget(4608 << 20, cap6), 0);
+        // 16 GiB remains identical to before (78% ceiling tighter than 3 GiB headroom).
+        assert_eq!(SrvShadowCache::room_in_budget(0, cap16), cap16 * MAX_VRAM_PCT / 100);
+    }
+
+    /// `#503` Phase 3: 2-hit admission filter activates on <= 8 GiB usable budgets and is bypassed
+    /// on > 8 GiB budgets.
+    #[test]
+    fn two_hit_admission_filters_first_touch_only_on_low_vram_503() {
+        let (a_low, _) = FakeAlloc::new();
+        let low = SrvShadowCache::new_with_vram_state(
+            Box::new(a_low),
+            256 << 20,
+            Box::new(|| Some(SrvShadowCache::vram_state_from_pair(2 << 30, 6 << 30))),
+        );
+        let key = (0x8000_0000, 4096);
+        assert!(!low.admit_check(key), "first touch on <= 8 GiB must be filtered");
+        assert_eq!(low.read().counters.cold_filtered, 1);
+        assert!(low.admit_check(key), "second touch on <= 8 GiB must be admitted");
+
+        let (a_hi, _) = FakeAlloc::new();
+        let hi = SrvShadowCache::new_with_vram_state(
+            Box::new(a_hi),
+            256 << 20,
+            Box::new(|| Some(SrvShadowCache::vram_state_from_pair(2 << 30, 16 << 30))),
+        );
+        assert!(hi.admit_check(key), "> 8 GiB budget must admit immediately on first touch");
+        assert_eq!(hi.read().counters.cold_filtered, 0);
+    }
+
+    /// `#503` Phase 3: under >= 82% physical VRAM pressure, `reclaim_under_pressure` evicts the
+    /// coldest slab, marks its entries `!alive`, queues bound slots for retry, and frees the slab
+    /// only once `done_serial >= retire_at` and `compute_done >= retire_comp`.
+    #[test]
+    fn pressure_evicts_coldest_slab_and_frees_after_gpu_fence_503() {
+        let (a, freed) = FakeAlloc::new();
+        let pct = Arc::new(AtomicU64::new(50));
+        let pct_probe = pct.clone();
+        let c = SrvShadowCache::new_with_vram_state(
+            Box::new(a),
+            256 << 20,
+            Box::new(move || {
+                let p = pct_probe.load(Ordering::Relaxed);
+                let cap = 6u64 << 30;
+                let used = (cap * p).div_ceil(100);
+                Some(SrvShadowCache::vram_state_from_pair(used, cap))
+            }),
+        );
+        c.set_serial(10);
+        // Allocate slab 0 (old/cold) and slab 1 (hot, touched at serial 50).
+        let (s0, _) = alloc(&c, 60 << 20, 10).unwrap();
+        let (s1, _) = alloc(&c, 60 << 20, 50).unwrap();
+        assert_eq!((s0, s1), (0, 1));
+        assert_eq!(c.read().slab_bytes, 2 * SLAB_BYTES);
+
+        // Attach a live entry + bound slot to slab 0, and mark slab 1 hotter.
+        let alive0 = Arc::new(AtomicBool::new(true));
+        {
+            let mut s = c.lock();
+            let id = SrvShadowCache::next_entry_id(&mut s);
+            s.entries.insert(
+                (0x9000_0000, 4096),
+                Entry {
+                    id,
+                    addr: 0x9000_0000,
+                    len: 4096,
+                    slab: s0,
+                    off: 0,
+                    da: 0x1000_0000,
+                    pages: vec![0x9000_0000],
+                    backing: vec![0x1111_0000],
+                    alive: alive0.clone(),
+                },
+            );
+            SrvShadowCache::bind_slot_locked(&mut s, 77, id);
+            s.bytes += 4096;
+        }
+        c.slab_last_serial[s0].store(10, Ordering::Relaxed);
+        c.slab_last_serial[s1].store(50, Ordering::Relaxed);
+
+        // Below 82%: no eviction.
+        pct.store(EVICT_VRAM_PCT - 1, Ordering::Relaxed);
+        assert_eq!(c.reclaim_under_pressure(10), 0);
+        assert!(alive0.load(Acquire));
+
+        // Cross 82% at serial 100, compute_serial 5: slab 0 (coldest) is evicted and retired.
+        c.set_serial(100);
+        c.set_compute_serial(5);
+        pct.store(EVICT_VRAM_PCT, Ordering::Relaxed);
+        assert_eq!(c.reclaim_under_pressure(100), 1);
+        assert!(!alive0.load(Acquire), "evicted slab entries must flip alive=false immediately");
+        assert_eq!(c.take_retry_slots(), vec![77], "bound slots must queue for guest-VA restoration");
+        assert!(c.read().slabs[s0].is_none(), "coldest slab 0 must be taken");
+        assert!(c.read().slabs[s1].is_some(), "hotter slab 1 must remain resident");
+        assert_eq!(c.read().slab_bytes, SLAB_BYTES);
+        assert_eq!(freed.load(Ordering::Relaxed), 0, "must not free before graphics & compute fences pass");
+
+        // Graphics fence passed (100 + 64), compute fence still behind (4 < 5): still held.
+        c.set_compute_done(4);
+        assert_eq!(c.reap_retired_slabs(100 + RETIRE_SERIALS), 0);
+        assert_eq!(freed.load(Ordering::Relaxed), 0);
+
+        // Both fences passed: slab memory is freed cleanly.
+        c.set_compute_done(5);
+        assert_eq!(c.reap_retired_slabs(100 + RETIRE_SERIALS), 1);
+        assert_eq!(freed.load(Ordering::Relaxed), 1);
+
+        // On > 8 GiB GPUs (e.g. 16 GiB RX 6800 at 84% series-x peak), normal 82–89% usage must NOT
+        // evict resident shadow slabs; only >= 90% emergency pressure evicts.
+        let cap16 = 14u64 << 30;
+        assert!(!SrvShadowCache::evict_pressure_due(VramState { room: 0, cap: cap16, used_pct: 84 }));
+        assert!(SrvShadowCache::evict_pressure_due(VramState { room: 0, cap: cap16, used_pct: EMERGENCY_EVICT_VRAM_PCT }));
     }
 }
