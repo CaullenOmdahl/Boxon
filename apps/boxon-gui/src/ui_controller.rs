@@ -1850,22 +1850,29 @@ impl ControllerState {
                         };
                     }
                     "tune.console-profile" => {
-                        let idx = usize::from(
-                            config::normalize_console_profile(&cfg.console_profile) == "series-x",
-                        );
-                        item.index = idx as i32;
-                        item.value_label = SharedString::from(if idx == 1 {
-                            "Series X"
+                        let locked = cfg.locked_profile();
+                        let idx = if locked == Some("whiskey") {
+                            2usize
+                        } else if config::normalize_console_profile(&cfg.console_profile)
+                            == "series-x"
+                        {
+                            1usize
                         } else {
-                            "Series S"
+                            0usize
+                        };
+                        item.index = idx as i32;
+                        item.value_label = SharedString::from(match idx {
+                            2 => "Whiskey — Max FPS (non-1:1)",
+                            1 => "Series X",
+                            _ => "Series S",
                         });
-                        if let Some(locked) = cfg.locked_profile() {
+                        if let Some(locked) = locked {
                             if let Some(summary) = canonical_profile_summary(locked) {
                                 item.consequence = SharedString::from(summary);
                             }
                         } else {
                             item.consequence = SharedString::from(
-                                "Custom tuning active — step to snap to locked Series S or Series X defaults.",
+                                "Custom tuning active — step to snap to Series S, Series X, or Whiskey (Max FPS, non-1:1).",
                             );
                         }
                     }
@@ -3100,11 +3107,17 @@ impl ControllerState {
                 cfg.hdr_peak_nits = PEAK_NITS_VALUES[next];
             }
             "tune.console-profile" => {
-                let target = if cfg.console_profile == "series-x" {
-                    "series-s"
-                } else {
-                    "series-x"
+                const PROFILES: [&str; 3] = ["series-s", "series-x", "whiskey"];
+                let cur = match cfg.locked_profile() {
+                    Some("whiskey") => 2,
+                    Some("series-x") => 1,
+                    Some("series-s") => 0,
+                    _ => usize::from(
+                        config::normalize_console_profile(&cfg.console_profile) == "series-x",
+                    ),
                 };
+                let next = wrap_step(cur, PROFILES.len(), delta);
+                let target = PROFILES[next];
                 cfg.apply_locked_profile(target);
                 cfg.active_preset_id = target.to_owned();
             }
@@ -5272,7 +5285,7 @@ mod tests {
     #[test]
     fn canonical_locked_profile_labels_match_locked_profile_invariant() {
         let builtins = presets::built_in_presets();
-        for id in ["series-s", "series-x"] {
+        for id in ["series-s", "series-x", "whiskey"] {
             let preset = builtins
                 .iter()
                 .find(|p| p.id == id)

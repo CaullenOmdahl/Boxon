@@ -166,6 +166,9 @@ pub const UI_NITS_DEFAULT: u32 = 203;
 /// (1.5x upscale = 0.67 internal).
 pub const LOCKED_RENDER_SCALE: f32 = 0.67;
 
+/// Internal render scale the non-1:1 Whiskey max-FPS profile requires (`960×544` at 1080p, #457).
+pub const WHISKEY_RENDER_SCALE: f32 = 0.50;
+
 /// The locked console profiles and the external output mode each one requires. Single source of
 /// truth for [`locked_profile`], [`canonical_profile_summary`] and
 /// [`GlobalConfig::apply_locked_profile`].
@@ -295,10 +298,14 @@ impl GlobalConfig {
         )
     }
 
-    /// Sets every tuning field a locked console profile fixes (`series-s` / `series-x`), leaving
-    /// host-local paths, GPU choice and launcher preferences alone. Returns `false` (and changes
-    /// nothing) for any other id. The result satisfies [`Self::locked_profile`].
+    /// Sets every tuning field a built-in profile fixes (`series-s`, `series-x`, or `whiskey`),
+    /// leaving host-local paths, GPU choice and launcher preferences alone. Returns `false` (and
+    /// changes nothing) for any other id. The result satisfies [`Self::locked_profile`].
     pub fn apply_locked_profile(&mut self, profile: &str) -> bool {
+        if profile.trim() == "whiskey" {
+            self.apply_whiskey_profile();
+            return true;
+        }
         let Some(&(id, output)) = LOCKED_PROFILES.iter().find(|(id, _)| *id == profile.trim())
         else {
             return false;
@@ -328,6 +335,39 @@ impl GlobalConfig {
         true
     }
 
+    /// Sets all 15 tuning knobs for the non-1:1 `Whiskey` max-FPS profile (#457) atomically,
+    /// leaving host-local paths, GPU choice and launcher preferences alone.
+    ///
+    /// INVARIANT (#457): `Whiskey` uses general-purpose emulated knobs only (`series-s` console
+    /// target, `1920x1080` @ `0.50` internal `960×544`, RT off, half shadows, mip drop 1,
+    /// bilinear blit, immediate uncapped present, dry XDsp bypass, quad-sample fades off, native
+    /// VRS). `series-s` and `series-x` 1:1 console profiles remain untouched.
+    pub fn apply_whiskey_profile(&mut self) {
+        self.console_profile = "series-s".to_owned();
+        self.output_resolution = "1920x1080".to_owned();
+        self.render_scale = WHISKEY_RENDER_SCALE;
+        self.fps_title_native = false;
+        self.fps_limit = 0;
+        self.present_mode = "immediate".to_owned();
+        self.shadow_scale = "half".to_owned();
+        self.mip_drop = 1;
+        self.streaming_budget_mb = 0;
+        self.sharpen = 0.0;
+        self.aniso = "off".to_owned();
+        self.scaling_filter = "blit".to_owned();
+        self.legacy_upscaler = None;
+        self.legacy_present_filter = None;
+        self.rt_enabled = false;
+        self.vrs_mode = "native".to_owned();
+        self.dynamic_profile = "off".to_owned();
+        self.quad_sample_fades = false;
+        self.trigger_haptics = "medium".to_owned();
+        self.controller_lightbar = "dynamic".to_owned();
+        self.xdsp_reverb = false;
+        self.hdr_mode = "auto".to_owned();
+        self.hdr_peak_nits = HDR_PEAK_NITS_DEFAULT;
+    }
+
     /// Rewrites `key_bindings` as plain scancodes, resolving legacy label-based
     /// spellings (`vk:0x57`, `"W"`) through `key_layout` (`auto` = QWERTY
     /// labels, the only layout the old defaults were right for), and normalizes
@@ -342,12 +382,11 @@ impl GlobalConfig {
             .to_overrides();
     }
 
-    /// The locked console profile this configuration represents, or `None` for Custom.
+    /// The built-in profile this configuration represents (`series-s`, `series-x`, or `whiskey`),
+    /// or `None` for Custom.
     ///
-    /// A locked profile is the console's base hardware spec and nothing else: its
-    /// native internal render scale and external output mode, native frame pacing,
-    /// no present sharpening or forced anisotropy, and native mips/shadows. Any
-    /// tuning knob moved from those values means the user is in Custom.
+    /// `series-s` and `series-x` are locked 1:1 console profiles; `whiskey` is the non-1:1
+    /// max-FPS profile (#457). Any tuning knob moved from those values means the user is in Custom.
     pub fn locked_profile(&self) -> Option<&'static str> {
         if normalize_dynamic_profile(&self.dynamic_profile) != "off" {
             return None;
@@ -357,6 +396,7 @@ impl GlobalConfig {
             self.rt_enabled,
             self.render_scale,
             self.fps_title_native,
+            self.fps_limit,
             &self.present_mode,
             &self.shadow_scale,
             self.mip_drop,
@@ -515,7 +555,8 @@ impl EffectiveConfig {
 }
 
 impl EffectiveConfig {
-    /// The locked console profile this configuration represents, or `None` for Custom.
+    /// The built-in profile this configuration represents (`series-s`, `series-x`, or `whiskey`),
+    /// or `None` for Custom.
     pub fn locked_profile(&self) -> Option<&'static str> {
         if normalize_dynamic_profile(&self.dynamic_profile) != "off" {
             return None;
@@ -525,6 +566,7 @@ impl EffectiveConfig {
             self.rt_enabled,
             self.render_scale,
             self.fps_title_native,
+            self.fps_limit,
             &self.present_mode,
             &self.shadow_scale,
             self.mip_drop,
@@ -539,6 +581,12 @@ impl EffectiveConfig {
             self.xdsp_reverb,
             HdrChoice::of(&self.hdr_mode, self.hdr_peak_nits),
         )
+    }
+
+    /// Returns `true` only for the locked 1:1 console profiles (`series-s` / `series-x`),
+    /// excluding the non-1:1 `whiskey` profile (#457).
+    pub fn is_console_locked_profile(&self) -> bool {
+        matches!(self.locked_profile(), Some("series-s" | "series-x"))
     }
 }
 
@@ -773,11 +821,15 @@ pub fn controller_native(trigger_haptics: &str, controller_lightbar: &str) -> bo
         && normalize_controller_lightbar(controller_lightbar) == "dynamic"
 }
 
-/// Human-readable summary of a locked console profile, derived from the same invariants
-/// [`locked_profile`] checks (output mode, [`LOCKED_RENDER_SCALE`], title-native pacing, RT on,
-/// HDR10 auto at [`HDR_PEAK_NITS_DEFAULT`], mailbox present). `None` for anything that is not a
-/// locked profile (`custom`, unknown ids).
+/// Human-readable summary of a built-in profile (`series-s`, `series-x`, or `whiskey`), derived
+/// from the same invariants [`locked_profile`] checks. `None` for anything else (`custom`, unknown).
 pub fn canonical_profile_summary(profile: &str) -> Option<String> {
+    if profile.trim() == "whiskey" {
+        return Some(format!(
+            "Whiskey — Max FPS (non-1:1) · 1920x1080 ({WHISKEY_RENDER_SCALE:.2}× / 960×544 internal) · \
+             RT Off · Half Shadows · Mip Drop 1 · Bilinear Blit · Dry XDsp · Uncapped Immediate"
+        ));
+    }
     let (_, output) = LOCKED_PROFILES
         .iter()
         .find(|(id, _)| *id == profile.trim())?;
@@ -1130,18 +1182,18 @@ pub(crate) fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
-/// Whether these settings are exactly one of the locked console profiles.
+/// Whether these settings are exactly one of the built-in profiles (`series-s`, `series-x`, or
+/// `whiskey`).
 ///
-/// The locked profiles are the console's base hardware spec: native internal
-/// render scale and external output mode, native frame pacing, no present
-/// sharpening or forced anisotropy, and native mips/shadows. Changing any of
-/// those moves the user to Custom.
+/// `series-s` and `series-x` are locked 1:1 console profiles; `whiskey` is the non-1:1 max-FPS
+/// profile (#457). Changing any tuning knob moves the user to Custom (`None`).
 #[allow(clippy::too_many_arguments)]
 pub fn locked_profile(
     console: &str,
     rt_enabled: bool,
     render_scale: f32,
     fps_title_native: bool,
+    fps_limit: u32,
     present_mode: &str,
     shadow_scale: &str,
     mip_drop: u8,
@@ -1170,19 +1222,39 @@ pub fn locked_profile(
         && sharpen <= 0.05
         && aniso.trim().eq_ignore_ascii_case("off")
         && normalize_vrs_mode(vrs_mode) == "native";
-    if !native {
-        return None;
+    if native {
+        // Internal render scale and external display output are separate. The game's
+        // FSR DLL measures Quality as a 1.5x upscale (0.67 internal): 1280x720 ->
+        // 1920x1080 on Series S, 2560x1440 -> 3840x2160 on Series X. The `max`
+        // preset (4K internal) is a benchmark, not the console's native mode.
+        let quality = (render_scale - LOCKED_RENDER_SCALE).abs() <= 0.015;
+        return LOCKED_PROFILES
+            .iter()
+            .find(|(id, output)| *id == console.trim() && *output == output_resolution.trim())
+            .filter(|_| quality)
+            .map(|(id, _)| *id);
     }
-    // Internal render scale and external display output are separate. The game's
-    // FSR DLL measures Quality as a 1.5x upscale (0.67 internal): 1280x720 ->
-    // 1920x1080 on Series S, 2560x1440 -> 3840x2160 on Series X. The `max`
-    // preset (4K internal) is a benchmark, not the console's native mode.
-    let quality = (render_scale - LOCKED_RENDER_SCALE).abs() <= 0.015;
-    LOCKED_PROFILES
-        .iter()
-        .find(|(id, output)| *id == console.trim() && *output == output_resolution.trim())
-        .filter(|_| quality)
-        .map(|(id, _)| *id)
+    // INVARIANT (#457): `whiskey` is the non-1:1 max-FPS profile; mutating any single knob below
+    // transitions cleanly to Custom (`None`).
+    let is_whiskey = console.trim() == "series-s"
+        && output_resolution.trim() == "1920x1080"
+        && (render_scale - WHISKEY_RENDER_SCALE).abs() <= 0.015
+        && !rt_enabled
+        && !fps_title_native
+        && fps_limit == 0
+        && present_mode.trim().eq_ignore_ascii_case("immediate")
+        && shadow_scale.trim().eq_ignore_ascii_case("half")
+        && mip_drop == 1
+        && streaming_budget_mb == 0
+        && sharpen <= 0.05
+        && aniso.trim().eq_ignore_ascii_case("off")
+        && normalize_scaling_filter(scaling_filter) == "blit"
+        && normalize_vrs_mode(vrs_mode) == "native"
+        && !quad_sample_fades
+        && controller_native
+        && !xdsp_reverb
+        && hdr.native();
+    is_whiskey.then_some("whiskey")
 }
 
 /// Atomically writes `<config_dir>/overlay.conf` in the `vkback` overlay format.
@@ -2274,5 +2346,74 @@ mod tests {
         cfg.migrate();
         assert_eq!(cfg.launch_mode, "portwatch_rt_off");
         assert_eq!(cfg.console_profile, "series-x");
+    }
+
+    #[test]
+    fn whiskey_profile_round_trip_overlay_conf_and_custom_transition_457() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = GlobalConfig::default();
+        assert!(cfg.apply_locked_profile("whiskey"));
+        assert_eq!(cfg.locked_profile(), Some("whiskey"));
+        let eff = EffectiveConfig::resolve(&cfg, None);
+        assert_eq!(eff.locked_profile(), Some("whiskey"));
+        assert!(!eff.is_console_locked_profile());
+
+        // TOML round-trip preserves Whiskey recognition.
+        let path = dir.path().join("boxon-gui.toml");
+        save_global_config(&path, &cfg).unwrap();
+        let loaded = load_global_config(&path).unwrap();
+        assert_eq!(loaded.locked_profile(), Some("whiskey"));
+
+        // overlay.conf emits every Whiskey knob accurately.
+        write_overlay_conf(dir.path(), &loaded).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        for expected in [
+            "profile_mode = whiskey\n",
+            "console_profile = series-s\n",
+            "output_resolution = 1920x1080\n",
+            "render_scale = 0.50\n",
+            "fps_limit = uncapped\n",
+            "present_mode = immediate\n",
+            "present_filter = blit\n",
+            "rt_enabled = false\n",
+            "shadow_scale = half\n",
+            "mip_drop = 1\n",
+            "quad_sample_fades = off\n",
+            "vrs_mode = native\n",
+            "dynamic_profile = off\n",
+        ] {
+            assert!(body.contains(expected), "missing `{expected}` in:\n{body}");
+        }
+
+        // Mutating any single Whiskey knob transitions cleanly to Custom (`None`).
+        type Mutator = (&'static str, fn(&mut GlobalConfig));
+        let mutations: &[Mutator] = &[
+            ("console_profile", |c| c.console_profile = "series-x".into()),
+            ("output_resolution", |c| c.output_resolution = "2560x1440".into()),
+            ("render_scale", |c| c.render_scale = 0.67),
+            ("rt_enabled", |c| c.rt_enabled = true),
+            ("shadow_scale", |c| c.shadow_scale = "native".into()),
+            ("mip_drop", |c| c.mip_drop = 0),
+            ("quad_sample_fades", |c| c.quad_sample_fades = true),
+            ("xdsp_reverb", |c| c.xdsp_reverb = true),
+            ("scaling_filter", |c| c.scaling_filter = "scale".into()),
+            ("present_mode", |c| c.present_mode = "mailbox".into()),
+            ("fps_title_native", |c| c.fps_title_native = true),
+            ("fps_limit", |c| c.fps_limit = 60),
+            ("vrs_mode", |c| c.vrs_mode = "off".into()),
+            ("aniso", |c| c.aniso = "4x".into()),
+            ("sharpen", |c| c.sharpen = 0.5),
+            ("streaming_budget_mb", |c| c.streaming_budget_mb = 2048),
+            ("dynamic_profile", |c| c.dynamic_profile = "60".into()),
+        ];
+        for &(label, mutate) in mutations {
+            let mut m = cfg.clone();
+            mutate(&mut m);
+            assert_eq!(
+                m.locked_profile(),
+                None,
+                "mutating {label} on Whiskey must transition to Custom"
+            );
+        }
     }
 }

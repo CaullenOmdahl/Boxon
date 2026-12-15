@@ -54,7 +54,7 @@ Usage: $0 [options]
                        example: tools/bench-scenarios.example.json)
   --data-dir PATH      Override manifest data_dir
   --scenarios LIST     Comma-separated scenario names, or 'all' (default: all)
-  --presets LIST       Comma-separated presets (e.g. bare,series-s,series-x,max)
+  --presets LIST       Comma-separated presets (e.g. bare,whiskey,series-s,series-x,max)
   --output WxH         Output resolution override (1280x720, 1920x1080, 2560x1440, 3840x2160)
   --render-scale F     Render scale override (0.50..1.00)
   --fps-limit N        FPS limit (default: 0 = uncapped)
@@ -249,7 +249,7 @@ if [[ "$NO_BUILD" -eq 0 ]]; then
   "$SCRIPT_DIR/build-boxon-vulkan.sh" "${BUILD_ARGS[@]}"
 fi
 
-# Distinct shader-cache keys the plan needs: ray tracing off for the `bare` preset and for
+# Distinct shader-cache keys the plan needs: ray tracing off for `bare`/`whiskey` and for
 # --rt-off, on otherwise (smoke-gate.sh maps the preset and --rt-off to BOXON_RT the same way).
 # Hardware RT is opt-in (BOXON_HW_RT=1; default 0): warm and bake with the same value smoke-gate.sh runs.
 # shellcheck source=tools/run-env.sh
@@ -259,7 +259,7 @@ HW_RT_KEY="$(boxon_hw_rt_value)"
 declare -A WARM_RT=()
 while IFS='|' read -r S_NAME P_NAME _REST; do
   RT_KEY="1"
-  if [[ "$RT_OFF" -eq 1 || "$P_NAME" == "bare" ]]; then
+  if [[ "$RT_OFF" -eq 1 || "$P_NAME" == "bare" || "$P_NAME" == "whiskey" ]]; then
     RT_KEY="0"
   fi
   WARM_RT["$RT_KEY"]=1

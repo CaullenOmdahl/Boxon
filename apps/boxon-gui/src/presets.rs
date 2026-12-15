@@ -46,7 +46,7 @@ pub const PRESET_FILE_SUFFIX: &str = ".boxon-preset.toml";
 const MAX_PRESET_FILE_BYTES: u64 = 256 * 1024;
 
 /// Ids of the built-in presets; a user preset can never take one.
-const BUILT_IN_IDS: [&str; 2] = ["series-s", "series-x"];
+const BUILT_IN_IDS: [&str; 3] = ["series-s", "series-x", "whiskey"];
 
 /// Returns whether `id` identifies a built-in read-only preset.
 pub fn is_built_in_id(id: &str) -> bool {
@@ -510,19 +510,20 @@ fn to_file_text(preset: &PortablePreset) -> Result<String> {
     ))
 }
 
-/// The built-in presets, `series-s` then `series-x`, each exactly the console's locked profile
-/// (they satisfy `GlobalConfig::locked_profile`).
+/// The built-in presets: `series-s`, `series-x` (locked 1:1 console profiles), and `whiskey`
+/// (non-1:1 max-FPS profile, #457). Each satisfies `GlobalConfig::locked_profile`.
 pub fn built_in_presets() -> Vec<PortablePreset> {
     BUILT_IN_IDS
         .iter()
         .map(|&id| {
             let mut cfg = GlobalConfig::default();
             let locked = cfg.apply_locked_profile(id);
-            debug_assert!(locked, "built-in id {id} is a locked profile");
-            let name = if id == "series-s" {
-                "Series S"
-            } else {
-                "Series X"
+            debug_assert!(locked, "built-in id {id} is a built-in profile");
+            let name = match id {
+                "series-s" => "Series S",
+                "series-x" => "Series X",
+                "whiskey" => "Whiskey — Max FPS (non-1:1)",
+                _ => id,
             };
             let mut p = PortablePreset::from_config(id, name, PresetOrigin::BuiltIn, &cfg);
             p.summary = canonical_profile_summary(id).unwrap_or_else(|| describe(&p));
@@ -954,7 +955,7 @@ mod tests {
         let presets = built_in_presets();
         assert_eq!(
             presets.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
-            ["series-s", "series-x"]
+            ["series-s", "series-x", "whiskey"]
         );
         for p in &presets {
             assert_eq!(p.origin, PresetOrigin::BuiltIn);
@@ -964,12 +965,19 @@ mod tests {
             assert_eq!(cfg.locked_profile(), Some(p.id.as_str()), "{}", p.id);
             assert_eq!(cfg.active_preset_id, p.id);
             assert_eq!(Some(p.summary.clone()), canonical_profile_summary(&p.id));
-            assert!(!p.summary.contains("FPS"), "{}", p.summary);
             assert_eq!(p.hdr_peak_nits, HDR_PEAK_NITS_DEFAULT);
-            assert_eq!(p.scaling_filter, "scale");
+            if p.id == "whiskey" {
+                assert!(p.summary.contains("non-1:1"), "{}", p.summary);
+                assert_eq!(p.scaling_filter, "blit");
+                assert!(!p.rt_enabled);
+            } else {
+                assert!(!p.summary.contains("FPS"), "{}", p.summary);
+                assert_eq!(p.scaling_filter, "scale");
+            }
         }
         assert_eq!(presets[0].output_resolution, "1920x1080");
         assert_eq!(presets[1].output_resolution, "3840x2160");
+        assert_eq!(presets[2].output_resolution, "1920x1080");
     }
 
     #[test]
@@ -1005,7 +1013,7 @@ mod tests {
     #[test]
     fn save_list_and_overwrite_user_presets() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(list_presets(dir.path()).unwrap().len(), 2, "built-ins only");
+        assert_eq!(list_presets(dir.path()).unwrap().len(), 3, "built-ins only");
         let saved = save_user_preset(
             dir.path(),
             "  My 1440p!  ",
@@ -1046,9 +1054,9 @@ mod tests {
         assert_eq!(clash.origin, PresetOrigin::Yours);
 
         let all = list_presets(dir.path()).unwrap();
-        assert_eq!(all.len(), 4);
-        assert_eq!(all[2].id, "my-1440p");
-        assert!((all[2].sharpen - 0.8).abs() < 1e-6);
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[3].id, "my-1440p");
+        assert!((all[3].sharpen - 0.8).abs() < 1e-6);
         assert!(save_user_preset(dir.path(), "   ", &custom_cfg(), PresetOrigin::Yours).is_err());
     }
 
@@ -1069,7 +1077,7 @@ mod tests {
             .into_iter()
             .map(|p| p.id)
             .collect();
-        assert_eq!(ids, ["series-s", "series-x", "good"]);
+        assert_eq!(ids, ["series-s", "series-x", "whiskey", "good"]);
     }
 
     #[test]
@@ -1091,7 +1099,7 @@ mod tests {
                 .join("presets/undo-me.boxon-preset.toml")
                 .exists()
         );
-        assert_eq!(list_presets(dir.path()).unwrap().len(), 2);
+        assert_eq!(list_presets(dir.path()).unwrap().len(), 3);
 
         let back = write_user_preset(dir.path(), &deleted).unwrap();
         assert_eq!(back, saved, "Undo restores the very same preset");
@@ -1215,7 +1223,14 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["series-s", "series-x", "shared", "shared-2", "shared-3"]
+            [
+                "series-s",
+                "series-x",
+                "whiskey",
+                "shared",
+                "shared-2",
+                "shared-3"
+            ]
         );
 
         let mut claims_built_in = preview.clone();
@@ -1260,7 +1275,7 @@ mod tests {
         std::fs::write(&big, "x".repeat(300 * 1024)).unwrap();
         assert!(import_preset_preview(&big, &cur, None, true, true).is_err());
         assert!(
-            list_presets(dir.path()).unwrap().len() == 2,
+            list_presets(dir.path()).unwrap().len() == 3,
             "a failed import saves nothing"
         );
     }

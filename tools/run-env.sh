@@ -41,11 +41,16 @@ boxon_preset_default() {
   return 0
 }
 
-# bare (1080p@0.50, RT off), series-s (1080p@0.67), series-x (4K@0.67), max (4K@1.00).
+# bare (1080p@0.50, RT off), whiskey (non-1:1 max-FPS: 1080p@0.50 / 960x544, RT off, half shadows,
+# mip_drop 1, bilinear blit, immediate uncapped, dry XDsp), series-s (1080p@0.67), series-x (4K@0.67),
+# max (4K@1.00).
 boxon_apply_preset() {
   local console output scale rt_off=0 mip=0 shadow=native streaming=0
+  local profile_mode="" present_mode=mailbox present_filter=scale quad_fades=on xdsp=on
   case "$1" in
     bare)     console=series-s output=1920x1080 scale=0.50 rt_off=1 mip=2 shadow=half streaming=1024 ;;
+    whiskey)  console=series-s output=1920x1080 scale=0.50 rt_off=1 mip=1 shadow=half streaming=0 \
+              profile_mode=whiskey present_mode=immediate present_filter=blit quad_fades=off xdsp=bypass ;;
     series-s) console=series-s output=1920x1080 scale=0.67 ;;
     series-x) console=series-x output=3840x2160 scale=0.67 ;;
     max)      console=series-x output=3840x2160 scale=1.00 ;;
@@ -59,6 +64,11 @@ boxon_apply_preset() {
   boxon_preset_default SHADOW_SCALE "$shadow"
   boxon_preset_default STREAMING_BUDGET "$streaming"
   boxon_preset_default FPS_LIMIT 0
+  boxon_preset_default PROFILE_MODE "$profile_mode"
+  boxon_preset_default PRESENT_MODE "$present_mode"
+  boxon_preset_default PRESENT_FILTER "$present_filter"
+  boxon_preset_default QUAD_SAMPLE_FADES "$quad_fades"
+  boxon_preset_default XDSP_REVERB "$xdsp"
 }
 
 # Sets TITLE_EXE from the launcher's library folder (its largest executable) when it is empty.
@@ -75,7 +85,9 @@ boxon_find_title() {
 
 # Writes the in-game overlay file for this run, keeping the user's for boxon_restore_overlay.
 boxon_write_overlay() {
-  local rt=true
+  local rt=true pm="${PRESENT_MODE:-mailbox}" pf="${PRESENT_FILTER:-scale}" qf="${QUAD_SAMPLE_FADES:-on}"
+  local fps_conf="${FPS_LIMIT}"
+  [[ "$fps_conf" == "0" ]] && fps_conf="uncapped"
   [[ "$RT_OFF" -eq 1 ]] && rt=false
   if [[ -f "$RUNENV_OVERLAY_CONF" ]]; then
     RUNENV_OVERLAY_BAK="$(mktemp)"
@@ -84,7 +96,7 @@ boxon_write_overlay() {
   mkdir -p "$(dirname "$RUNENV_OVERLAY_CONF")"
   cat > "$RUNENV_OVERLAY_CONF" <<CONF
 # Boxon in-game overlay configuration
-present_mode = mailbox
+present_mode = ${pm}
 aniso = off
 mip_lod_bias = 0.00
 sharpen = off
@@ -93,12 +105,18 @@ mini_hud = ${MINI_HUD}
 render_scale = ${RENDER_SCALE}
 output_resolution = ${OUTPUT_RES}
 console_profile = ${CONSOLE_PROFILE}
-fps_limit = ${FPS_LIMIT}
+fps_limit = ${fps_conf}
 mip_drop = ${MIP_DROP}
 streaming_budget_mb = ${STREAMING_BUDGET}
 shadow_scale = ${SHADOW_SCALE}
 rt_enabled = ${rt}
+present_filter = ${pf}
+quad_sample_fades = ${qf}
+vrs_mode = native
 CONF
+  if [[ -n "${PROFILE_MODE:-}" ]]; then
+    printf 'profile_mode = %s\n' "$PROFILE_MODE" >> "$RUNENV_OVERLAY_CONF"
+  fi
 }
 
 boxon_restore_overlay() {
@@ -134,8 +152,21 @@ boxon_export_env() {
   export BOXON_CONSOLE="$CONSOLE_PROFILE"
   export BOXON_FPS_LIMIT="$FPS_LIMIT"
   export BOXON_RENDER_SCALE="$RENDER_SCALE"
-  export VKB_PRESENT_MODE="mailbox"
+  export VKB_PRESENT_MODE="${PRESENT_MODE:-mailbox}"
   export BOXON_OUTPUT="$OUTPUT_RES"
+  export VKB_QUAD_SAMPLE_FADES="${QUAD_SAMPLE_FADES:-on}"
+  export BOXON_XDSP="${XDSP_REVERB:-on}"
+  export VKB_VRS_MODE="native"
+  if [[ "${PRESENT_FILTER:-scale}" == "blit" ]]; then
+    export VKB_UPSCALER="bilinear"
+  else
+    unset VKB_UPSCALER
+  fi
+  if [[ -n "${PROFILE_MODE:-}" ]]; then
+    export BOXON_PROFILE_MODE="$PROFILE_MODE"
+  else
+    unset BOXON_PROFILE_MODE
+  fi
   if [[ "$FPS_LIMIT" == "0" ]]; then
     export BOXON_FRAME_INTERVAL_MS="0"
   else
