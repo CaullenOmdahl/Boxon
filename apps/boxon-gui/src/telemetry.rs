@@ -1,7 +1,8 @@
-//! Opt-in sanitized telemetry and crash/session report builder for `boxon-gui` (#318, #339).
+//! Opt-in sanitized telemetry and crash/session report builder for `boxon-gui` (#318, #339, #516).
 //!
 //! Collects hardware capabilities, update channel (`"stable"` | `"beta"`), session configuration,
-//! parsed `vk.log` / frame-time metrics, and redacted tail logs strictly after the user reviews
+//! parsed `vk.log` (diagnostic mode) or `session_log` fallback (normal mode when `VKB_LIVE_LOG`
+//! is unset) / frame-time metrics, and redacted tail logs strictly after the user reviews
 //! and submits (or exports) a report.
 //! Crash/non-zero exit or GPU fault detection ([`should_auto_prompt`]) flags `auto_prompt = true`
 //! so the UI opens the preview dialog automatically, while background uploads never happen without
@@ -251,6 +252,7 @@ pub fn should_auto_prompt(
     vk_log_tail.contains("VK_ERROR_DEVICE_LOST")
         || vk_log_tail.contains("GPU fault")
         || vk_log_tail.contains("Unhandled exception")
+        || vk_log_tail.contains("unhandled exception")
 }
 
 /// Encodes arbitrary bytes into standard RFC 4648 base64 (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`).
@@ -311,6 +313,24 @@ pub fn capture_session_report_pure(
     user_stopped: bool,
     title: CaptureTitle<'_>,
 ) -> Option<SessionReportReadyEvent> {
+    capture_session_report_in(
+        snap,
+        data_dir,
+        &live_log_dir(),
+        update_channel,
+        user_stopped,
+        title,
+    )
+}
+
+pub(crate) fn capture_session_report_in(
+    snap: &CaptureSnapshot,
+    data_dir: &Path,
+    log_dir: &Path,
+    update_channel: &str,
+    user_stopped: bool,
+    title: CaptureTitle<'_>,
+) -> Option<SessionReportReadyEvent> {
     let (exit_failed, exit_code, base_reason) = match &snap.launch_status {
         LaunchStatus::Failed(msg) => (true, None, msg.clone()),
         LaunchStatus::Exited(code) if *code != 0 => {
@@ -321,11 +341,26 @@ pub fn capture_session_report_pure(
         _ => return None,
     };
 
-    let vk_tail = read_tail_text(&live_log_dir().join("vk.log"), MAX_VK_LOG_BYTES).unwrap_or_default();
-    let auto_prompt = should_auto_prompt(exit_failed, exit_code, user_stopped, &vk_tail);
+    // INVARIANT (#516): `runner.rs` only sets `VKB_LIVE_LOG` (`vk.log`) when
+    // `diagnostic_log || launch_mode == "diag"`. In normal mode, ignore any stale `vk.log` on
+    // disk and scan `snap.session_logs` (where `libvkback_unix.so` writes stderr summaries).
+    let eff = EffectiveConfig::resolve(&snap.cfg, None);
+    let vk_log_expected = eff.diagnostic_log || eff.launch_mode.eq_ignore_ascii_case("diag");
+    let vk_tail = if vk_log_expected {
+        read_tail_text(&log_dir.join("vk.log"), MAX_VK_LOG_BYTES)
+    } else {
+        None
+    };
+    let session_tail = (!snap.session_logs.is_empty()).then(|| snap.session_logs.join("\n"));
+    let scan_tail = vk_tail.as_deref().or(session_tail.as_deref()).unwrap_or("");
+    let auto_prompt = should_auto_prompt(exit_failed, exit_code, user_stopped, scan_tail);
     let kind = if auto_prompt { "crash" } else { "session" };
     let reason = if auto_prompt && !exit_failed && exit_code == Some(0) {
-        "GPU fault or unhandled exception detected in vk.log.".to_owned()
+        if vk_tail.is_some() {
+            "GPU fault or unhandled exception detected in vk.log.".to_owned()
+        } else {
+            "GPU fault or unhandled exception detected in session log.".to_owned()
+        }
     } else {
         base_reason
     };
@@ -343,8 +378,9 @@ pub fn capture_session_report_pure(
         extras.push(p.display().to_string());
     }
 
-    let report = build_report_from_snapshot(
+    let report = build_report_from_snapshot_in(
         snap,
+        log_dir,
         update_channel,
         kind,
         &reason,
@@ -779,10 +815,21 @@ pub(crate) fn build_report_from_snapshot_in(
 ) -> TelemetryReport {
     let home = active_user_home();
     let user = active_user_name();
-    let vk_raw = read_tail_text(&log_dir.join("vk.log"), MAX_VK_LOG_BYTES);
+    let eff = EffectiveConfig::resolve(&snap.cfg, None);
+    let vk_log_expected = eff.diagnostic_log || eff.launch_mode.eq_ignore_ascii_case("diag");
+    // INVARIANT (#516): Only read `vk.log` when `VKB_LIVE_LOG` was enabled for this session
+    // (`diagnostic_log || launch_mode == "diag"`). When `vk.log` is absent or not expected,
+    // fall back to `snap.session_logs` so normal-mode reports still populate `metrics` without
+    // cross-contaminating from a stale `vk.log` left by an earlier diagnostic run.
+    let vk_raw = if vk_log_expected {
+        read_tail_text(&log_dir.join("vk.log"), MAX_VK_LOG_BYTES)
+    } else {
+        None
+    };
     let csv_raw = read_tail_text(&log_dir.join("portwatch-frametimes.csv"), MAX_VK_LOG_BYTES);
-    let mut metrics = vk_raw
-        .as_deref()
+    let session_joined = (!snap.session_logs.is_empty()).then(|| snap.session_logs.join("\n"));
+    let metrics_src = vk_raw.as_deref().or(session_joined.as_deref());
+    let mut metrics = metrics_src
         .map(|v| parse_vk_log_metrics(v, csv_raw.as_deref()))
         .unwrap_or_default();
     if let Some(err) = metrics.last_error.as_mut() {
@@ -800,17 +847,16 @@ pub(crate) fn build_report_from_snapshot_in(
         None
     };
 
-    let session_log = if include_session_log && !snap.session_logs.is_empty() {
-        let joined = snap.session_logs.join("\n");
-        Some(truncate_tail_bytes(
-            &sanitize_telemetry_text(&joined, home.as_deref(), user.as_deref(), extras),
-            MAX_SESSION_LOG_BYTES,
-        ))
+    let session_log = if include_session_log {
+        session_joined.as_deref().map(|joined| {
+            truncate_tail_bytes(
+                &sanitize_telemetry_text(joined, home.as_deref(), user.as_deref(), extras),
+                MAX_SESSION_LOG_BYTES,
+            )
+        })
     } else {
         None
     };
-
-    let eff = EffectiveConfig::resolve(&snap.cfg, None);
     let active_gpu = selected_or_primary_gpu(&snap.hw);
     let gpu_name = active_gpu
         .map(|g| g.name.clone())
@@ -1240,13 +1286,16 @@ fn redact_non_boxon_exes(text: &str) -> String {
     out
 }
 
-/// Extracts session GPU, memory, and FPS/fault metrics from `vk.log` and optional frame CSV.
+/// Extracts session GPU, memory, and FPS/fault metrics from `vk.log` (or `session_log`
+/// fallback when `VKB_LIVE_LOG` is unset, #516) and optional frame CSV.
 pub fn parse_vk_log_metrics(vk_log: &str, frametimes_csv: Option<&str>) -> SessionMetrics {
     let mut m = SessionMetrics::default();
     let mut last_fps: Option<f64> = None;
+    let mut fps_samples: Vec<f64> = Vec::new();
 
     for line in vk_log.lines() {
-        if let Some(rest) = line.strip_prefix("vkback live: renderer up on ") {
+        if let Some(idx) = line.find("vkback live: renderer up on ") {
+            let rest = &line[idx + "vkback live: renderer up on ".len()..];
             let clean = rest
                 .split(" (events from")
                 .next()
@@ -1263,12 +1312,17 @@ pub fn parse_vk_log_metrics(vk_log: &str, frametimes_csv: Option<&str>) -> Sessi
                 }
             }
         }
-        if line.starts_with("vkback live: ") && line.contains(" fps,") {
-            let after = line.trim_start_matches("vkback live: ");
+        if let Some(idx) = line.find("vkback live: ")
+            && line[idx..].contains(" fps,")
+        {
+            let after = &line[idx + "vkback live: ".len()..];
             if let Some(fps_str) = after.split(" fps,").next()
                 && let Ok(fps) = fps_str.trim().parse::<f64>()
+                && fps.is_finite()
+                && fps > 0.0
             {
                 last_fps = Some(fps);
+                fps_samples.push(fps);
             }
             if let Some(d) = extract_u64_after(line, "dropped ") {
                 m.dropped_lists = Some(d);
@@ -1278,6 +1332,18 @@ pub fn parse_vk_log_metrics(vk_log: &str, frametimes_csv: Option<&str>) -> Sessi
             }
             if let Some(p) = extract_u64_after(line, "presents ") {
                 m.frames = Some(p);
+            }
+        } else if let Some(idx) = line.find("boxon_gpu::host:")
+            && line[idx..].contains(" fps,")
+        {
+            let after = &line[idx + "boxon_gpu::host:".len()..];
+            if let Some(fps_str) = after.split(" fps,").next()
+                && let Ok(fps) = fps_str.trim().parse::<f64>()
+                && fps.is_finite()
+                && fps > 0.0
+            {
+                last_fps = Some(fps);
+                fps_samples.push(fps);
             }
         }
         if line.contains("faults=")
@@ -1352,6 +1418,10 @@ pub fn parse_vk_log_metrics(vk_log: &str, frametimes_csv: Option<&str>) -> Sessi
             m.fps_p99 = Some((1000.0 / p99_ms * 10.0).round() / 10.0);
             m.fps_1pct_low = Some((1000.0 / tail_mean_ms * 10.0).round() / 10.0);
         }
+    }
+    if m.fps_mean.is_none() && !fps_samples.is_empty() {
+        let mean = fps_samples.iter().sum::<f64>() / fps_samples.len() as f64;
+        m.fps_mean = Some((mean * 10.0).round() / 10.0);
     }
     if m.fps_p50.is_none() {
         m.fps_p50 = last_fps;
@@ -2442,5 +2512,151 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
         )
         .unwrap();
         assert_eq!(overridden.kind, "perf");
+    }
+
+    #[test]
+    fn normal_mode_extracts_metrics_from_session_log_and_ignores_stale_vk_log_516() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_dir = tmp.path().join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        // Stale vk.log from a previous diagnostic run must NOT contaminate normal-mode metrics.
+        std::fs::write(
+            log_dir.join("vk.log"),
+            "memory: VRAM 9999/16000 MB, GTT 1111/32000 MB (use/budget)\n\
+             vkback live: 60.0 fps, 16.7 ms/frame median | lists run 500 dropped 9 | presents 600 shown 600 | targets unresolved 0\n\
+             faults=7\n",
+        )
+        .unwrap();
+
+        let snap = CaptureSnapshot {
+            cfg: GlobalConfig {
+                diagnostic_log: false,
+                launch_mode: "normal".to_owned(),
+                ..GlobalConfig::default()
+            },
+            library: DiscoveryReport::default(),
+            hw: HardwareReport {
+                gpus: Vec::new(),
+                selected_gpu: None,
+                checks: Vec::new(),
+                hdr10: None,
+            },
+            launch_status: LaunchStatus::Exited(0),
+            session_logs: vec![
+                "vkback live: renderer up on AMD Radeon RX 6600 (RADV NAVI23) (events from the title follow)".to_owned(),
+                "memory: VRAM 5247/6334 MB, GTT 8024/15749 MB (use/budget)".to_owned(),
+                "2026-12-15T16:58:10.000Z  INFO boxon_gpu::host: 14.9 fps, 67.1 ms/frame (1.2 preparing; 65.0 on the GPU), 400 draws/frame".to_owned(),
+                "2026-12-15T16:58:20.000Z  INFO boxon_gpu::host: 15.3 fps, 65.4 ms/frame (1.1 preparing; 64.0 on the GPU), 410 draws/frame".to_owned(),
+                "vkback live: 15.1 fps, 66.3 ms/frame median | lists run 120 dropped 2 | presents 240 shown 240 | targets unresolved 0 | faults=0".to_owned(),
+            ],
+            connected_controllers: Vec::new(),
+        };
+
+        let report = build_report_from_snapshot_in(
+            &snap,
+            &log_dir,
+            "stable",
+            "session",
+            "",
+            "",
+            true,
+            true,
+            false,
+            &[],
+        );
+        assert!(report.logs.vk_log.is_none(), "stale vk.log must not attach in normal mode");
+        assert!(report.logs.session_log.is_some());
+        assert_eq!(report.metrics.renderer.as_deref(), Some("AMD Radeon RX 6600 (RADV NAVI23)"));
+        assert_eq!(report.metrics.vram_used_mb, Some(5247));
+        assert_eq!(report.metrics.vram_budget_mb, Some(6334));
+        assert_eq!(report.metrics.gtt_used_mb, Some(8024));
+        assert_eq!(report.metrics.fps_mean, Some(15.1));
+        assert_eq!(report.metrics.fps_p50, Some(15.1));
+        assert_eq!(report.metrics.faults, Some(0));
+        assert_eq!(report.metrics.dropped_lists, Some(2));
+
+        // Diagnostic mode still prefers vk.log when diagnostic_log=true.
+        let mut diag_snap = snap;
+        diag_snap.cfg.diagnostic_log = true;
+        let diag_report = build_report_from_snapshot_in(
+            &diag_snap,
+            &log_dir,
+            "stable",
+            "session",
+            "",
+            "",
+            true,
+            true,
+            false,
+            &[],
+        );
+        assert!(diag_report.logs.vk_log.is_some());
+        assert_eq!(diag_report.metrics.vram_used_mb, Some(9999));
+        assert_eq!(diag_report.metrics.faults, Some(7));
+        assert_eq!(diag_report.metrics.dropped_lists, Some(9));
+    }
+
+    #[test]
+    fn normal_mode_auto_prompts_on_session_log_faults_and_ignores_stale_vk_log_516() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let log_dir = tmp.path().join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(log_dir.join("vk.log"), "fatal: VK_ERROR_DEVICE_LOST\n").unwrap();
+
+        let clean_snap = CaptureSnapshot {
+            cfg: GlobalConfig {
+                diagnostic_log: false,
+                launch_mode: "normal".to_owned(),
+                ..GlobalConfig::default()
+            },
+            library: DiscoveryReport::default(),
+            hw: HardwareReport {
+                gpus: Vec::new(),
+                selected_gpu: None,
+                checks: Vec::new(),
+                hdr10: None,
+            },
+            launch_status: LaunchStatus::Exited(0),
+            session_logs: vec!["2026-12-15T16:58:20.000Z  INFO boxon_gpu::host: 30.0 fps, 33.3 ms/frame".to_owned()],
+            connected_controllers: Vec::new(),
+        };
+        let clean_ev = capture_session_report_in(
+            &clean_snap,
+            &data_dir,
+            &log_dir,
+            "stable",
+            false,
+            CaptureTitle {
+                name: None,
+                root: None,
+                exe: None,
+            },
+        )
+        .unwrap();
+        assert!(!clean_ev.auto_prompt, "stale vk.log must not trigger auto-prompt in normal mode");
+        assert_eq!(clean_ev.kind, "session");
+
+        // GPU fault / unhandled exception in session_log triggers auto-prompt even with vk.log absent.
+        std::fs::remove_file(log_dir.join("vk.log")).unwrap();
+        let mut fault_snap = clean_snap;
+        fault_snap
+            .session_logs
+            .push("vkback: GPU fault detected on graphics queue".to_owned());
+        let fault_ev = capture_session_report_in(
+            &fault_snap,
+            &data_dir,
+            &log_dir,
+            "stable",
+            false,
+            CaptureTitle {
+                name: None,
+                root: None,
+                exe: None,
+            },
+        )
+        .unwrap();
+        assert!(fault_ev.auto_prompt);
+        assert_eq!(fault_ev.kind, "crash");
     }
 }
