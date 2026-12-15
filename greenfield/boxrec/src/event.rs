@@ -135,6 +135,8 @@ entries! {
     FenceSignal = 311, UnregisterPagePool = 312,
     ViewEntry = 313, ViewShape = 314, ViewForget = 315, PipelineBuilder = 316,
     RtasBuild = 317, RtasCopy = 318,
+    // INVARIANT (#484): Append-only non-list entry `319` under `BOXREC03`, lockstep with `boxon-gpu-vk/src/record.rs`.
+    SetName = 319,
 }
 
 impl Entry {
@@ -398,5 +400,38 @@ mod tests {
             format_of(b"BOXREC02").is_err(),
             "the new name never carried version 02"
         );
+    }
+
+    #[test]
+    fn set_name_entry_is_known_484() {
+        assert_eq!(Entry::from_u16(319), Some(Entry::SetName));
+        assert!(Entry::ALL.contains(&Entry::SetName));
+        let utf16: Vec<u8> = "ShadowMap"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(Entry::SetName as u16).to_le_bytes());
+        payload.extend_from_slice(&0x1234_5678u64.to_le_bytes());
+        payload.extend_from_slice(&(utf16.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&utf16);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(MAGIC);
+        raw.push(CALL);
+        raw.extend_from_slice(&7u64.to_le_bytes());
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&payload);
+        let tmp = Tmp::with("setname", &raw);
+        let mut r = Reader::open(&tmp.0).unwrap();
+        let ev = r.next().unwrap().unwrap();
+        assert_eq!(ev.seq, 7);
+        match ev.parse() {
+            Parsed::Call { entry, this, args } => {
+                assert_eq!(entry, Entry::SetName as u16);
+                assert_eq!(this, 0x1234_5678);
+                assert_eq!(args.len(), 4 + utf16.len());
+            }
+            other => panic!("expected Call, got {other:?}"),
+        }
     }
 }

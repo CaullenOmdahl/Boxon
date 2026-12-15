@@ -22,6 +22,8 @@
 #![cfg_attr(not(feature = "vklive"), allow(dead_code))]
 
 pub mod bvh_hook;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod census;
 pub mod console;
 pub mod descriptor;
 pub mod device;

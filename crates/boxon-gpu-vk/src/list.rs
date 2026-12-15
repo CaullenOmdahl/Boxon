@@ -494,8 +494,11 @@ pub(crate) extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u
     changed(this);
 }
 
-/// `DriverHintX(feature, value)`: no hints for the host.
-extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
+/// `DriverHintX(feature, value)`: no hints for the host (censused in diagnostics builds, `#484`).
+extern "system" fn driver_hint(_: This, feature: u64, value: u64) -> u64 {
+    #[cfg(feature = "diagnostics")]
+    crate::census::driver_hint(feature, value);
+    let _ = (feature, value);
     0
 }
 
@@ -571,9 +574,25 @@ pub(crate) extern "system" fn reset_x(this: This, allocator: This, pipeline: Thi
     reset(this, allocator, pipeline)
 }
 
-/// Draw state that decides no slot read (root signatures: the pipeline's translation says what
-/// a draw reads; depth order and shading rate hints): any arguments, nothing returned.
+/// Draw state that decides no slot read: any arguments, nothing returned.
+#[cfg_attr(windows, allow(dead_code))]
 extern "system" fn ignored_state(_: This) {}
+
+/// Root signature binds (slots 33/34, `0x108`/`0x110`): the pipeline's translation already says
+/// what a draw reads; censused in diagnostics builds (`#484`).
+extern "system" fn ignored_root_signature(_: This, root: This) {
+    #[cfg(feature = "diagnostics")]
+    crate::census::root_signature(!root.is_null());
+    let _ = root;
+}
+
+/// Pixel-shader depth-order hint (old slot 73 `0x248`, newer slot 75 `0x258`): censused in
+/// diagnostics builds (`#484`).
+extern "system" fn pixel_depth_order(_: This, value: u64) {
+    #[cfg(feature = "diagnostics")]
+    crate::census::pixel_depth_order(value);
+    let _ = value;
+}
 
 /// `RSSetShadingRate(rate, combiners)` (slot 124 / `0x3e0`, newer `0x3f0`). Validates the D3D12
 /// rate enum (`0x0, 0x1, 0x4, 0x5, 0x6, 0x9, 0xA`) and safely ignores null combiner pointers.
@@ -1087,11 +1106,14 @@ pub(crate) extern "system" fn wait_value64(this: This, address: u64, comparison:
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and global barriers with
 /// layouts instead of states (recorded with their groups; vkback orders the work).
-pub(crate) extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+pub(crate) extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(feature = "diagnostics")]
+    crate::census::barrier_groups(count, groups);
     #[cfg(all(windows, feature = "vklive"))]
     if crate::record::taking() {
-        crate::record::barrier_groups(this as *const (), count, _groups);
+        crate::record::barrier_groups(this as *const (), count, groups);
     }
+    let _ = groups;
     if count > 0 {
         changed(this);
     }
@@ -1139,8 +1161,8 @@ const METHODS: [(usize, *const ()); 54] = [
     (25, set_pipeline as *const ()),              // 0xc8
     (26, barrier as *const ()),                   // 0xd0
     (32, state::heaps as *const ()),              // 0x100
-    (33, ignored_state as *const ()),             // 0x108 compute root signature
-    (34, ignored_state as *const ()),             // 0x110 graphics root signature
+    (33, ignored_root_signature as *const ()),    // 0x108 compute root signature
+    (34, ignored_root_signature as *const ()),    // 0x110 graphics root signature
     (35, state::compute_table as *const ()),      // 0x118
     (36, state::graphics_table as *const ()),     // 0x120
     (37, state::compute_constant as *const ()),   // 0x128
@@ -1167,7 +1189,7 @@ const METHODS: [(usize, *const ()); 54] = [
     (70, write64 as *const ()),                   // 0x230
     (71, wait_value as *const ()),                // 0x238, 32 bits
     (72, wait_value64 as *const ()),              // 0x240, 64 bits
-    (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
+    (73, pixel_depth_order as *const ()),         // 0x248 pixel shader depth order (newer 0x258)
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
     (124, shading_rate as *const ()),             // 0x3e0 shading rate
@@ -1248,6 +1270,22 @@ mod tests {
     #[test]
     fn diagnostics_wires_the_shading_rate_image_slot() {
         assert!(!list_table(true)[newer_slot(125)].is_null());
+    }
+
+    #[test]
+    fn list_table_wires_depth_order_and_root_sig_slots_484() {
+        let old = list_table(false);
+        let newer = list_table(true);
+        assert_eq!(old[33], ignored_root_signature as *const ());
+        assert_eq!(old[34], ignored_root_signature as *const ());
+        assert_eq!(newer[33], ignored_root_signature as *const ());
+        assert_eq!(newer[34], ignored_root_signature as *const ());
+        assert_eq!(old[73], pixel_depth_order as *const ());
+        assert_eq!(newer[newer_slot(73)], pixel_depth_order as *const ());
+        assert_eq!(newer_slot(73), 75);
+        assert_eq!(old[99], driver_hint as *const ());
+        assert_eq!(newer[newer_slot(99)], driver_hint as *const ());
+        assert_eq!(newer_slot(99), 101);
     }
 
     #[test]

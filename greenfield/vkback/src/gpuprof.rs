@@ -263,6 +263,35 @@ fn span_pairs(marks: &[(u32, &'static str, u64)]) -> Vec<(usize, usize)> {
     pairs
 }
 
+/// Formats a single render-pass target description (`#484`), preserving the exact unnamed format
+/// string when no `SetName` label is present.
+fn format_target_desc(fmt: &str, name: Option<&str>) -> String {
+    match name.filter(|s| !s.is_empty()) {
+        Some(label) => format!("{fmt}({label})"),
+        None => fmt.to_owned(),
+    }
+}
+
+/// Optional suffix appended to human-readable `gpuprof pipeline`/`gpuprof list` lines (`#484`).
+/// Returns an empty string when unnamed so unnamed `gpuprof` output stays byte-identical.
+fn format_name_suffix(name: Option<&str>) -> String {
+    match name.filter(|s| !s.is_empty()) {
+        Some(label) => format!(" [{label}]"),
+        None => String::new(),
+    }
+}
+
+/// Formats an additive `gpuprof pipename <pipe> <label>` line in `GpuProfMode::Op` (`#484`),
+/// escaping line breaks so `frames.py`/`attr.py` parsers remain unaffected.
+fn format_pipename_line(pipe: u64, name: Option<&str>) -> Option<String> {
+    let label = name.filter(|s| !s.is_empty())?;
+    let escaped: String = label
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    Some(format!("gpuprof pipename {pipe:#x} {escaped}"))
+}
+
 impl VulkanBackend {
     /// A render pass began: the op mark just made (the draw's) gets a new pass number, described
     /// by its targets (format and size).
@@ -272,7 +301,10 @@ impl VulkanBackend {
         }
         let p = &mut self.prof_tags;
         p.pass += 1;
-        let d = |t: &frame::backend::TargetRef| self.res.images.get(&t.resource).map_or("?".to_string(), |i| format!("{:?}", i.fmt));
+        let d = |t: &frame::backend::TargetRef| {
+            let fmt = self.res.images.get(&t.resource).map_or("?".to_string(), |i| format!("{:?}", i.fmt));
+            format_target_desc(&fmt, self.object_names.get(&t.resource).map(|s| s.as_ref()))
+        };
         let cols: Vec<String> = self.rec.targets.iter().map(d).collect();
         let dep = self.rec.depth_target.as_ref().map(d);
         p.passes.insert(p.pass, format!("render {}x{} color {cols:?} depth {dep:?}", ext.width, ext.height));
@@ -567,7 +599,8 @@ impl VulkanBackend {
         v.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
         for ((p, k), (us, c, max)) in v.into_iter().take(25) {
             let sh: Vec<String> = self.pipes.pipelines.get(&p).map(|i| i.shaders.iter().map(|(st, x)| format!("{st} {}", self.cfg.shaders.get(*x as usize).map_or("?", |s| s.1.as_str()))).collect()).unwrap_or_default();
-            out.push(format!("gpuprof pipeline {p:#x} {k}: {:.2} ms in {c} spans (longest {:.0} us) {sh:?}", us / 1e3, max));
+            let suffix = format_name_suffix(self.object_names.get(&p).map(|s| s.as_ref()));
+            out.push(format!("gpuprof pipeline {p:#x} {k}: {:.2} ms in {c} spans (longest {:.0} us) {sh:?}{suffix}", us / 1e3, max));
         }
         // Per pass (render pass instance, or a run of one op kind): list, ops, its top pipelines with
         // their shader hashes (first 8 hex digits), in GPU time order.
@@ -609,6 +642,9 @@ impl VulkanBackend {
                 if seen.insert(pipe, ()).is_none() {
                     let sh: Vec<String> = self.pipes.pipelines.get(&pipe).map(|p| p.shaders.iter().map(|(st, x)| format!("{st}:{}", self.cfg.shaders.get(*x as usize).map_or("?", |s| s.1.as_str()))).collect()).unwrap_or_default();
                     out.push(format!("gpuprof pipe {pipe:#x} {}", sh.join(" ")));
+                    if let Some(line) = format_pipename_line(pipe, self.object_names.get(&pipe).map(|s| s.as_ref())) {
+                        out.push(line);
+                    }
                 }
             }
         }
@@ -616,7 +652,8 @@ impl VulkanBackend {
         v.sort_by_key(|a| a.0);
         for (list, (us, ops)) in v {
             let title = self.prof_tags.lists.get(list.wrapping_sub(1) as usize).copied().unwrap_or(0);
-            out.push(format!("gpuprof list {list} ({title:#x}): {:.2} ms in {ops} ops", us / 1e3));
+            let suffix = format_name_suffix(self.object_names.get(&title).map(|s| s.as_ref()));
+            out.push(format!("gpuprof list {list} ({title:#x}): {:.2} ms in {ops} ops{suffix}", us / 1e3));
         }
         // The indirect ops' arguments as the clamp left them (scratch slots, read after the frame):
         // per pipeline, the ops, the sum and largest of groups (dispatches) or vertices x instances (draws).
@@ -855,5 +892,24 @@ mod tests {
     #[test]
     fn dev_debug_labels_off_by_default() {
         assert!(!crate::envc!("VKB_DEBUG_LABELS").is_ok_and(|v| v == "1"));
+    }
+
+    #[test]
+    fn gpuprof_name_enrichment_preserves_unnamed_output_484() {
+        assert_eq!(format_target_desc("R16G16B16A16_SFLOAT", None), "R16G16B16A16_SFLOAT");
+        assert_eq!(format_target_desc("R16G16B16A16_SFLOAT", Some("")), "R16G16B16A16_SFLOAT");
+        assert_eq!(
+            format_target_desc("R16G16B16A16_SFLOAT", Some("SceneColor")),
+            "R16G16B16A16_SFLOAT(SceneColor)"
+        );
+        assert_eq!(format_name_suffix(None), "");
+        assert_eq!(format_name_suffix(Some("")), "");
+        assert_eq!(format_name_suffix(Some("ShadowPass")), " [ShadowPass]");
+        assert_eq!(format_pipename_line(0x1234, None), None);
+        assert_eq!(format_pipename_line(0x1234, Some("")), None);
+        assert_eq!(
+            format_pipename_line(0x1234, Some("GBuffer\nPass\r")),
+            Some("gpuprof pipename 0x1234 GBuffer Pass ".to_string())
+        );
     }
 }

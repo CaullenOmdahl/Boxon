@@ -26,6 +26,16 @@ impl VulkanBackend {
     /// created in `UNORDERED_ACCESS` (`initial_uav == true` under `VKB_OPT_LAYOUT=3`) in
     /// `VK_IMAGE_LAYOUT_GENERAL` on setup ahead of their first UAV write/exit barrier (`#313`).
     pub(crate) fn make_image_with_init(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>, initial_uav: bool) -> Result<Img, String> {
+        let img = self.make_image_with_init_inner(desc, id, key, initial_uav)?;
+        if self.d.has_debug_labels()
+            && let Some(name) = self.object_names.get(&id)
+        {
+            self.d.set_object_name(vk::Handle::as_raw(img.image), vk::ObjectType::IMAGE, name);
+        }
+        Ok(img)
+    }
+
+    fn make_image_with_init_inner(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>, initial_uav: bool) -> Result<Img, String> {
         // Past the VRAM line, a texture filled from title memory goes to GTT (`texture_place`, srclife.rs); taken here
         // so no other image takes it.
         let gtt_wanted = std::mem::take(&mut self.res.life.next_in_gtt);

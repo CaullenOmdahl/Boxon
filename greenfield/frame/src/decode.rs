@@ -155,6 +155,19 @@ pub enum Call<'a> {
     },
     /// Live (`bvh_hook`): guest ray-tracing acceleration structure copy call.
     RtasCopy { cmd_list: u64, dst_va: u64, src_va: u64, mode: u32 },
+    /// `ID3D12Object::SetName(name)`: raw UTF-16LE bytes (NUL excluded); `None` or empty clears (#484).
+    SetName { utf16: Option<&'a [u8]> },
+}
+
+/// Decodes an optional little-endian UTF-16 byte slice from [`Call::SetName`] into a lossy Rust
+/// string, returning `None` for `None` or empty input. Safely ignores any trailing odd byte.
+pub fn decode_utf16le(bytes: Option<&[u8]>) -> Option<String> {
+    let b = bytes.filter(|s| s.len() >= 2)?;
+    let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    if units.is_empty() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&units))
 }
 
 /// A decoded object creation's arguments.
@@ -460,6 +473,7 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
             let mode = a.u32();
             Call::RtasCopy { cmd_list, dst_va, src_va, mode }
         }
+        SetName => Call::SetName { utf16: a.bytes() },
         other => return Err(DecodeError::WrongKind(other)),
     };
     if a.over {
@@ -747,5 +761,37 @@ mod present_tests {
         assert_eq!(pp.planes[1].src_rects.as_ref().unwrap()[0], src);
         assert_eq!(pp.planes[0].dst_rects.as_ref().unwrap()[0].map(f32::from_bits), [0.25, 0.0, 0.75, 1.0]);
         assert_eq!(pp.planes[1].flags, 2, "the alpha-mode word round-trips");
+    }
+
+    #[test]
+    fn decode_set_name_utf16le_and_clear_484() {
+        // Valid UTF-16LE with ASCII + non-BMP surrogate pair.
+        let utf16: Vec<u8> = "Pass\u{1F600}"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut args = Vec::new();
+        put_bytes(&mut args, &utf16);
+        let rec = decode_call(Entry::SetName as u16, 0x42, &args).unwrap();
+        assert_eq!(rec.leftover, 0);
+        let Call::SetName { utf16: raw } = rec.call else { panic!("expected SetName") };
+        assert_eq!(decode_utf16le(raw).as_deref(), Some("Pass\u{1F600}"));
+
+        // Odd trailing byte is safely ignored.
+        let mut odd = utf16.clone();
+        odd.push(0xFF);
+        assert_eq!(decode_utf16le(Some(&odd)).as_deref(), Some("Pass\u{1F600}"));
+
+        // Empty slice and u32::MAX (null) both decode as None (clear).
+        let mut empty_args = Vec::new();
+        put_bytes(&mut empty_args, &[]);
+        let rec_empty = decode_call(Entry::SetName as u16, 0x42, &empty_args).unwrap();
+        let Call::SetName { utf16: raw_empty } = rec_empty.call else { panic!("expected SetName") };
+        assert_eq!(decode_utf16le(raw_empty), None);
+
+        let null_args = u32::MAX.to_le_bytes();
+        let rec_null = decode_call(Entry::SetName as u16, 0x42, &null_args).unwrap();
+        let Call::SetName { utf16: raw_null } = rec_null.call else { panic!("expected SetName") };
+        assert_eq!(decode_utf16le(raw_null), None);
     }
 }

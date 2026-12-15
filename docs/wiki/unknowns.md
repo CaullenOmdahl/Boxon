@@ -969,3 +969,16 @@ Removed from this queue on 2026-12-11: `#234` (steady TLAS readback was deferred
   - Actual background queue depth and `pipewait` stall fraction during cold/partial-cache transitions when all `xlate`/`pipejob` workers are already busy executing in-flight background jobs (lanes order queued work only; they cannot preempt running translations/compiles, though `pipejob` boosts an exact in-flight match once via `setpriority`).
   - If `#262` (`VKB_GPL_UPGRADE`, `shelved-masked`) is ever un-shelved, its background monolithic-upgrade jobs must enter `Lane::Background` so they never starve live `pipewait` draws.
   - Minor log-string debt (out of scope for `#485`): `xlate.rs:73,242` and `pipewait.rs:347` still mention "60 s" in diagnostic messages while `pipewait::STUCK` is `12 s`.
+
+### #484 — Unmapped D3D12.X ABI Hints / Sync Flags & `ID3D12Object::SetName` Census (T3 Verified Live `series-x`, `2026-12-15`)
+
+- **Plumbing & diagnostics census (`O91`, `2026-12-15`):** `Entry::SetName = 319` (`BOXREC03`-safe, zero-overhead when unnamed) is plumbed end-to-end from `boxon-gpu-vk` through `boxrec`/`frame` into `vkback` (`VK_EXT_debug_utils` object labels when `VKB_DEBUG_LABELS=1` and `gpuprof` target/pipeline/list enrichment + additive `gpuprof pipename` in `Op` mode). `crates/boxon-gpu-vk/src/census.rs` (`#[cfg(feature = "diagnostics")]`) counts `DriverHintX`, `ExecuteCommandLists2X(token, flags)`, `Signal2X(bottom, top)` (via fault-safe `safecopy::read_into`), PS depth-order slot `0x248`/`0x258`, root-signature slots `0x108`/`0x110`, `BarrierGroups`, `SetName`, and `object::missing`.
+- **Live T2/T3 census (`series-x`, `boxon-diag.exe` + `boxon-release.exe --gpuprof`, `0` faults, `0` dropped lists, `0` unresolved, `0` translated, `texcheck_dirty=0`, clean `shot-1.png`):**
+  - **`ID3D12Object::SetName` (H1 confirmed for debug labels):** Non-empty labels are emitted live and appear in `gpuprof pipeline` output (e.g. RTAS builder passes `[XDXR Refit]`, `[XDXR FindTreelets]`) while unnamed pipelines/passes remain byte-identical.
+  - **`DriverHintX` (H2 confirmed — safe no-op):** Only `2` calls (`feature=0x2` toggled `0x1` then `0x0`); console CP micro-tuning hint with no Vulkan semantic equivalent.
+  - **`ExecuteCommandLists2X` (H2 confirmed — safe no-op):** `32,768` calls across exactly two flag values (`flags=0x0`: `15,661`; `flags=0x3`: `17,107`), `100%` non-zero frame token (`0` overflow).
+  - **`Signal2X` (H2 confirmed):** `0` calls.
+  - **PS depth-order slot `0x248`/`0x258` (H2 confirmed — safe no-op):** `16,384` calls (`0x0`: `16,369` [`99.91%`]; `0x1`: `15` [`0.09%`]).
+  - **Root-signature slots `0x108`/`0x110`:** `524,288` calls, `100%` `non_null`.
+  - **`BarrierGroups`:** `262,144` group entries across `kind=1` (texture) and `kind=2` (buffer) with `0` null `groups`, `0` unreadable headers, and `0` unknown group kinds (`f=0` for `100%` of groups).
+  - **`missing vtable slot` / `PIX marker`:** `0` calls.

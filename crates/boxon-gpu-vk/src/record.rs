@@ -186,13 +186,21 @@ pub enum Entry {
     RtasBuild = 317,
     /// Live (`bvh_hook`): guest ray-tracing acceleration structure copy call.
     RtasCopy = 318,
+    /// `ID3D12Object::SetName(name)`: optional debug label for `this` as raw UTF-16LE bytes
+    /// (NUL excluded; empty/null clears a previously named object).
+    ///
+    /// // INVARIANT (#484): Append-only non-list entry `319` (`>= 100`) under `BOXREC03`
+    /// // (`O-TBD(#267)-4`). Must stay lockstep with `boxrec::event::Entry::SetName = 319`,
+    /// // never enter list-recording fast paths (`liststage`/`cmdstream`), and never affect
+    /// // rendering semantics.
+    SetName = 319,
 }
 
 impl Entry {
     /// The entry with the number `n`, for readers of the file.
     pub fn from_u16(n: u16) -> Option<Entry> {
         use Entry::*;
-        const ALL: [Entry; 96] = [
+        const ALL: [Entry; 97] = [
             ListClose, ListReset, Draw, DrawIndexed, Dispatch, CopyBufferRegion, CopyTextureRegion,
             CopyResource, Resolve, Topology, Viewports, Scissors, BlendFactor, StencilRef,
             SetPipeline, Barrier, Heaps, ComputeTable, GraphicsTable, ComputeConstant,
@@ -209,6 +217,7 @@ impl Entry {
             CreateSampler, CreateSamplerX, CreatePlacedSrv, CreatePlacedUav, CopyDescriptorsSimple,
             CopyDescriptors, FenceSignal, UnregisterPagePool, ViewEntry, ViewShape, ViewForget,
             PipelineBuilder, RtasBuild, RtasCopy, SetShadingRate, SetShadingRateImage, SetQuadSampleMask,
+            SetName,
         ];
         ALL.into_iter().find(|e| *e as u16 == n)
     }
@@ -614,6 +623,7 @@ pub(crate) use creation;
 
 /// An object's last reference went.
 pub(crate) fn gone(object: *const ()) {
+    crate::object::forget_name(object);
     write(GONE, &(object as u64).to_le_bytes());
 }
 
@@ -1141,7 +1151,7 @@ mod entry_table_tests {
     /// from its table is silently dropped on replay (#214, #215).
     #[test]
     fn list_state_entries_round_trip_through_from_u16() {
-        for e in [Entry::SetShadingRate, Entry::SetShadingRateImage, Entry::SetQuadSampleMask, Entry::RtasCopy] {
+        for e in [Entry::SetShadingRate, Entry::SetShadingRateImage, Entry::SetQuadSampleMask, Entry::RtasCopy, Entry::SetName] {
             assert_eq!(Entry::from_u16(e as u16), Some(e), "{e:?}");
         }
     }
