@@ -2279,7 +2279,11 @@ where
     if ctrl.is_stop_requested() {
         return (LaunchStatus::Stopped, String::new());
     }
+    // INVARIANT (#522): Suppress Win32 console-window allocation on GUI-spawned `vk-store.exe`
+    // and `boxon.exe` children; coupled with `vkback::shader::no_window_command` so nested
+    // `translate-dir.exe` / `dxil-probe.exe` / `rect-gs.exe` children do not flash consoles.
     let mut cmd = Command::new(program);
+    crate::desktop::apply_no_window(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

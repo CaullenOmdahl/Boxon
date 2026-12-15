@@ -416,6 +416,7 @@ fn query_gpus(runtime: Option<&RuntimePaths>) -> (Vec<DetectedGpu>, Option<bool>
     if let Some(rt) = runtime {
         let host = rt.host_boxon_bin.as_deref().and_then(|bin| {
             let mut cmd = Command::new(bin);
+            crate::desktop::apply_no_window(&mut cmd);
             cmd.args(["config", "--gpu-json"]);
             #[cfg(windows)]
             if let Some((k, v)) = crate::runner::default_windows_vk_layer_env(

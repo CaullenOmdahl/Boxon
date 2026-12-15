@@ -4,6 +4,32 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Win32 process creation flag `CREATE_NO_WINDOW` (`0x0800_0000`): suppresses console-window
+/// allocation for console-subsystem children while preserving `Stdio::piped()` handles and
+/// Win32 GUI windows (`#522`).
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Marks `cmd` headless (`CREATE_NO_WINDOW`) on Windows so GUI-spawned console tools
+/// (`vk-store.exe`, `boxon.exe`, `powershell`, `explorer`, `rundll32`) never flash or leave
+/// blank `conhost.exe` / Windows Terminal windows behind. No-op on Unix.
+///
+/// // INVARIANT (#522): Coupled with `vkback::shader::no_window_command`: suppressing
+/// // `vk-store.exe`'s console without also setting `CREATE_NO_WINDOW` on its child
+/// // `translate-dir.exe` / `dxil-probe.exe` / `rect-gs.exe` spawns would cause per-shader
+/// // console flashes across the desktop.
+pub(crate) fn apply_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 /// Opens a native OS folder selection dialog, returning `None` if cancelled or unavailable.
 pub fn pick_folder(title: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
     pick_native(true, title, start_dir)
@@ -37,11 +63,9 @@ pub fn open_in_file_manager(path: &Path) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut c = Command::new("explorer");
         c.arg(target);
-        c.creation_flags(CREATE_NO_WINDOW);
+        apply_no_window(&mut c);
         c
     };
 
@@ -92,12 +116,10 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let (prog, args) = windows_open_url_spec(clean);
         let mut c = Command::new(prog);
         c.args(args);
-        c.creation_flags(CREATE_NO_WINDOW);
+        apply_no_window(&mut c);
         c
     };
 
@@ -182,9 +204,6 @@ fn pick_native_with_bins(
 
 #[cfg(target_os = "windows")]
 fn pick_native(is_dir: bool, title: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
     let script = if is_dir {
         "Add-Type -AssemblyName System.Windows.Forms; \
          $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
@@ -201,8 +220,8 @@ fn pick_native(is_dir: bool, title: &str, start_dir: Option<&Path>) -> Option<Pa
 
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-STA", "-Command", script])
-        .env("BOXON_PICKER_TITLE", title)
-        .creation_flags(CREATE_NO_WINDOW);
+        .env("BOXON_PICKER_TITLE", title);
+    apply_no_window(&mut cmd);
     if let Some(dir) = start_dir {
         cmd.env("BOXON_PICKER_START", dir);
     }
@@ -365,5 +384,41 @@ mod tests {
         );
         assert_eq!(picked_err_fallback, Some(PathBuf::from("/tmp/from-kdialog")));
         assert!(kdialog_marker.exists());
+    }
+
+    #[test]
+    fn apply_no_window_preserves_piped_stdout_and_gui_spawns_522() {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "printf 'headless-ok'"]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo headless-ok"]);
+            c
+        };
+        apply_no_window(&mut cmd);
+        let out = cmd.output().expect("spawn test command");
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("headless-ok"),
+            "apply_no_window must preserve piped stdout"
+        );
+
+        // Source-level regression guard (#522): ensure Windows GUI child spawns route through
+        // `apply_no_window` so `vk-store.exe` and `boxon.exe` never allocate console windows.
+        let runner_src = include_str!("runner.rs");
+        assert!(
+            runner_src.contains("crate::desktop::apply_no_window(&mut cmd)"),
+            "runner.rs::run_isolated_child_streaming must apply CREATE_NO_WINDOW (#522)"
+        );
+        let gpu_src = include_str!("gpu.rs");
+        assert!(
+            gpu_src.contains("crate::desktop::apply_no_window(&mut cmd)"),
+            "gpu.rs::query_gpus must apply CREATE_NO_WINDOW (#522)"
+        );
     }
 }
