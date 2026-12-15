@@ -277,19 +277,20 @@ impl State {
             let t = stage.translated();
             let tables = |u: &&UsedResource| u.root == RootType::Table;
             let mut fresh: Few<u8, 16> = Few::default();
-            for u in t.used.iter().filter(tables).filter(|u| u.kind == ResourceType::Cbv) {
+            for u in t.meta.used.iter().filter(tables).filter(|u| u.kind == ResourceType::Cbv) {
                 if !fresh.contains(&u.slot) {
                     fresh.push(u.slot);
                 }
             }
-            // INVARIANT (#143, #181): Emit per-draw SLOTS reads for `half_views` dwords that sit
-            // past `UsedResource` range starts so companion-slot texel reads stay in sync.
-            for u in t.used.iter().filter(tables).filter(|u| !fresh.contains(&u.slot)) {
+            // INVARIANT (#143, #181, #471): Emit per-draw SLOTS reads for `half_views` dwords that
+            // sit past `UsedResource` range starts so companion-slot texel reads stay in sync,
+            // sourced from lightweight `ShaderMetadata` without full PE-side DXIL emission.
+            for u in t.meta.used.iter().filter(tables).filter(|u| !fresh.contains(&u.slot)) {
                 if let Some(table) = table_of(u.slot) {
                     out.push(table + u64::from(u.table_offset_dwords) * 4);
                 }
             }
-            for hv in t.host.half_views.iter().filter(|hv| !fresh.contains(&hv.slot)) {
+            for hv in t.meta.half_views.iter().filter(|hv| !fresh.contains(&hv.slot)) {
                 if let Some(table) = table_of(hv.slot) {
                     out.push(table + u64::from(hv.dword) * 4);
                 }
@@ -297,7 +298,7 @@ impl State {
             for &slot in fresh.iter() {
                 let Some(table) = table_of(slot) else { continue };
                 let max_selected = t
-                    .host
+                    .meta
                     .root_indexed_views
                     .iter()
                     .filter(|index| index.table_slot == slot)
@@ -307,11 +308,12 @@ impl State {
                     })
                     .max();
                 let n = t
+                    .meta
                     .used
                     .iter()
                     .filter(|u| tables(u) && u.slot == slot)
                     .map(|u| u.table_offset_dwords / 8)
-                    .chain(t.host.half_views.iter().filter(|hv| hv.slot == slot).map(|hv| hv.dword / 8))
+                    .chain(t.meta.half_views.iter().filter(|hv| hv.slot == slot).map(|hv| hv.dword / 8))
                     .chain(max_selected)
                     .max()
                     .unwrap_or(0)
@@ -343,12 +345,9 @@ impl State {
                 }
                 out.extend((0..n).map(|k| table + u64::from(k) * 32));
             }
-            for u in &t.host.user_data {
-                if let RootType::Other(kind) = u.root
-                    && (kind == boxon_vkshader::emit::USER_VIEW_ADDRESS || kind == boxon_vkshader::emit::USER_VIEW_ADDRESS + 1)
-                    && let Some(table) = table_of(u.slot)
-                {
-                    out.push(table + u64::from(u.dword) * 4);
+            for &(slot, dword) in &t.meta.view_address_reads {
+                if let Some(table) = table_of(slot) {
+                    out.push(table + u64::from(dword) * 4);
                 }
             }
         }

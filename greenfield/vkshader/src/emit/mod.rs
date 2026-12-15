@@ -121,7 +121,7 @@ pub use halves::HalfView;
 pub use rayquery::{parse_hw_rt_switch, set_hw_rt_lift_override};
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host, VKBACK_RAW_VIEWS};
-pub use rect::rect_list_gs;
+pub use rect::{can_rect_list_gs, rect_list_gs};
 pub use shader::{
     FLAT_PAST, FLAT_PAST_ENTRIES, FLAT_PAST_TABLE, FLAT_SLICE_BITS, FLAT_VIEW_BYTES, FLAT_VIEWS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT,
     TITLE_ADDRESS_BITS, VIEW_ADDRESSES, VIEW_AS, USER_DATA_SPACE, VIEW_INTEGER, VIEW_RAW_TWIN, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
@@ -556,6 +556,97 @@ pub struct UserData {
 /// numbers they compute (`lower::with_mask_ops_on_numbers`), and only such
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
+/// Lightweight shader metadata extracted without CFG structurization, SSA
+/// lowering, or DXIL bitcode emission (`#471`).
+///
+/// Used by the PE-side HLE (`boxon-gpu-vk` `draw::State::reads`) to compute
+/// per-draw descriptor slot reads in sub-millisecond time even when the PE-side
+/// shader cache is completely cold (fresh install or `TRANSLATOR_VERSION` bump).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShaderMetadata {
+    pub stage: HwStage,
+    pub used: Vec<crate::native::UsedResource>,
+    pub half_views: Vec<HalfView>,
+    pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Deduplicated `(root_slot, table_dword)` pairs for fixed-offset table
+    /// buffer-view loads whose title address the shader may read
+    /// (`USER_VIEW_ADDRESS` / `USER_VIEW_ADDRESS + 1`).
+    pub view_address_reads: Vec<(u8, u32)>,
+}
+
+/// Extracts [`ShaderMetadata`] from a console shader `container` without
+/// running CFG structurization, SSA lowering, or DXIL emission (`#471`).
+///
+/// // INVARIANT (#471): Must match [`translate`] on `stage`, `used`,
+/// // `half_views`, and `root_indexed_views`, and cover every
+/// // `USER_VIEW_ADDRESS` `(slot, dword)` entry emitted by `Lower::view_address`.
+pub fn metadata(container: &[u8]) -> Result<ShaderMetadata, ShaderError> {
+    let c = Container::parse(container)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| {
+            matches!(
+                p.stage,
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+            )
+        })
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a vertex, pixel, compute or mesh program",
+        })?;
+    metadata_of_native(&native)
+}
+
+fn metadata_of_native(native: &NativeProgram) -> Result<ShaderMetadata, ShaderError> {
+    let p = crate::spill::build(native)?;
+    let res = resource::track(&p, &native.layout, native.stage, None)?;
+    let half_views = halves::find(&p, native, &res).views;
+    // Same predicate as `Lower::view_address` (`emit/lower/memory.rs`): fixed
+    // 32-byte-aligned table loads over a 4-dword SRV/UAV range.
+    let mut view_address_reads: Vec<(u8, u32)> = res
+        .scalar
+        .iter()
+        .filter_map(|&(_, a)| {
+            let rp = *native.layout.get(a.param)?;
+            if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
+                return None;
+            }
+            let dword = a.offset / 4;
+            let used = native
+                .used
+                .iter()
+                .filter(|u| {
+                    u.root == RootType::Table
+                        && u.user_data == rp.user_data
+                        && u.table_offset_dwords <= dword
+                })
+                .max_by_key(|u| u.table_offset_dwords)?;
+            if used.dwords != 4
+                || !matches!(
+                    used.kind,
+                    crate::native::ResourceType::Srv | crate::native::ResourceType::Uav
+                )
+            {
+                return None;
+            }
+            Some((rp.slot, dword))
+        })
+        .collect();
+    view_address_reads.sort_unstable();
+    view_address_reads.dedup();
+    Ok(ShaderMetadata {
+        stage: native.stage,
+        used: native.used.clone(),
+        half_views,
+        root_indexed_views: res.root_indexed_views,
+        view_address_reads,
+    })
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_any(container)
 }
@@ -3316,5 +3407,120 @@ mod barycentric_tests {
         let p_const = ir::build(&native_const.patched_code(), native_const.wave64, native_const.vgprs).unwrap();
         let st_const = structure::structure(&p_const).unwrap();
         assert!(!super::lower::scalar_splits(&p_const, &st_const).unwrap().is_empty());
+    }
+
+    /// Differential regression test (`#471`): lightweight `metadata_of_native`
+    /// must match full `emit` on `stage`, `used`, `half_views`,
+    /// `root_indexed_views`, and cover every `USER_VIEW_ADDRESS` `(slot, dword)`
+    /// entry emitted by full lowering.
+    #[test]
+    fn metadata_matches_full_translate_471() {
+        use crate::native::{ComputeIo, RootParam, StageIo};
+        use crate::{ResourceType, RootType, UsedResource};
+        // Compute shader with:
+        // 1. Root-indexed table descriptor load (`s_lshl_b32 s6, s0, 5; s_load_dwordx4 s[12:15], s[2:3], s6`)
+        // 2. Fixed-offset table load (`s_load_dwordx4 s[8:11], s[2:3], 0x20`) -> SRV buffer
+        // 3. `buffer_load_format_x` consumed via `v_cvt_f32_f16` -> triggers `half_views` at (slot 1, dword 8)
+        let words = vec![
+            0xBE82_0304u32, // s_mov_b32 s2, s4 (table base lo)
+            0xBE83_0380,    // s_mov_b32 s3, 0  (table base hi)
+            0xF408_0201,
+            0xFA00_0020,    // s_load_dwordx4 s[8:11], s[2:3], 0x20 (dword 8, half_view + view_address)
+            0x8F06_8500,    // s_lshl_b32 s6, s0, 5 (root constant * 32)
+            0xF408_0301,
+            0x0C00_0000,    // s_load_dwordx4 s[12:15], s[2:3], s6 (root_indexed_view)
+            0xBF8C_C07F,    // s_waitcnt lgkmcnt(0)
+            0xE000_2000,
+            0x8002_0200,    // buffer_load_format_x v2, v0, s[8:11], 0 idxen
+            0xBF8C_3F70,    // s_waitcnt vmcnt(0)
+            0x7E04_1702,    // v_cvt_f32_f16 v2, v2 (triggers half_views)
+            0xE070_2000,
+            0x8003_0200,    // buffer_store_dword v2, v0, s[12:15], 0 idxen
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 2,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        };
+        let meta = metadata_of_native(&native).unwrap();
+        let p = crate::spill::build(&native).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let container = crate::dxbc::build(&[]);
+        let c = Container::parse(&container).unwrap();
+        let full = emit(&c, &native, &p, &st, &io, &res).unwrap();
+
+        assert_eq!(meta.stage, full.stage);
+        assert_eq!(meta.used, native.used);
+        assert_eq!(meta.half_views, full.half_views);
+        assert_eq!(meta.root_indexed_views, full.root_indexed_views);
+        assert!(
+            !meta.half_views.is_empty(),
+            "test shader must exercise half_views"
+        );
+        assert!(
+            !meta.root_indexed_views.is_empty(),
+            "test shader must exercise root_indexed_views"
+        );
+        for u in &full.user_data {
+            if let RootType::Other(kind) = u.root
+                && (kind == USER_VIEW_ADDRESS || kind == USER_VIEW_ADDRESS + 1)
+            {
+                assert!(
+                    meta.view_address_reads.contains(&(u.slot, u.dword)),
+                    "missing USER_VIEW_ADDRESS ({}, {}) in {:?}",
+                    u.slot,
+                    u.dword,
+                    meta.view_address_reads
+                );
+            }
+        }
     }
 }

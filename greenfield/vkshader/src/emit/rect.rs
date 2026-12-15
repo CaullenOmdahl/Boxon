@@ -47,7 +47,20 @@ const MAX_SCALARS: u32 = 1024;
 /// register, so it links with both. A pixel shader that declares a
 /// primitive id gets the rectangle's number, which the host leaves to the
 /// geometry stage when there is one.
-pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
+/// Validates whether [`rect_list_gs`] can build a rectangle-list geometry
+/// shader for `vs` (and optional `ps`) directly from their DXBC `OSG1`/`ISG1`
+/// signatures without emitting DXIL bitcode (`#471`). Works on both console
+/// containers and translated DXIL containers because `emit_program` preserves
+/// VS `OSG1` and PS `SV_PrimitiveID` (`ISG1`) unchanged.
+pub fn can_rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<(), ShaderError> {
+    let (outputs, wanted) = parse_rect_signatures(vs, ps)?;
+    validate_rect_signatures(outputs, &wanted).map(|_| ())
+}
+
+fn parse_rect_signatures(
+    vs: &[u8],
+    ps: Option<&[u8]>,
+) -> Result<(Vec<SigElement>, Vec<SigElement>), ShaderError> {
     let sig = |dxil: &[u8], fourcc| -> Result<Vec<SigElement>, ShaderError> {
         let c = Container::parse(dxil)?;
         match c.part(fourcc) {
@@ -60,12 +73,20 @@ pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError
         Some(ps) => sig(ps, FourCC::ISG1)?,
         None => Vec::new(),
     };
-    build(outputs, &wanted)
+    Ok((outputs, wanted))
 }
 
-/// [`rect_list_gs`] from the vertex shader's outputs and the pixel
-/// shader's inputs.
-fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+struct ValidatedRectSigs {
+    inputs: Vec<SigElement>,
+    outputs: Vec<SigElement>,
+    position: usize,
+    primitive: Option<usize>,
+}
+
+fn validate_rect_signatures(
+    mut outputs: Vec<SigElement>,
+    ps_inputs: &[SigElement],
+) -> Result<ValidatedRectSigs, ShaderError> {
     let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
     if outputs.iter().any(|e| e.row.is_none()) {
         return Err(unsupported("a rectangle list output without a register"));
@@ -87,11 +108,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         };
         e.usage = (1 << e.cols) - 1;
     }
-    let mut s = Shader::new(false);
-    s.geometry = Some(Geometry {
-        max_vertices: VERTICES,
-    });
-    s.inputs = outputs.clone();
+    let inputs = outputs.clone();
     // The primitive id the pixel shader declares, as one more output.
     let wanted = ps_inputs
         .iter()
@@ -124,6 +141,33 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
             "a rectangle list with more output components than a geometry shader emits",
         ));
     }
+    Ok(ValidatedRectSigs {
+        inputs,
+        outputs,
+        position,
+        primitive,
+    })
+}
+
+pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
+    let (outputs, wanted) = parse_rect_signatures(vs, ps)?;
+    build(outputs, &wanted)
+}
+
+/// [`rect_list_gs`] from the vertex shader's outputs and the pixel
+/// shader's inputs.
+fn build(outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+    let ValidatedRectSigs {
+        inputs,
+        outputs,
+        position,
+        primitive,
+    } = validate_rect_signatures(outputs, ps_inputs)?;
+    let mut s = Shader::new(false);
+    s.geometry = Some(Geometry {
+        max_vertices: VERTICES,
+    });
+    s.inputs = inputs;
     s.outputs = outputs;
     let b = s.entry;
 
@@ -352,5 +396,37 @@ mod tests {
         let mut many = vec![element("SV_Position", 0, 3, 9, 0, 4)];
         many.extend((1..=43).map(|row| element("TEXCOORD", row - 1, 0, 9, row, 4)));
         assert!(build(many, &[]).is_err());
+    }
+
+    #[test]
+    fn can_rect_list_gs_matches_rect_list_gs_471() {
+        let wrap_vs = |outs: &[SigElement]| {
+            let osg1 = super::super::container::signature(outs, false);
+            crate::dxbc::build(&[(FourCC::OSG1, &osg1)])
+        };
+        let wrap_ps = |ins: &[SigElement]| {
+            let isg1 = super::super::container::signature(ins, true);
+            crate::dxbc::build(&[(FourCC::ISG1, &isg1)])
+        };
+        let valid_vs = wrap_vs(&outputs());
+        let prim_ps = wrap_ps(&[element("SV_PrimitiveID", 0, 10, 5, 3, 1)]);
+        let clash_ps = wrap_ps(&[element("SV_PrimitiveID", 0, 10, 5, 1, 1)]);
+        let no_pos_vs = wrap_vs(&outputs()[1..]);
+        let mut many = vec![element("SV_Position", 0, 3, 9, 0, 4)];
+        many.extend((1..=43).map(|row| element("TEXCOORD", row - 1, 0, 9, row, 4)));
+        let too_many_vs = wrap_vs(&many);
+
+        for (vs, ps) in [
+            (&valid_vs[..], None),
+            (&valid_vs[..], Some(&prim_ps[..])),
+            (&valid_vs[..], Some(&clash_ps[..])),
+            (&no_pos_vs[..], None),
+            (&too_many_vs[..], None),
+        ] {
+            assert_eq!(
+                can_rect_list_gs(vs, ps).is_ok(),
+                rect_list_gs(vs, ps).is_ok()
+            );
+        }
     }
 }
