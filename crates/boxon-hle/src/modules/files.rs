@@ -296,6 +296,38 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+/// Phase 0 read-only font census (`#515`): logs the first open of any
+/// `.ttf`/`.otf`/`.ttc` or `Fonts\` path so we know whether a title loads
+/// standard Xbox OS / GDK glyph fonts vs. private archive atlases.
+fn probe_font_open(path: *const u16) {
+    if path.is_null() {
+        return;
+    }
+    let mut len = 0usize;
+    // SAFETY: caller passes a NUL-terminated UTF-16 path; cap scan at 512 chars.
+    while len < 512 && unsafe { *path.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: bounded by NUL scan above.
+    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(path, len) });
+    let lower = text.to_ascii_lowercase();
+    if lower.ends_with(".ttf")
+        || lower.ends_with(".otf")
+        || lower.ends_with(".ttc")
+        || lower.contains("\\fonts\\")
+        || lower.contains("/fonts/")
+    {
+        static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        if let Ok(mut seen) = SEEN.lock()
+            && seen.len() < 64
+            && seen.insert(lower)
+        {
+            tracing::info!(path = %text, "font open census (#515)");
+        }
+    }
+}
+
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -305,6 +337,7 @@ pub extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    probe_font_open(path);
     let p = wide(path);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
@@ -358,6 +391,7 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
+    probe_font_open(path);
     let p = wide(path);
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
