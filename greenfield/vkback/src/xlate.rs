@@ -36,6 +36,12 @@
 //! processes at once at the world switch, about 6 GB of RAM within seconds (live4-w6..w9: memguard
 //! ended the runs).
 //!
+//! **Two-lane priority scheduling (`#485`):** Queued tasks live in a 2-lane priority queue
+//! ([`Lane::Urgent`] > [`Lane::Background`]) with FIFO ordering inside each lane and O(1)
+//! lazy-tombstone promotion via `by_key` when a live `pipewait` caller blocks on a shader or
+//! rectangle-GS job already queued by background pre-warm. Promotion moves only queue priority;
+//! it never mutates `Jobs` state or `Job::Running` timestamps (`STUCK` measures execution only).
+//!
 //! Left as it was: a translation that failed stays failed for the run (`Job::Failed`), also for
 //! causes that pass (a full disk, a fork that failed under load). Not retried: nothing says
 //! which failures pass; counted by the pipelines' own failure notes.
@@ -105,11 +111,115 @@ pub(crate) fn guarded(what: &str, job: impl FnOnce()) {
     }
 }
 
-/// A queued translation job: its name and the closure to run.
-type Task = (String, Box<dyn FnOnce() + Send>);
+/// Priority lane for queued translation jobs (`#485`).
+///
+/// `Urgent` jobs (actively waited on by a live draw/dispatch) drain FIFO ahead of `Background`
+/// jobs (store warm-up, title-creation pre-warm, release passes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lane {
+    Urgent = 0,
+    Background = 1,
+}
+
+impl Lane {
+    #[inline]
+    const fn from_urgent(urgent: bool) -> Self {
+        if urgent { Self::Urgent } else { Self::Background }
+    }
+
+    #[inline]
+    const fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+/// A queued translation job stored in [`XlateQueue::slots`].
+struct QueuedTask {
+    key: String,
+    lane: Lane,
+    job: Box<dyn FnOnce() + Send>,
+}
+
+/// O(1) 2-lane priority queue with lazy-tombstone promotion (`#485`).
+///
+/// INVARIANT (#485): Live-waiter keyed jobs enter `Lane::Urgent` or are promoted in O(1) via
+/// `by_key`; promotion changes queue lane only (never `Job` state/timestamp); stale lane handles
+/// are skipped on pop so each task runs at most once; every lock site preserves poison recovery.
+#[derive(Default)]
+struct XlateQueue {
+    next_handle: u64,
+    lanes: [std::collections::VecDeque<u64>; 2],
+    slots: HashMap<u64, QueuedTask>,
+    /// Non-empty job key -> live queued handle for O(1) `promote`.
+    by_key: HashMap<String, u64>,
+    live_counts: [usize; 2],
+}
+
+impl XlateQueue {
+    fn push(&mut self, key: String, lane: Lane, job: Box<dyn FnOnce() + Send>) {
+        let handle = self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1);
+        if !key.is_empty() {
+            self.by_key.insert(key.clone(), handle);
+        }
+        self.slots.insert(handle, QueuedTask { key, lane, job });
+        self.lanes[lane.idx()].push_back(handle);
+        self.live_counts[lane.idx()] += 1;
+    }
+
+    /// Promotes a queued `Background` job to `Lane::Urgent` in O(1) via lazy tombstone.
+    /// Returns `true` iff the job was queued in `Background` and moved to `Urgent`.
+    fn promote(&mut self, key: &str) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        let Some(&handle) = self.by_key.get(key) else {
+            return false;
+        };
+        let Some(slot) = self.slots.get_mut(&handle) else {
+            return false;
+        };
+        if slot.lane == Lane::Urgent {
+            return false;
+        }
+        self.live_counts[slot.lane.idx()] -= 1;
+        slot.lane = Lane::Urgent;
+        self.live_counts[Lane::Urgent.idx()] += 1;
+        self.lanes[Lane::Urgent.idx()].push_back(handle);
+        true
+    }
+
+    /// Pops the next live task in strict `Urgent` -> `Background` FIFO order, skipping stale
+    /// tombstones left behind by O(1) promotions.
+    fn pop(&mut self) -> Option<(String, Box<dyn FnOnce() + Send>)> {
+        for lane in [Lane::Urgent, Lane::Background] {
+            while let Some(handle) = self.lanes[lane.idx()].pop_front() {
+                if self.slots.get(&handle).is_some_and(|s| s.lane == lane) {
+                    let slot = self.slots.remove(&handle).unwrap();
+                    self.live_counts[lane.idx()] -= 1;
+                    if !slot.key.is_empty() && self.by_key.get(&slot.key) == Some(&handle) {
+                        self.by_key.remove(&slot.key);
+                    }
+                    return Some((slot.key, slot.job));
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn live_len(&self, lane: Lane) -> usize {
+        self.live_counts[lane.idx()]
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+}
 
 struct Pool {
-    q: Mutex<std::collections::VecDeque<Task>>,
+    q: Mutex<XlateQueue>,
     queued: Condvar,
     done: (Mutex<u64>, Condvar),
 }
@@ -129,7 +239,7 @@ fn pool() -> &'static Pool {
                 let (key, job) = {
                     let mut g = umem::lockwait::lock(&p.q).unwrap_or_else(|e| e.into_inner());
                     loop {
-                        if let Some(j) = g.pop_front() {
+                        if let Some(j) = g.pop() {
                             break j;
                         }
                         g = p.queued.wait(g).unwrap_or_else(|e| e.into_inner());
@@ -146,17 +256,14 @@ fn pool() -> &'static Pool {
     })
 }
 
-/// Queues `job` (known by `key`, "" for none) on the pool: at the back, or first in line when a
-/// draw waits for it (`front`), as boxon-gpu-vk pipeline/make.rs queues requested pipelines before
-/// early ones (`start(p, REQUESTED)` against `start(p, EARLY)`).
+/// Queues `job` (known by `key`, "" for none) on the pool: in [`Lane::Urgent`] when a draw waits
+/// for it (`front = true`), else in [`Lane::Background`] (`front = false`), as boxon-gpu-vk
+/// pipeline/make.rs queues requested pipelines before early ones (`start(p, REQUESTED)` against
+/// `start(p, EARLY)`).
 pub(crate) fn queue(key: String, front: bool, job: Box<dyn FnOnce() + Send>) {
     let p = pool();
     let mut q = umem::lockwait::lock(&p.q).unwrap_or_else(|e| e.into_inner());
-    if front {
-        q.push_front((key, job));
-    } else {
-        q.push_back((key, job));
-    }
+    q.push(key, Lane::from_urgent(front), job);
     drop(q);
     p.queued.notify_one();
 }
@@ -176,6 +283,9 @@ pub(crate) fn start(jobs: &Jobs, key: String, front: bool, work: impl FnOnce() -
 }
 
 /// A keyed job on its thread (`start`).
+///
+/// INVARIANT (#485): Queue time and promotion are excluded from `STUCK`; only execution time
+/// measured from `Job::Running(t0)` here can cross `STUCK`, counted once via `STUCK_JOBS`.
 fn run(jobs: &Jobs, key: &str, work: impl FnOnce() -> Result<(), String>) {
     let t0 = Instant::now();
     lock(jobs).insert(key.to_owned(), Job::Running(t0));
@@ -198,15 +308,15 @@ fn run(jobs: &Jobs, key: &str, work: impl FnOnce() -> Result<(), String>) {
     }
 }
 
-/// A queued job `key` (queued by the warm-up) is first in line now; nothing if a thread has it.
+/// Promotes a queued `Background` job `key` (queued by warm-up) to [`Lane::Urgent`] in O(1);
+/// no-op if already `Urgent`, running, or done. Never mutates `Jobs` state or `STUCK` deadlines.
 pub(crate) fn promote(key: &str) {
     let p = pool();
     let mut q = umem::lockwait::lock(&p.q).unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = q.iter().position(|(k, _)| k == key)
-        && i > 0 {
-            let j = q.remove(i).unwrap();
-            q.push_front(j);
-        }
+    if q.promote(key) {
+        drop(q);
+        p.queued.notify_one();
+    }
 }
 
 /// Sleeps until a job ends or `timeout` passes.
@@ -410,5 +520,145 @@ mod tests {
         assert_eq!(judge(&Job::Running(t0), t0 + STUCK - Duration::from_secs(1)), Ok(()));
         assert_eq!(judge(&Job::Running(t0), t0 + STUCK), Err(JobErr::Stuck(STUCK)));
         assert_eq!(judge(&Job::Failed("x".into()), t0), Err(JobErr::Failed("x".into())));
+    }
+
+    #[test]
+    fn urgent_runs_before_background_fifo_485() {
+        let mut q = XlateQueue::default();
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let push_label = |q: &mut XlateQueue, key: &str, lane: Lane, label: &'static str| {
+            let order = order.clone();
+            q.push(key.into(), lane, Box::new(move || order.lock().unwrap().push(label)));
+        };
+        push_label(&mut q, "a", Lane::Background, "A");
+        push_label(&mut q, "b", Lane::Background, "B");
+        push_label(&mut q, "c", Lane::Background, "C");
+        push_label(&mut q, "u1", Lane::Urgent, "U1");
+        push_label(&mut q, "u2", Lane::Urgent, "U2");
+        assert_eq!((q.live_len(Lane::Urgent), q.live_len(Lane::Background)), (2, 3));
+        while let Some((_, job)) = q.pop() {
+            job();
+        }
+        assert_eq!(*order.lock().unwrap(), vec!["U1", "U2", "A", "B", "C"]);
+        assert!(q.is_empty());
+        assert_eq!((q.live_len(Lane::Urgent), q.live_len(Lane::Background)), (0, 0));
+    }
+
+    #[test]
+    fn promote_queued_background_job_runs_once_in_urgent_485() {
+        let mut q = XlateQueue::default();
+        let runs = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        for (k, lbl) in [("a", "A"), ("b", "B")] {
+            let runs = runs.clone();
+            q.push(k.into(), Lane::Background, Box::new(move || runs.lock().unwrap().push(lbl)));
+        }
+        assert_eq!((q.live_len(Lane::Urgent), q.live_len(Lane::Background)), (0, 2));
+        assert!(q.promote("b"));
+        assert_eq!((q.live_len(Lane::Urgent), q.live_len(Lane::Background)), (1, 1));
+        // Idempotent O(1) no-op on repeat promotion.
+        assert!(!q.promote("b"));
+        assert_eq!((q.live_len(Lane::Urgent), q.live_len(Lane::Background)), (1, 1));
+
+        while let Some((_, job)) = q.pop() {
+            job();
+        }
+        assert_eq!(*runs.lock().unwrap(), vec!["B", "A"]);
+        assert!(q.is_empty());
+        assert_eq!((q.live_len(Lane::Urgent), q.live_len(Lane::Background)), (0, 0));
+    }
+
+    #[test]
+    fn promote_missing_or_running_job_is_noop_485() {
+        let mut q = XlateQueue::default();
+        assert!(!q.promote(""));
+        assert!(!q.promote("missing"));
+        q.push("k1".into(), Lane::Background, Box::new(|| {}));
+        let (k, _) = q.pop().expect("popped k1");
+        assert_eq!(k, "k1");
+        // Already popped (in-flight / running): promote is a no-op and inserts nothing.
+        assert!(!q.promote("k1"));
+        assert!(q.is_empty());
+        assert!(q.pop().is_none());
+    }
+
+    #[test]
+    fn promoted_job_survives_panic_and_poison_485() {
+        let q = Arc::new(Mutex::new(XlateQueue::default()));
+        let ran = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        {
+            let mut g = umem::lockwait::lock(&q).unwrap();
+            let r1 = ran.clone();
+            g.push("bg1".into(), Lane::Background, Box::new(move || r1.lock().unwrap().push("bg1")));
+            g.push("boom".into(), Lane::Background, Box::new(|| panic!("promoted boom")));
+        }
+        let q2 = q.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = umem::lockwait::lock(&q2).unwrap();
+            panic!("poison xlate queue");
+        })
+        .join();
+        assert!(q.is_poisoned());
+
+        let mut g = umem::lockwait::lock(&q).unwrap_or_else(|e| e.into_inner());
+        assert!(g.promote("boom"));
+        let (k1, j1) = g.pop().expect("promoted job first");
+        assert_eq!(k1, "boom");
+        guarded(&k1, j1);
+        let (k2, j2) = g.pop().expect("background job survives");
+        assert_eq!(k2, "bg1");
+        guarded(&k2, j2);
+        assert!(g.pop().is_none());
+        assert!(g.is_empty());
+        assert_eq!(*ran.lock().unwrap(), vec!["bg1"]);
+    }
+
+    #[test]
+    fn xlate_promotion_preserves_stuck_deadline_485() {
+        let jobs = Jobs::default();
+        lock(&jobs).insert("shader-1".into(), Job::Queued);
+        let mut q = XlateQueue::default();
+        q.push("shader-1".into(), Lane::Background, Box::new(|| {}));
+        assert!(q.promote("shader-1"));
+        // Promotion touches queue lane only, never Jobs state or STUCK deadlines.
+        let st = state(&jobs, "shader-1").expect("still queued");
+        assert_eq!(st, Job::Queued);
+        let t0 = Instant::now();
+        assert_eq!(judge(&st, t0 + STUCK * 2), Ok(()));
+        // Once execution starts, STUCK is measured from Running(t0).
+        let running = Job::Running(t0);
+        assert_eq!(judge(&running, t0 + STUCK - Duration::from_secs(1)), Ok(()));
+        assert_eq!(judge(&running, t0 + STUCK), Err(JobErr::Stuck(STUCK)));
+    }
+
+    #[test]
+    fn no_background_starvation_when_urgent_is_finite_485() {
+        let mut q = XlateQueue::default();
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        for i in 0..8 {
+            let order = order.clone();
+            let k = format!("bg-{i}");
+            let k_out = k.clone();
+            q.push(k, Lane::Background, Box::new(move || order.lock().unwrap().push(k_out)));
+        }
+        for i in 0..4 {
+            let order = order.clone();
+            let k = format!("urg-{i}");
+            let k_out = k.clone();
+            q.push(k, Lane::Urgent, Box::new(move || order.lock().unwrap().push(k_out)));
+        }
+        assert!(q.promote("bg-7"));
+        while let Some((_, job)) = q.pop() {
+            job();
+        }
+        let got = order.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            vec!["urg-0", "urg-1", "urg-2", "urg-3", "bg-7", "bg-0", "bg-1", "bg-2", "bg-3", "bg-4", "bg-5", "bg-6"]
+        );
+        assert!(q.is_empty());
+        assert!(q.lanes[Lane::Urgent.idx()].is_empty());
+        assert!(q.lanes[Lane::Background.idx()].is_empty());
+        assert!(q.by_key.is_empty());
+        assert_eq!(q.live_counts, [0, 0]);
     }
 }
