@@ -415,9 +415,16 @@ fn check_dir_writable(dir: &Path) -> bool {
 fn query_gpus(runtime: Option<&RuntimePaths>) -> (Vec<DetectedGpu>, Option<bool>) {
     if let Some(rt) = runtime {
         let host = rt.host_boxon_bin.as_deref().and_then(|bin| {
-            Command::new(bin)
-                .args(["config", "--gpu-json"])
-                .output()
+            let mut cmd = Command::new(bin);
+            cmd.args(["config", "--gpu-json"]);
+            #[cfg(windows)]
+            if let Some((k, v)) = crate::runner::default_windows_vk_layer_env(
+                |k| std::env::var_os(k),
+                &[],
+            ) {
+                cmd.env(k, v);
+            }
+            cmd.output()
                 .ok()
                 .filter(|out| out.status.success())
                 .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())

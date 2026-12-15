@@ -186,6 +186,8 @@ impl Dev {
     pub fn new() -> Result<Dev, String> {
         let e = |x: vk::Result| format!("vulkan: {x}");
         unsafe {
+            // INVARIANT (#508): Always load Vulkan via `umem::load_entry()` so broken Windows
+            // implicit layers (`VK_LAYER_AMD_switchable_graphics`) are disabled before `vkCreateInstance`.
             let entry = umem::load_entry().map_err(|e| e.to_string())?;
             let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
             let want_debug_labels = crate::envc!("VKB_DEBUG_LABELS").is_ok_and(|v| v == "1");
@@ -349,6 +351,8 @@ impl Dev {
     pub fn from_umem(m: std::sync::Arc<umem::Memory>) -> Result<Dev, String> {
         let e = |x: vk::Result| format!("vulkan: {x}");
         unsafe {
+            // INVARIANT (#508): Always load Vulkan via `umem::load_entry()` so broken Windows
+            // implicit layers (`VK_LAYER_AMD_switchable_graphics`) are disabled before `vkCreateInstance`.
             let entry = umem::load_entry().map_err(|e| e.to_string())?;
             let instance = m.instance().clone();
             let dev = m.device().clone();

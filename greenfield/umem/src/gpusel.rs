@@ -802,8 +802,11 @@ fn mmap_works(fd: i32, len: usize) -> bool {
 /// stays open). Enumerating opens each GPU's render node, which wakes a runtime-suspended GPU for
 /// a few seconds; the engine's own start does the same.
 pub fn list() -> Result<Vec<GpuInfo>, String> {
+    // INVARIANT (#508): Route through `crate::load_entry()` so Windows disables
+    // `VK_LAYER_AMD_switchable_graphics` (and loads `vulkan-1.dll` consistently) before
+    // `vkCreateInstance` / `vkEnumeratePhysicalDevices`.
+    let entry = crate::load_entry().map_err(|e| e.to_string())?;
     unsafe {
-        let entry = ash::Entry::load().map_err(|e| format!("vulkan loader: {e}"))?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None).map_err(|e| format!("vkCreateInstance: {e}"))?;
         let r = instance.enumerate_physical_devices().map(|ps| ps.into_iter().map(|p| describe(&instance, p)).collect()).map_err(|e| format!("vkEnumeratePhysicalDevices: {e}"));

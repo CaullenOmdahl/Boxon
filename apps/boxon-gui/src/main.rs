@@ -110,6 +110,10 @@ fn install_window_close_handler(
 }
 
 fn main() {
+    // INVARIANT (#508): Disable broken Windows OEM `VK_LAYER_AMD_switchable_graphics` before
+    // spawning background threads or loading `vulkan-1.dll` (preserves explicit user overrides).
+    gpu_bench::disable_broken_windows_vk_layers();
+
     let action = match parse_cli_action(std::env::args().skip(1), |k| std::env::var(k).ok()) {
         Ok(a) => a,
         Err(err) => {

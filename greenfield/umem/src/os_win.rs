@@ -155,6 +155,9 @@ fn map_view_prot_plan(prot: Prot) -> (PAGE_PROTECTION_FLAGS, Option<PAGE_PROTECT
 }
 
 pub(crate) unsafe fn load_entry() -> Result<ash::Entry> {
+    // INVARIANT (#508): Defense-in-depth in case an internal caller invokes `os::load_entry()`
+    // directly instead of `crate::load_entry()`.
+    crate::disable_broken_windows_vk_layers();
     Ok(ash::Entry::from_static_fn(ash::StaticFn {
         get_instance_proc_addr: vkGetInstanceProcAddr,
     }))

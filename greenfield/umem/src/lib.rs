@@ -32,8 +32,60 @@ pub mod loud;
 mod os;
 pub mod timeline;
 
+/// Environment variable that disables the broken OEM `VK_LAYER_AMD_switchable_graphics`
+/// implicit Vulkan 1.2 layer on Windows hybrid-GPU laptops (`#508`).
+pub const DISABLE_AMD_SWITCHABLE_LAYER_ENV: &str = "DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1";
+
+/// Applies the default value `"1"` for [`DISABLE_AMD_SWITCHABLE_LAYER_ENV`] when not already
+/// present in the process environment, preserving explicit user overrides (e.g. `=0`).
+#[cfg(any(windows, test))]
+fn apply_disable_broken_windows_vk_layers_in<F, G>(get: F, set: G)
+where
+    F: FnOnce(&str) -> Option<std::ffi::OsString>,
+    G: FnOnce(&str, &str),
+{
+    // INVARIANT (#508): Never overwrite an explicit user setting (such as `=0`); only set `=1`
+    // when the variable is absent from the environment.
+    if get(DISABLE_AMD_SWITCHABLE_LAYER_ENV).is_none() {
+        set(DISABLE_AMD_SWITCHABLE_LAYER_ENV, "1");
+    }
+}
+
+/// Disables known-broken Windows OEM implicit Vulkan layers before `vulkan-1.dll` /
+/// `vkCreateInstance` initializes (`#508`).
+///
+/// On Windows hybrid laptops (AMD Ryzen iGPU + NVIDIA dGPU), the OEM
+/// `VK_LAYER_AMD_switchable_graphics` implicit Vulkan 1.2 layer causes
+/// `vkEnumeratePhysicalDevices` to fail immediately with `VK_INCOMPLETE`. Setting
+/// `DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1=1` before loading the Vulkan loader or calling
+/// `vkCreateInstance` bypasses that layer while preserving any explicit user override (e.g. `=0`).
+///
+/// No-op on non-Windows targets.
+pub fn disable_broken_windows_vk_layers() {
+    #[cfg(windows)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            apply_disable_broken_windows_vk_layers_in(
+                |k| std::env::var_os(k),
+                |k, v| {
+                    // SAFETY: Guarded by `Once` and executed prior to Vulkan loader / instance
+                    // initialization (`load_entry`) so no concurrent Vulkan loader readers race on
+                    // `DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1`.
+                    unsafe { std::env::set_var(k, v) };
+                },
+            );
+        });
+    }
+}
+
 /// Load the Vulkan entry point (`vulkan-1.dll` via `raw-dylib` on Windows, `ash::Entry::load` on Unix).
+///
+/// INVARIANT (#508): Calls [`disable_broken_windows_vk_layers`] before loading the Vulkan loader
+/// so `VK_LAYER_AMD_switchable_graphics` cannot break `vkEnumeratePhysicalDevices` on Windows
+/// hybrid laptops.
 pub fn load_entry() -> Result<ash::Entry> {
+    disable_broken_windows_vk_layers();
     unsafe { os::load_entry() }
 }
 pub use os::reserve;
@@ -1186,5 +1238,42 @@ mod host_range_tests {
         assert_eq!(st.host.len(), 1, "touching ranges merge");
         assert!(st.in_host(w, 0x30000));
         assert!(!st.in_host(w, 0x30001) && !st.in_host(w - 0x1000, 0x2000));
+    }
+}
+
+#[cfg(test)]
+mod win_vk_layer_tests {
+    use super::{apply_disable_broken_windows_vk_layers_in, DISABLE_AMD_SWITCHABLE_LAYER_ENV};
+    use std::ffi::OsString;
+
+    #[test]
+    fn sets_disable_amd_switchable_layer_when_unset_508() {
+        let mut applied: Option<(String, String)> = None;
+        apply_disable_broken_windows_vk_layers_in(
+            |_| None,
+            |k, v| applied = Some((k.to_owned(), v.to_owned())),
+        );
+        assert_eq!(
+            applied,
+            Some((DISABLE_AMD_SWITCHABLE_LAYER_ENV.to_owned(), "1".to_owned()))
+        );
+    }
+
+    #[test]
+    fn preserves_explicit_user_override_for_amd_switchable_layer_508() {
+        for user_val in ["0", "1", "custom"] {
+            let mut applied: Option<(String, String)> = None;
+            apply_disable_broken_windows_vk_layers_in(
+                |k| {
+                    assert_eq!(k, DISABLE_AMD_SWITCHABLE_LAYER_ENV);
+                    Some(OsString::from(user_val))
+                },
+                |k, v| applied = Some((k.to_owned(), v.to_owned())),
+            );
+            assert!(
+                applied.is_none(),
+                "explicit user value `{user_val}` must not be overwritten"
+            );
+        }
     }
 }

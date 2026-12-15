@@ -22,7 +22,9 @@ impl Memory {
     /// Initializes a Vulkan device, queues, sparse-bind ordering, and `umem` state for `cfg`.
     pub fn new(cfg: Config) -> Result<Memory> {
         unsafe {
-            let entry = os::load_entry()?;
+            // INVARIANT (#508): Route through `crate::load_entry()` so broken Windows implicit
+            // Vulkan layers (`VK_LAYER_AMD_switchable_graphics`) are disabled before `vkCreateInstance`.
+            let entry = crate::load_entry()?;
             let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
             // full_features (a renderer on this device): the surface extensions too, so it can present.
             let iexts_avail = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
