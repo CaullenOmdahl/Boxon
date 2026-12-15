@@ -26,6 +26,7 @@ pub mod kernel;
 pub mod lifecycle;
 #[cfg(windows)]
 pub mod media;
+pub mod mouse;
 #[cfg(windows)]
 pub mod net;
 pub mod pad_map;
@@ -55,6 +56,8 @@ use crate::HleModule;
 /// does: controllers go still, then the unix library takes no more calls.
 /// Safe to call more than once.
 pub fn before_process_end() {
+    // INVARIANT (#515): release desktop cursor capture on every exit path.
+    mouse::release_cursor();
     // INVARIANT (#222): a pad keeps its motors and trigger resistance after
     // its handle closes, so every exit path releases it here. Since #284
     // that is every HID pad's output, not only the DualSense's, and every
@@ -81,6 +84,8 @@ pub fn before_process_end() {
 /// For a crash the process may not get past: stops controller motors,
 /// trigger resistance and impulse triggers without waiting on any lock.
 pub fn quiet_controllers() {
+    // INVARIANT (#515): release desktop cursor capture even on crash/panic.
+    mouse::release_cursor();
     sdl_pads::quiet();
     #[cfg(windows)]
     {

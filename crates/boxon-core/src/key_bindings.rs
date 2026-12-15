@@ -95,6 +95,46 @@ pub enum Layout {
     Qwertz,
 }
 
+/// Default binding preset (`#515`): Universal PC KB+M (default) or pre-`#515`
+/// Legacy stand-in pad.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BindingPreset {
+    /// Universal PC KB+M defaults (`WASD`, `LMB`/`RMB` triggers, `Space` A,
+    /// `C`/`Left Ctrl` B, `R`/`X` X, `F`/`Y` Y, `Left Shift` L3, `V`/`MMB` R3,
+    /// `Q`/`Mouse4` LB, `E`/`Mouse5` RB, `Arrows`/`1..4` D-Pad, `Esc`/`Tab`/`M`).
+    #[default]
+    Universal,
+    /// Legacy pre-`#515` keyboard-only stand-in defaults (`IJKL`, `Enter`,
+    /// `Backspace`/`O`, `X`, `Y`, `Z`/`C`, `F`/`H`, `Q`/`E`).
+    Legacy,
+}
+
+impl BindingPreset {
+    /// All presets in display order.
+    pub const ALL: [BindingPreset; 2] = [BindingPreset::Universal, BindingPreset::Legacy];
+
+    /// The persisted / env id (`universal` or `legacy`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BindingPreset::Universal => "universal",
+            BindingPreset::Legacy => "legacy",
+        }
+    }
+
+    /// Parses a preset id, ignoring case and surrounding whitespace.
+    pub fn try_parse(raw: &str) -> Option<BindingPreset> {
+        BindingPreset::ALL
+            .into_iter()
+            .find(|p| p.as_str().eq_ignore_ascii_case(raw.trim()))
+    }
+
+    /// Parses a preset id; anything unknown falls back to [`BindingPreset::Universal`].
+    pub fn parse(raw: &str) -> BindingPreset {
+        Self::try_parse(raw).unwrap_or(BindingPreset::Universal)
+    }
+}
+
 /// The positions whose label tells the layouts apart (QWERTY `Q W Y A Z`).
 const DETECT_POSITIONS: [Scancode; 5] = [0x10, 0x11, 0x15, 0x1E, 0x2C];
 
@@ -363,59 +403,109 @@ impl Action {
     }
 
     /// The letter a [mnemonic](DefaultKind::Mnemonic) default is named for:
-    /// the QWERTY label of its default key. `None` for positional actions.
+    /// the QWERTY label of its legacy default key. `None` for positional actions.
     pub fn mnemonic_letter(self) -> Option<char> {
         (self.default_kind() == DefaultKind::Mnemonic)
-            .then(|| letter(*self.default_keys().first()?, Layout::Qwerty))
+            .then(|| {
+                letter(
+                    *self.default_keys_for(BindingPreset::Legacy).first()?,
+                    Layout::Qwerty,
+                )
+            })
             .flatten()
     }
 
-    /// The default keys on QWERTY positions: where every positional default
-    /// is on every layout and where a mnemonic one rests when its label has
-    /// no free position. [`Bindings::defaults`] has the keys of a layout.
+    /// The default keys on QWERTY positions for [`BindingPreset::Universal`] (`#515`):
+    /// where every positional default sits on every layout. [`Bindings::defaults`]
+    /// has the resolved keys of a layout.
     pub fn default_keys(self) -> &'static [Scancode] {
-        match self {
-            Action::Menu => &[sc::ESC],
-            Action::View => &[sc::TAB],
-            Action::A => &[sc::ENTER],
-            Action::B => &[sc::BACKSPACE, sc::O],
-            Action::X => &[sc::X],
-            Action::Y => &[sc::Y],
-            Action::DpadUp => &[sc::UP],
-            Action::DpadDown => &[sc::DOWN],
-            Action::DpadLeft => &[sc::LEFT],
-            Action::DpadRight => &[sc::RIGHT],
-            Action::LeftShoulder => &[sc::Q],
-            Action::RightShoulder => &[sc::E],
-            Action::LeftStickClick => &[sc::F],
-            Action::RightStickClick => &[sc::H],
-            Action::LeftTrigger => &[sc::Z],
-            Action::RightTrigger => &[sc::C],
-            Action::LeftStickUp => &[sc::W],
-            Action::LeftStickDown => &[sc::S],
-            Action::LeftStickLeft => &[sc::A],
-            Action::LeftStickRight => &[sc::D],
-            Action::RightStickUp => &[sc::I],
-            Action::RightStickDown => &[sc::K],
-            Action::RightStickLeft => &[sc::J],
-            Action::RightStickRight => &[sc::L],
+        self.default_keys_for(BindingPreset::Universal)
+    }
+
+    /// The default keys on QWERTY positions for `preset` (`#515`).
+    pub fn default_keys_for(self, preset: BindingPreset) -> &'static [Scancode] {
+        match preset {
+            BindingPreset::Universal => match self {
+                Action::Menu => &[sc::ESC],
+                Action::View => &[sc::TAB, sc::M],
+                Action::A => &[sc::SPACE, sc::ENTER],
+                Action::B => &[sc::C, sc::LCTRL],
+                Action::X => &[sc::R, sc::X],
+                Action::Y => &[sc::F, sc::Y],
+                Action::DpadUp => &[sc::UP, sc::DIGIT1],
+                Action::DpadDown => &[sc::DOWN, sc::DIGIT2],
+                Action::DpadLeft => &[sc::LEFT, sc::DIGIT3],
+                Action::DpadRight => &[sc::RIGHT, sc::DIGIT4],
+                Action::LeftShoulder => &[sc::Q, sc::MOUSE4],
+                Action::RightShoulder => &[sc::E, sc::MOUSE5],
+                Action::LeftStickClick => &[sc::LSHIFT],
+                Action::RightStickClick => &[sc::V, sc::MOUSE3],
+                Action::LeftTrigger => &[sc::MOUSE2],
+                Action::RightTrigger => &[sc::MOUSE1],
+                Action::LeftStickUp => &[sc::W],
+                Action::LeftStickDown => &[sc::S],
+                Action::LeftStickLeft => &[sc::A],
+                Action::LeftStickRight => &[sc::D],
+                Action::RightStickUp => &[sc::I],
+                Action::RightStickDown => &[sc::K],
+                Action::RightStickLeft => &[sc::J],
+                Action::RightStickRight => &[sc::L],
+            },
+            BindingPreset::Legacy => match self {
+                Action::Menu => &[sc::ESC],
+                Action::View => &[sc::TAB],
+                Action::A => &[sc::ENTER],
+                Action::B => &[sc::BACKSPACE, sc::O],
+                Action::X => &[sc::X],
+                Action::Y => &[sc::Y],
+                Action::DpadUp => &[sc::UP],
+                Action::DpadDown => &[sc::DOWN],
+                Action::DpadLeft => &[sc::LEFT],
+                Action::DpadRight => &[sc::RIGHT],
+                Action::LeftShoulder => &[sc::Q],
+                Action::RightShoulder => &[sc::E],
+                Action::LeftStickClick => &[sc::F],
+                Action::RightStickClick => &[sc::H],
+                Action::LeftTrigger => &[sc::Z],
+                Action::RightTrigger => &[sc::C],
+                Action::LeftStickUp => &[sc::W],
+                Action::LeftStickDown => &[sc::S],
+                Action::LeftStickLeft => &[sc::A],
+                Action::LeftStickRight => &[sc::D],
+                Action::RightStickUp => &[sc::I],
+                Action::RightStickDown => &[sc::K],
+                Action::RightStickLeft => &[sc::J],
+                Action::RightStickRight => &[sc::L],
+            },
         }
     }
 }
 
-/// Named scancodes used by the defaults.
+/// Returns `true` when `scancode` is one of the synthetic mouse button/wheel
+/// tokens (`0xF001..=0xF007`, `#515`).
+pub const fn is_mouse_code(scancode: Scancode) -> bool {
+    matches!(scancode, sc::MOUSE1..=sc::WHEEL_DOWN)
+}
+
+/// Named scancodes used by the defaults (plus synthetic mouse tokens `#515`).
 pub mod sc {
     use super::Scancode;
     pub const ESC: Scancode = 0x01;
+    pub const DIGIT1: Scancode = 0x02;
+    pub const DIGIT2: Scancode = 0x03;
+    pub const DIGIT3: Scancode = 0x04;
+    pub const DIGIT4: Scancode = 0x05;
     pub const BACKSPACE: Scancode = 0x0E;
     pub const TAB: Scancode = 0x0F;
     pub const Q: Scancode = 0x10;
     pub const W: Scancode = 0x11;
     pub const E: Scancode = 0x12;
+    pub const R: Scancode = 0x13;
     pub const Y: Scancode = 0x15;
     pub const I: Scancode = 0x17;
     pub const O: Scancode = 0x18;
     pub const ENTER: Scancode = 0x1C;
+    pub const LCTRL: Scancode = 0x1D;
     pub const A: Scancode = 0x1E;
     pub const S: Scancode = 0x1F;
     pub const D: Scancode = 0x20;
@@ -424,14 +514,25 @@ pub mod sc {
     pub const J: Scancode = 0x24;
     pub const K: Scancode = 0x25;
     pub const L: Scancode = 0x26;
+    pub const LSHIFT: Scancode = 0x2A;
     pub const Z: Scancode = 0x2C;
     pub const X: Scancode = 0x2D;
     pub const C: Scancode = 0x2E;
+    pub const V: Scancode = 0x2F;
+    pub const M: Scancode = 0x32;
     pub const SPACE: Scancode = 0x39;
     pub const UP: Scancode = 0xE048;
     pub const LEFT: Scancode = 0xE04B;
     pub const RIGHT: Scancode = 0xE04D;
     pub const DOWN: Scancode = 0xE050;
+    /// Synthetic mouse input tokens (`#515`), disjoint from Windows set-1 scancodes.
+    pub const MOUSE1: Scancode = 0xF001;
+    pub const MOUSE2: Scancode = 0xF002;
+    pub const MOUSE3: Scancode = 0xF003;
+    pub const MOUSE4: Scancode = 0xF004;
+    pub const MOUSE5: Scancode = 0xF005;
+    pub const WHEEL_UP: Scancode = 0xF006;
+    pub const WHEEL_DOWN: Scancode = 0xF007;
 }
 
 /// Keys the launcher can capture: scancode, `KeyboardEvent.code`, QWERTY label.
@@ -536,6 +637,13 @@ const KEYS: &[(Scancode, &str, &str)] = &[
     (0xE051, "PageDown", "Page Down"),
     (0xE052, "Insert", "Insert"),
     (0xE053, "Delete", "Delete"),
+    (sc::MOUSE1, "Mouse1", "LMB"),
+    (sc::MOUSE2, "Mouse2", "RMB"),
+    (sc::MOUSE3, "Mouse3", "MMB"),
+    (sc::MOUSE4, "Mouse4", "Mouse4"),
+    (sc::MOUSE5, "Mouse5", "Mouse5"),
+    (sc::WHEEL_UP, "WheelUp", "Wheel Up"),
+    (sc::WHEEL_DOWN, "WheelDown", "Wheel Down"),
 ];
 
 /// The scancode of a browser `KeyboardEvent.code` (a physical position).
@@ -727,6 +835,8 @@ pub enum Note {
     UnknownAction(String),
     /// `layout=<id>` in `BOXON_KEY_BINDINGS` named no layout; `auto` is used.
     UnknownLayout(String),
+    /// `preset=<id>` in `BOXON_KEY_BINDINGS` named no preset; `universal` is used.
+    UnknownPreset(String),
     UnresolvedKey {
         action: Action,
         entry: String,
@@ -747,22 +857,29 @@ pub struct Resolved {
     pub notes: Vec<Note>,
 }
 
-/// The default keys of every action on `layout` (`Auto` is QWERTY), given the
-/// `claimed` keys the user bound explicitly.
+/// The default keys of every action on `layout` (`Auto` is QWERTY) for `preset`,
+/// given the `claimed` keys the user bound explicitly.
 ///
-/// Positional defaults are the QWERTY positions. A mnemonic default moves to
-/// the position labelled with its letter on `layout`, unless that position is
-/// a positional default's, a `claimed` key, or a position another mnemonic
-/// default stays on; then it keeps its QWERTY position. The last rule repeats
-/// until nothing changes, so the table never has two defaults on one key and
-/// a user's rebind is never taken over by a default that moved.
-fn default_table(layout: Layout, claimed: &[Scancode]) -> Vec<Vec<Scancode>> {
+/// Positional defaults are the QWERTY positions. On [`BindingPreset::Legacy`],
+/// a mnemonic default moves to the position labelled with its letter on `layout`,
+/// unless that position is a positional default's, a `claimed` key, or a position
+/// another mnemonic default stays on; then it keeps its QWERTY position.
+/// On [`BindingPreset::Universal`], `Action::Y`'s secondary `Y` key follows the
+/// `Y` label on QWERTZ (`0x2C`) unless `0x2C` is claimed.
+fn default_table(layout: Layout, preset: BindingPreset, claimed: &[Scancode]) -> Vec<Vec<Scancode>> {
     let mut table: Vec<Vec<Scancode>> = Action::ALL
         .iter()
-        .map(|a| a.default_keys().to_vec())
+        .map(|a| a.default_keys_for(preset).to_vec())
         .collect();
     let layout = layout.resolve();
     if layout == Layout::Qwerty {
+        return table;
+    }
+    if preset == BindingPreset::Universal {
+        // On QWERTZ, the `Y` key sits at `0x2C` (unused by any Universal default).
+        if layout == Layout::Qwertz && !claimed.contains(&sc::Z) {
+            table[Action::Y.index()] = vec![sc::F, sc::Z];
+        }
         return table;
     }
     let mnemonic: Vec<Action> = Action::ALL
@@ -772,7 +889,7 @@ fn default_table(layout: Layout, claimed: &[Scancode]) -> Vec<Vec<Scancode>> {
     let blocked: Vec<Scancode> = Action::ALL
         .into_iter()
         .filter(|a| a.default_kind() == DefaultKind::Positional)
-        .flat_map(|a| a.default_keys().iter().copied())
+        .flat_map(|a| a.default_keys_for(preset).iter().copied())
         .chain(claimed.iter().copied())
         .collect();
     // (action, label position on `layout`) for every mnemonic default whose
@@ -781,7 +898,8 @@ fn default_table(layout: Layout, claimed: &[Scancode]) -> Vec<Vec<Scancode>> {
         .iter()
         .filter_map(|&a| {
             let target = scancode_for_letter(a.mnemonic_letter()?, layout)?;
-            (a.default_keys() != [target] && !blocked.contains(&target)).then_some((a, target))
+            (a.default_keys_for(preset) != [target] && !blocked.contains(&target))
+                .then_some((a, target))
         })
         .collect();
     loop {
@@ -789,7 +907,7 @@ fn default_table(layout: Layout, claimed: &[Scancode]) -> Vec<Vec<Scancode>> {
         let staying: Vec<Scancode> = mnemonic
             .iter()
             .filter(|a| !moving.iter().any(|(m, _)| m == *a))
-            .flat_map(|a| a.default_keys().iter().copied())
+            .flat_map(|a| a.default_keys_for(preset).iter().copied())
             .collect();
         let mut seen: Vec<Scancode> = Vec::new();
         moving.retain(|&(_, target)| {
@@ -807,7 +925,7 @@ fn default_table(layout: Layout, claimed: &[Scancode]) -> Vec<Vec<Scancode>> {
     table
 }
 
-/// The keys of every action, on one layout.
+/// The keys of every action, on one layout and preset.
 ///
 /// An action is either at its layout default (it follows the layout) or
 /// *explicit*: the user bound, unbound or cleared it, and it keeps exactly
@@ -819,29 +937,42 @@ pub struct Bindings {
     explicit: Vec<bool>,
     /// The layout the defaults were made for; never [`Layout::Auto`].
     layout: Layout,
+    /// The binding preset the defaults follow (`#515`).
+    preset: BindingPreset,
 }
 
 impl Default for Bindings {
-    /// The QWERTY defaults.
+    /// The QWERTY Universal PC defaults.
     fn default() -> Self {
         Bindings::defaults(Layout::Qwerty)
     }
 }
 
 impl Bindings {
-    /// The defaults of `layout` (`Auto` is QWERTY), nothing explicit.
+    /// The Universal PC defaults of `layout` (`Auto` is QWERTY), nothing explicit.
     pub fn defaults(layout: Layout) -> Bindings {
+        Bindings::defaults_with_preset(layout, BindingPreset::Universal)
+    }
+
+    /// The defaults of `layout` (`Auto` is QWERTY) for `preset`, nothing explicit.
+    pub fn defaults_with_preset(layout: Layout, preset: BindingPreset) -> Bindings {
         let layout = layout.resolve();
         Bindings {
-            keys: default_table(layout, &[]),
+            keys: default_table(layout, preset, &[]),
             explicit: vec![false; Action::ALL.len()],
             layout,
+            preset,
         }
     }
 
     /// The layout the defaults follow.
     pub fn layout(&self) -> Layout {
         self.layout
+    }
+
+    /// The binding preset the defaults follow (`#515`).
+    pub fn preset(&self) -> BindingPreset {
+        self.preset
     }
 
     /// The keys bound to `action`, in slot order.
@@ -855,19 +986,19 @@ impl Bindings {
         self.explicit[action.index()]
     }
 
-    /// The default keys of `action` on this layout (what a reset restores).
+    /// The default keys of `action` on this layout and preset (what a reset restores).
     pub fn default_keys_of(&self, action: Action) -> Vec<Scancode> {
-        Bindings::defaults(self.layout).keys[action.index()].clone()
+        Bindings::defaults_with_preset(self.layout, self.preset).keys[action.index()].clone()
     }
 
-    /// Whether `action` is at its default keys on this layout.
+    /// Whether `action` is at its default keys on this layout and preset.
     pub fn is_default_action(&self, action: Action) -> bool {
         self.keys(action) == self.default_keys_of(action)
     }
 
     /// Whether `action`'s layout default is another key than on QWERTY.
     pub fn default_moved(&self, action: Action) -> bool {
-        self.default_keys_of(action) != action.default_keys()
+        self.default_keys_of(action) != action.default_keys_for(self.preset)
     }
 
     /// Whether `action` is held given the held scancodes.
@@ -883,9 +1014,9 @@ impl Bindings {
             .collect()
     }
 
-    /// Whether every action has the default keys of this layout.
+    /// Whether every action has the default keys of this layout and preset.
     pub fn is_default(&self) -> bool {
-        self.keys == Bindings::defaults(self.layout).keys
+        self.keys == Bindings::defaults_with_preset(self.layout, self.preset).keys
     }
 
     /// Keys held by more than one action.
@@ -913,7 +1044,7 @@ impl Bindings {
             .filter(|&a| self.explicit[a.index()])
             .flat_map(|a| self.keys[a.index()].iter().copied())
             .collect();
-        let table = default_table(self.layout, &claimed);
+        let table = default_table(self.layout, self.preset, &claimed);
         for a in Action::ALL {
             if !self.explicit[a.index()] {
                 self.keys[a.index()] = table[a.index()].clone();
@@ -989,9 +1120,9 @@ impl Bindings {
         self.refresh();
     }
 
-    /// Back to the defaults of this layout for everything.
+    /// Back to the defaults of this layout and preset for everything.
     pub fn reset_all(&mut self) {
-        *self = Bindings::defaults(self.layout);
+        *self = Bindings::defaults_with_preset(self.layout, self.preset);
     }
 
     /// What the user chose, as persisted (scancodes only): the explicit
@@ -1013,13 +1144,19 @@ impl Bindings {
             .collect()
     }
 
-    /// Applies persisted `overrides` over the defaults of `layout` (`Auto`
-    /// is QWERTY; resolve it first to use the host's). `layout` also resolves
-    /// the legacy label-based spellings. Never fails: what cannot be used is
-    /// dropped and reported in [`Resolved::notes`], and an action left with no
-    /// usable key keeps its defaults (only an empty list means unbound).
+    /// Applies persisted `overrides` over the Universal PC defaults of `layout`.
     pub fn resolve(overrides: &Overrides, layout: Layout) -> Resolved {
-        let mut bindings = Bindings::defaults(layout);
+        Bindings::resolve_with_preset(overrides, layout, BindingPreset::Universal)
+    }
+
+    /// Applies persisted `overrides` over the defaults of `layout` and `preset`
+    /// (`Auto` is QWERTY; resolve it first to use the host's).
+    pub fn resolve_with_preset(
+        overrides: &Overrides,
+        layout: Layout,
+        preset: BindingPreset,
+    ) -> Resolved {
+        let mut bindings = Bindings::defaults_with_preset(layout, preset);
         let mut notes = Vec::new();
         for (id, entries) in overrides {
             let Some(action) = Action::from_id(id) else {
@@ -1070,15 +1207,12 @@ impl Bindings {
         Resolved { bindings, notes }
     }
 
-    /// Compact form for `BOXON_KEY_BINDINGS`: `layout=azerty;action=11,e048;
-    /// other=` (hex scancodes), the layout setting first unless it is `auto`,
-    /// then only the explicit actions. Empty for `auto` and the defaults, which
-    /// is exactly what a CLI run without the variable uses.
-    ///
-    /// `setting` is the user's layout setting (not [`Bindings::layout`], which
-    /// is what `auto` resolved to on this host): `auto` stays out of the spec
-    /// so the runtime asks its own host, like a run without the variable.
+    /// Compact form for `BOXON_KEY_BINDINGS`: `preset=legacy;layout=azerty;action=11,e048;
+    /// other=` (hex scancodes), omitting `preset` when `universal` and `layout`
+    /// when `auto`.
     pub fn to_env_spec(&self, setting: Layout) -> String {
+        let preset = (self.preset != BindingPreset::Universal)
+            .then(|| format!("preset={}", self.preset.as_str()));
         let layout = (setting != Layout::Auto).then(|| format!("layout={}", setting.as_str()));
         let actions = Action::ALL
             .into_iter()
@@ -1087,21 +1221,21 @@ impl Bindings {
                 let keys: Vec<String> = self.keys(a).iter().map(|k| format!("{k:x}")).collect();
                 format!("{}={}", a.id(), keys.join(","))
             });
-        layout
+        preset
             .into_iter()
+            .chain(layout)
             .chain(actions)
             .collect::<Vec<_>>()
             .join(";")
     }
 
-    /// Reads [`Bindings::to_env_spec`] (empty or blank = `auto` and the
-    /// defaults). `detect` is asked only for `auto`: the host's own layout, see
-    /// [`Layout::detect`]. Unreadable parts are dropped and reported, so a bad
-    /// variable never hides the rest.
+    /// Reads [`Bindings::to_env_spec`] (empty or blank = `universal` + `auto`
+    /// defaults). `detect` is asked only for `auto`.
     pub fn from_env_spec(spec: &str, detect: impl FnOnce() -> Option<Layout>) -> Resolved {
         let mut overrides = Overrides::new();
         let mut notes = Vec::new();
         let mut setting = Layout::Auto;
+        let mut preset = BindingPreset::Universal;
         for part in spec.split(';').map(str::trim).filter(|p| !p.is_empty()) {
             let Some((id, keys)) = part.split_once('=') else {
                 notes.push(Note::UnknownAction(part.to_owned()));
@@ -1111,6 +1245,13 @@ impl Bindings {
                 match Layout::try_parse(keys) {
                     Some(l) => setting = l,
                     None => notes.push(Note::UnknownLayout(keys.trim().to_owned())),
+                }
+                continue;
+            }
+            if id.trim() == "preset" {
+                match BindingPreset::try_parse(keys) {
+                    Some(p) => preset = p,
+                    None => notes.push(Note::UnknownPreset(keys.trim().to_owned())),
                 }
                 continue;
             }
@@ -1125,17 +1266,29 @@ impl Bindings {
                 .collect();
             overrides.insert(id.trim().to_owned(), entries);
         }
-        let mut resolved = Bindings::resolve(&overrides, setting.resolve_with(detect));
+        let mut resolved =
+            Bindings::resolve_with_preset(&overrides, setting.resolve_with(detect), preset);
         notes.append(&mut resolved.notes);
         resolved.notes = notes;
         resolved
     }
 }
 
-/// Reads one legacy spelling: `vk:0x57`, `vk:87`, `sc:0x11`, or a single
-/// letter / digit (a label).
+/// Reads one legacy or named token spelling: `vk:0x57`, `vk:87`, `sc:0x11`,
+/// mouse token (`LMB`/`RMB`/`MMB`/`Mouse1..5`/`WheelUp`/`WheelDown`), or a
+/// single letter / digit (a label).
 fn parse_legacy(text: &str, layout: Layout) -> Option<Scancode> {
     let text = text.trim();
+    match text.to_ascii_lowercase().as_str() {
+        "lmb" | "mouse1" => return Some(sc::MOUSE1),
+        "rmb" | "mouse2" => return Some(sc::MOUSE2),
+        "mmb" | "mouse3" => return Some(sc::MOUSE3),
+        "mouse4" => return Some(sc::MOUSE4),
+        "mouse5" => return Some(sc::MOUSE5),
+        "wheelup" | "wheel_up" => return Some(sc::WHEEL_UP),
+        "wheeldown" | "wheel_down" => return Some(sc::WHEEL_DOWN),
+        _ => {}
+    }
     let number = |s: &str| {
         let s = s.trim();
         match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -1194,7 +1347,7 @@ mod tests {
 
     #[test]
     fn defaults_keep_the_old_qwerty_table() {
-        let defaults = Bindings::default();
+        let defaults = Bindings::defaults_with_preset(Layout::Qwerty, BindingPreset::Legacy);
         for (vk, action) in LEGACY {
             let sc = default_scancode_for_vk(vk).unwrap();
             assert!(
@@ -1210,6 +1363,48 @@ mod tests {
         for a in Action::ALL {
             assert!(defaults.keys(a).iter().all(|&k| !is_reserved(k)));
         }
+    }
+
+    #[test]
+    fn universal_pc_defaults_and_mouse_tokens_515() {
+        for layout in [Layout::Qwerty, Layout::Azerty, Layout::Qwertz] {
+            let b = Bindings::defaults(layout);
+            assert_eq!(b.preset(), BindingPreset::Universal);
+            assert!(b.conflicts().is_empty(), "{layout:?}");
+            assert!(b.is_default());
+            assert_eq!(b.keys(Action::RightTrigger), &[sc::MOUSE1]);
+            assert_eq!(b.keys(Action::LeftTrigger), &[sc::MOUSE2]);
+            assert_eq!(b.keys(Action::A), &[sc::SPACE, sc::ENTER]);
+            assert_eq!(b.keys(Action::B), &[sc::C, sc::LCTRL]);
+            assert_eq!(b.keys(Action::X), &[sc::R, sc::X]);
+            assert_eq!(b.keys(Action::LeftStickClick), &[sc::LSHIFT]);
+            assert_eq!(b.keys(Action::RightStickClick), &[sc::V, sc::MOUSE3]);
+            assert_eq!(b.keys(Action::LeftShoulder), &[sc::Q, sc::MOUSE4]);
+            assert_eq!(b.keys(Action::RightShoulder), &[sc::E, sc::MOUSE5]);
+            assert_eq!(b.keys(Action::Menu), &[sc::ESC]);
+            assert_eq!(b.keys(Action::View), &[sc::TAB, sc::M]);
+            if layout == Layout::Qwertz {
+                assert_eq!(b.keys(Action::Y), &[sc::F, sc::Z]);
+            } else {
+                assert_eq!(b.keys(Action::Y), &[sc::F, sc::Y]);
+            }
+        }
+        assert!(is_mouse_code(sc::MOUSE1));
+        assert!(is_mouse_code(sc::WHEEL_DOWN));
+        assert!(!is_mouse_code(sc::SPACE));
+        assert_eq!(label(sc::MOUSE1, Layout::Qwerty), "LMB");
+        assert_eq!(label(sc::MOUSE2, Layout::Qwerty), "RMB");
+        assert_eq!(label(sc::MOUSE3, Layout::Qwerty), "MMB");
+        assert_eq!(from_dom_code("Mouse1"), Some(sc::MOUSE1));
+        assert_eq!(from_dom_code("WheelUp"), Some(sc::WHEEL_UP));
+        // Env spec round-trip with preset=legacy and mouse aliases.
+        let legacy = Bindings::defaults_with_preset(Layout::Qwerty, BindingPreset::Legacy);
+        assert_eq!(legacy.to_env_spec(Layout::Auto), "preset=legacy");
+        let parsed = Bindings::from_env_spec("preset=legacy;right_trigger=LMB;left_trigger=RMB", || None);
+        assert_eq!(parsed.bindings.preset(), BindingPreset::Legacy);
+        assert_eq!(parsed.bindings.keys(Action::RightTrigger), &[sc::MOUSE1]);
+        assert_eq!(parsed.bindings.keys(Action::LeftTrigger), &[sc::MOUSE2]);
+        assert!(parsed.notes.is_empty(), "{:?}", parsed.notes);
     }
 
     #[test]
@@ -1404,12 +1599,12 @@ mod tests {
 
         // A hand-written or old file mixes spellings.
         let mixed: Overrides = toml::from_str(
-            "left_stick_up = [\"vk:0x57\", 72]\nright_trigger = [\"M\"]\nbogus = [1]\n",
+            "left_stick_up = [\"vk:0x57\", 72]\nright_trigger = [\"P\"]\nbogus = [1]\n",
         )
         .unwrap();
         let r = Bindings::resolve(&mixed, Layout::Qwerty);
         assert_eq!(r.bindings.keys(Action::LeftStickUp), &[sc::W, 0x48]);
-        assert_eq!(r.bindings.keys(Action::RightTrigger), &[0x32]);
+        assert_eq!(r.bindings.keys(Action::RightTrigger), &[0x19]);
         assert_eq!(r.notes, vec![Note::UnknownAction("bogus".into())]);
     }
 
@@ -1473,8 +1668,8 @@ mod tests {
         assert!(b.conflicts().is_empty());
         // Rebinding the same key to its own action is fine and not a duplicate.
         assert_eq!(b.bind(Action::RightStickUp, 0, sc::W, false), Ok(None));
-        assert_eq!(b.bind(Action::B, 1, sc::BACKSPACE, false), Ok(None));
-        assert_eq!(b.keys(Action::B), &[sc::BACKSPACE]);
+        assert_eq!(b.bind(Action::B, 1, sc::C, false), Ok(None));
+        assert_eq!(b.keys(Action::B), &[sc::C]);
         // F-keys, a third key, and a gap in the slots are refused.
         assert_eq!(
             b.bind(Action::X, 0, 0x57, true),
@@ -1522,9 +1717,9 @@ mod tests {
         let mut b = Bindings::default();
         b.bind(Action::LeftStickUp, 0, sc::UP, true).unwrap();
         b.bind(Action::DpadUp, 0, sc::W, false).unwrap();
-        b.unbind(Action::View, 0);
+        b.unbind(Action::Menu, 0);
         let text = b.to_env_spec(Layout::Auto);
-        assert_eq!(text, "left_stick_up=e048;dpad_up=11;view=");
+        assert_eq!(text, "left_stick_up=e048;dpad_up=11;menu=");
         let r = spec(&text);
         assert_eq!(r.bindings, b);
         assert!(r.notes.is_empty(), "{:?}", r.notes);
@@ -1538,7 +1733,7 @@ mod tests {
         assert_eq!(r.bindings.keys(Action::A), Action::A.default_keys());
         for bad in ["a=zz", "a=3b", "a=0", "a=ffffff", "a=zz,3b"] {
             let r = spec(bad);
-            assert_eq!(r.bindings.keys(Action::A), &[sc::ENTER], "{bad}");
+            assert_eq!(r.bindings.keys(Action::A), Action::A.default_keys(), "{bad}");
             assert!(!r.notes.is_empty(), "{bad}");
         }
         assert!(spec("a=").bindings.keys(Action::A).is_empty());
@@ -1561,9 +1756,9 @@ mod tests {
         }
         // `auto` is absent from the spec, so a run with and one without agree.
         let mut b = Bindings::defaults(Layout::Azerty);
-        b.bind(Action::A, 0, sc::SPACE, false).unwrap();
-        assert_eq!(b.to_env_spec(Layout::Auto), "a=39");
-        assert_eq!(b.to_env_spec(Layout::Azerty), "layout=azerty;a=39");
+        b.bind(Action::Menu, 0, 0x19, false).unwrap();
+        assert_eq!(b.to_env_spec(Layout::Auto), "menu=19");
+        assert_eq!(b.to_env_spec(Layout::Azerty), "layout=azerty;menu=19");
         let from_cli = Bindings::from_env_spec("", || Some(Layout::Qwertz));
         let from_launcher = Bindings::from_env_spec(
             &Bindings::defaults(Layout::Auto).to_env_spec(Layout::Auto),
@@ -1606,19 +1801,22 @@ mod tests {
     }
 
     /// Every layout's default table is conflict-free and keeps the same
-    /// physical keys for the positional actions.
+    /// physical keys for the positional actions (Legacy preset `#274`).
     #[test]
     fn default_tables_per_layout() {
-        let qwerty = Bindings::defaults(Layout::Qwerty);
+        let qwerty = Bindings::defaults_with_preset(Layout::Qwerty, BindingPreset::Legacy);
         for layout in [Layout::Qwerty, Layout::Azerty, Layout::Qwertz] {
-            let b = Bindings::defaults(layout);
+            let b = Bindings::defaults_with_preset(layout, BindingPreset::Legacy);
             assert_eq!(b.layout(), layout);
             assert!(b.conflicts().is_empty(), "{layout:?}");
             assert!(b.is_default() && b.to_overrides().is_empty());
             for a in Action::ALL {
                 assert!(b.keys(a).iter().all(|&k| !is_reserved(k)));
                 assert!(!b.keys(a).is_empty(), "{a:?} {layout:?}");
-                assert_eq!(b.keys(a).len(), a.default_keys().len());
+                assert_eq!(
+                    b.keys(a).len(),
+                    a.default_keys_for(BindingPreset::Legacy).len()
+                );
                 if a.default_kind() == DefaultKind::Positional {
                     assert_eq!(b.keys(a), qwerty.keys(a), "{a:?} on {layout:?}");
                     assert!(!b.default_moved(a));
@@ -1628,12 +1826,14 @@ mod tests {
             }
         }
         // Auto is QWERTY until resolved.
-        assert_eq!(Bindings::defaults(Layout::Auto), qwerty);
-        assert_eq!(Bindings::default(), qwerty);
+        assert_eq!(
+            Bindings::defaults_with_preset(Layout::Auto, BindingPreset::Legacy),
+            qwerty
+        );
 
         // AZERTY: positions as QWERTY (the Z label sits on the stick-up
         // position, which is positional), only the labels differ.
-        let azerty = Bindings::defaults(Layout::Azerty);
+        let azerty = Bindings::defaults_with_preset(Layout::Azerty, BindingPreset::Legacy);
         for a in Action::ALL {
             assert_eq!(azerty.keys(a), qwerty.keys(a), "{a:?}");
         }
@@ -1657,7 +1857,7 @@ mod tests {
         assert_eq!(label(azerty.keys(Action::X)[0], Layout::Azerty), "X");
 
         // QWERTZ: Y and Z swap positions with their labels; nothing else moves.
-        let qwertz = Bindings::defaults(Layout::Qwertz);
+        let qwertz = Bindings::defaults_with_preset(Layout::Qwertz, BindingPreset::Legacy);
         assert_eq!(qwertz.keys(Action::Y), &[0x2C]);
         assert_eq!(qwertz.keys(Action::LeftTrigger), &[0x15]);
         assert_eq!(label(0x2C, Layout::Qwertz), "Y");
@@ -1705,9 +1905,9 @@ mod tests {
                 .count(),
             21
         );
-        // Every mnemonic action is a single letter key with a QWERTY label.
+        // Every mnemonic action in Legacy is a single letter key with a QWERTY label.
         for a in mnemonic {
-            assert_eq!(a.default_keys().len(), 1);
+            assert_eq!(a.default_keys_for(BindingPreset::Legacy).len(), 1);
             assert!(a.mnemonic_letter().is_some_and(|c| c.is_ascii_uppercase()));
         }
     }
@@ -1717,14 +1917,14 @@ mod tests {
     #[test]
     fn rebinds_win_over_every_layout() {
         for from in [Layout::Qwerty, Layout::Azerty, Layout::Qwertz] {
-            let mut b = Bindings::defaults(from);
+            let mut b = Bindings::defaults_with_preset(from, BindingPreset::Legacy);
             b.bind(Action::LeftTrigger, 0, sc::SPACE, false).unwrap();
             b.bind(Action::Y, 0, 0x30, false).unwrap();
             b.bind(Action::LeftStickUp, 0, sc::UP, true).unwrap();
             let saved = b.to_overrides();
             assert_eq!(saved.len(), 4, "{from:?}: three rebinds and the taken key");
             for to in [Layout::Qwerty, Layout::Azerty, Layout::Qwertz] {
-                let r = Bindings::resolve(&saved, to);
+                let r = Bindings::resolve_with_preset(&saved, to, BindingPreset::Legacy);
                 assert!(r.notes.is_empty(), "{from:?}->{to:?} {:?}", r.notes);
                 for a in [
                     Action::LeftTrigger,
@@ -1745,12 +1945,14 @@ mod tests {
     /// user's, so a later layout change does not move it.
     #[test]
     fn rebinding_to_the_default_key_pins_it() {
-        let mut b = Bindings::defaults(Layout::Qwerty);
+        let mut b = Bindings::defaults_with_preset(Layout::Qwerty, BindingPreset::Legacy);
         assert!(!b.is_explicit(Action::Y));
         b.bind(Action::Y, 0, sc::Y, false).unwrap();
         assert!(b.is_explicit(Action::Y) && b.is_default());
         assert_eq!(b.to_overrides().len(), 1);
-        let on_qwertz = Bindings::resolve(&b.to_overrides(), Layout::Qwertz).bindings;
+        let on_qwertz =
+            Bindings::resolve_with_preset(&b.to_overrides(), Layout::Qwertz, BindingPreset::Legacy)
+                .bindings;
         assert_eq!(
             on_qwertz.keys(Action::Y),
             &[sc::Y],
@@ -1765,14 +1967,16 @@ mod tests {
         );
         assert!(on_qwertz.conflicts().is_empty());
         // An unpinned default follows.
-        let free = Bindings::resolve(&Overrides::new(), Layout::Qwertz).bindings;
+        let free =
+            Bindings::resolve_with_preset(&Overrides::new(), Layout::Qwertz, BindingPreset::Legacy)
+                .bindings;
         assert_eq!(free.keys(Action::Y), &[sc::Z]);
     }
 
     /// Reset gives the layout's defaults, per action and for everything.
     #[test]
     fn reset_yields_the_layouts_defaults() {
-        let mut b = Bindings::defaults(Layout::Qwertz);
+        let mut b = Bindings::defaults_with_preset(Layout::Qwertz, BindingPreset::Legacy);
         b.bind(Action::Y, 0, sc::SPACE, false).unwrap();
         b.bind(Action::RightStickUp, 0, 0x2C, true).unwrap(); // takes Y's old key? it is free now
         b.unbind(Action::LeftTrigger, 0);
@@ -1790,7 +1994,7 @@ mod tests {
         assert_eq!(b.keys(Action::RightStickUp), &[sc::I]);
         assert!(b.conflicts().is_empty());
         let mut all = Bindings::defaults(Layout::Azerty);
-        all.bind(Action::A, 0, sc::SPACE, false).unwrap();
+        all.bind(Action::Menu, 0, 0x19, false).unwrap();
         all.reset_all();
         assert!(all.is_default() && all.to_env_spec(Layout::Azerty) == "layout=azerty");
         assert_eq!(all.layout(), Layout::Azerty);
@@ -1801,11 +2005,11 @@ mod tests {
     #[test]
     fn a_default_never_lands_on_a_rebound_key() {
         // On QWERTY the user frees 0x2C... and parks the right stick on 0x15.
-        let mut b = Bindings::defaults(Layout::Qwerty);
+        let mut b = Bindings::defaults_with_preset(Layout::Qwerty, BindingPreset::Legacy);
         b.bind(Action::Y, 0, 0x30, false).unwrap(); // Y leaves 0x15
         b.bind(Action::RightStickUp, 0, sc::Y, false).unwrap(); // takes 0x15
         let saved = b.to_overrides();
-        let r = Bindings::resolve(&saved, Layout::Qwertz);
+        let r = Bindings::resolve_with_preset(&saved, Layout::Qwertz, BindingPreset::Legacy);
         // LT's label (Z) is 0x15, now the right stick's: LT keeps 0x2C.
         assert_eq!(r.bindings.keys(Action::LeftTrigger), &[sc::Z]);
         assert_eq!(r.bindings.keys(Action::RightStickUp), &[sc::Y]);
@@ -1850,10 +2054,10 @@ mod tests {
             Layout::Qwertz.resolve_with(|| Some(Layout::Azerty)),
             Layout::Qwertz
         );
-        // Auto on an AZERTY host moves nothing but the labels; on QWERTZ the Y/Z pair.
+        // Auto on an AZERTY host moves nothing but the labels; on QWERTZ the Y key.
         let host = Layout::detect(|s| letter(s, Layout::Qwertz));
         let auto = Bindings::defaults(Layout::Auto.resolve_with(|| host));
-        assert_eq!(auto.keys(Action::Y), &[0x2C]);
+        assert_eq!(auto.keys(Action::Y), &[sc::F, 0x2C]);
     }
 
     /// Configs written before the layout moved defaults keep their meaning:
@@ -1867,7 +2071,7 @@ mod tests {
             (Layout::Azerty, 0x27, 0x15),
             (Layout::Qwertz, 0x32, 0x2C),
         ] {
-            let r = Bindings::resolve(&old, layout);
+            let r = Bindings::resolve_with_preset(&old, layout, BindingPreset::Legacy);
             assert!(r.notes.is_empty(), "{layout:?}: {:?}", r.notes);
             assert_eq!(r.bindings.keys(Action::LeftStickUp), &[0x48]);
             assert!(r.bindings.keys(Action::Menu).is_empty());

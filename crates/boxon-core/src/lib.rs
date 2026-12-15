@@ -16,6 +16,7 @@ pub mod frame_clock;
 pub mod key_bindings;
 pub mod live_config;
 pub mod logging;
+pub mod mouse_stick;
 pub mod policy;
 
 pub use config::Config;

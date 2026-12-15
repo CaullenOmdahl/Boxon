@@ -167,6 +167,7 @@ fn note_text(note: &Note) -> String {
             format!("Ignored an unknown action \"{id}\" in the saved bindings.")
         }
         Note::UnknownLayout(id) => format!("Ignored an unknown layout \"{id}\"."),
+        Note::UnknownPreset(id) => format!("Ignored an unknown binding preset \"{id}\"."),
         Note::UnresolvedKey { action, entry } => {
             format!(
                 "Dropped \"{entry}\" for {}: not a key this keyboard code knows.",
@@ -421,9 +422,9 @@ mod tests {
         assert!(!replaced.view.all_default);
 
         // Edits chain through the saved overrides, on any layout.
-        let more = bind(&replaced.overrides, "qwertz", "a", 0, "Space", false);
+        let more = bind(&replaced.overrides, "qwertz", "menu", 0, "KeyP", false);
         assert_eq!(more.status, Status::Ok);
-        assert_eq!(keys(&more, "a"), [sc::SPACE]);
+        assert_eq!(keys(&more, "menu"), [0x19]);
         assert_eq!(keys(&more, "right_stick_up"), [sc::W]);
     }
 
@@ -446,8 +447,8 @@ mod tests {
     #[test]
     fn clear_reset_action_and_reset_all() {
         let none = Overrides::new();
-        let a = bind(&none, "auto", "b", 1, "Space", false);
-        assert_eq!(keys(&a, "b"), [sc::BACKSPACE, sc::SPACE]);
+        let a = bind(&none, "auto", "b", 1, "KeyP", false);
+        assert_eq!(keys(&a, "b"), [sc::C, 0x19]);
         let cleared = edit(
             &a.overrides,
             "auto",
@@ -479,7 +480,7 @@ mod tests {
         assert_eq!(keys(&reset, "menu"), [sc::ESC]);
         assert_eq!(
             keys(&reset, "b"),
-            [sc::BACKSPACE, sc::SPACE],
+            [sc::C, 0x19],
             "other actions keep theirs"
         );
 
@@ -541,7 +542,7 @@ mod tests {
             "defaults export nothing: CLI parity"
         );
 
-        let r = bind(&cfg.key_bindings, "azerty", "a", 0, "Space", false);
+        let r = bind(&cfg.key_bindings, "azerty", "menu", 0, "KeyP", false);
         cfg.key_bindings = r.overrides;
         cfg.key_layout = "azerty".into();
         save_global_config(&path, &cfg).unwrap();
@@ -554,15 +555,19 @@ mod tests {
         loaded.key_layout = "qwertz".into();
         assert_eq!(loaded.key_bindings, cfg.key_bindings);
         let env = loaded.key_bindings_env();
-        assert_eq!(env, "layout=qwertz;a=39");
+        assert_eq!(env, "layout=qwertz;menu=19");
         let runtime = Bindings::from_env_spec(&env, || None);
         assert!(runtime.notes.is_empty());
-        assert_eq!(runtime.bindings.keys(Action::A), &[sc::SPACE]);
+        assert_eq!(runtime.bindings.keys(Action::Menu), &[0x19]);
         assert_eq!(runtime.bindings.keys(Action::B), Action::B.default_keys());
-        assert_eq!(runtime.bindings.keys(Action::Y), &[0x2C], "QWERTZ default");
+        assert_eq!(
+            runtime.bindings.keys(Action::Y),
+            &[sc::F, 0x2C],
+            "QWERTZ default"
+        );
         // `auto` exports no layout token at all: a CLI run's behaviour.
         loaded.key_layout = "auto".into();
-        assert_eq!(loaded.key_bindings_env(), "a=39");
+        assert_eq!(loaded.key_bindings_env(), "menu=19");
     }
 
     /// A config written before scancodes (or by hand) migrates once.
@@ -652,18 +657,18 @@ mod tests {
         let qwerty = view(&Overrides::new(), "qwerty", &none);
         assert!(qwerty.moved_defaults.is_empty());
         let qwertz = view(&Overrides::new(), "qwertz", &none);
-        assert_eq!(qwertz.moved_defaults, ["Y", "Left trigger"]);
+        assert_eq!(qwertz.moved_defaults, ["Y"]);
         assert_eq!(qwertz.effective_layout, "qwertz");
         let y = row(&qwertz, "y");
         assert_eq!((y.kind, y.default_moved), ("mnemonic", true));
-        assert_eq!(y.keys[0].scancode, 0x2C);
-        assert_eq!(y.keys[0].label, "Y");
-        assert_eq!(y.moved_from[0].scancode, sc::Y);
+        assert_eq!(y.keys[1].scancode, 0x2C);
+        assert_eq!(y.keys[1].label, "Y");
+        assert_eq!(y.moved_from[1].scancode, sc::Y);
         assert_eq!(
-            y.moved_from[0].label, "Z",
+            y.moved_from[1].label, "Z",
             "where the old key is labelled Z now"
         );
-        assert_eq!(row(&qwertz, "left_trigger").keys[0].label, "Z");
+        assert_eq!(row(&qwertz, "left_trigger").keys[0].label, "RMB");
         let up = row(&qwertz, "left_stick_up");
         assert_eq!((up.kind, up.default_moved), ("positional", false));
         assert!(up.moved_from.is_empty());
@@ -708,8 +713,8 @@ mod tests {
     #[test]
     fn rebinds_survive_layout_changes_and_reset_follows_the_layout() {
         let none = HostLabels::new();
-        // On QWERTZ the user rebinds Y and leaves the left trigger alone.
-        let r = bind(&Overrides::new(), "qwertz", "y", 0, "Space", false);
+        // On QWERTZ the user rebinds Y's first slot to an unused key.
+        let r = bind(&Overrides::new(), "qwertz", "y", 0, "KeyP", false);
         assert_eq!(r.status, Status::Ok);
         let saved = r.overrides;
         assert_eq!(saved.len(), 1);
@@ -721,17 +726,17 @@ mod tests {
                     .iter()
                     .map(|k| k.scancode)
                     .collect::<Vec<_>>(),
-                [sc::SPACE],
+                [0x19, 0x2C],
                 "{layout}"
             );
             assert!(!row(&v, "y").is_default);
             assert!(v.notes.is_empty(), "{layout}: {:?}", v.notes);
         }
-        // The left trigger (not rebound) followed the layout both ways.
+        // Left trigger stays RMB on all layouts in Universal PC defaults.
         let on_qwertz = view(&saved, "qwertz", &none);
         let on_qwerty = view(&saved, "qwerty", &none);
-        assert_eq!(row(&on_qwertz, "left_trigger").keys[0].scancode, 0x15);
-        assert_eq!(row(&on_qwerty, "left_trigger").keys[0].scancode, 0x2C);
+        assert_eq!(row(&on_qwertz, "left_trigger").keys[0].scancode, sc::MOUSE2);
+        assert_eq!(row(&on_qwerty, "left_trigger").keys[0].scancode, sc::MOUSE2);
 
         // Reset: the action returns to the layout's own default key.
         let reset = edit(
@@ -740,7 +745,7 @@ mod tests {
             &none,
             &EditOp::ResetAction { action: "y".into() },
         );
-        assert_eq!(keys(&reset, "y"), [0x2C]);
+        assert_eq!(keys(&reset, "y"), [sc::F, 0x2C]);
         assert!(reset.overrides.is_empty() && reset.view.all_default);
         let reset = edit(
             &saved,
@@ -748,11 +753,11 @@ mod tests {
             &none,
             &EditOp::ResetAction { action: "y".into() },
         );
-        assert_eq!(keys(&reset, "y"), [sc::Y]);
+        assert_eq!(keys(&reset, "y"), [sc::F, sc::Y]);
         let all = edit(&saved, "qwertz", &none, &EditOp::ResetAll);
         assert!(all.overrides.is_empty() && all.view.all_default);
-        assert_eq!(keys(&all, "y"), [0x2C]);
-        assert_eq!(keys(&all, "left_trigger"), [0x15]);
+        assert_eq!(keys(&all, "y"), [sc::F, 0x2C]);
+        assert_eq!(keys(&all, "left_trigger"), [sc::MOUSE2]);
     }
 
     /// `auto` is what the page's layout probe says, QWERTY without one.
@@ -827,11 +832,11 @@ mod tests {
         }
         // `auto` with a rebind: no layout token, the runtime detects its own.
         cfg.key_layout = "auto".into();
-        cfg.key_bindings = bind(&cfg.key_bindings, "auto", "x", 0, "Space", false).overrides;
-        assert_eq!(cfg.key_bindings_env(), "x=39");
+        cfg.key_bindings = bind(&cfg.key_bindings, "auto", "menu", 0, "KeyP", false).overrides;
+        assert_eq!(cfg.key_bindings_env(), "menu=19");
         let on_qwertz = Bindings::from_env_spec(&cfg.key_bindings_env(), || Some(Layout::Qwertz));
-        assert_eq!(on_qwertz.bindings.keys(Action::X), &[sc::SPACE]);
-        assert_eq!(on_qwertz.bindings.keys(Action::Y), &[0x2C]);
+        assert_eq!(on_qwertz.bindings.keys(Action::Menu), &[0x19]);
+        assert_eq!(on_qwertz.bindings.keys(Action::Y), &[sc::F, 0x2C]);
         // An unknown id in an old file is `auto`, as it always was.
         cfg.key_layout = "dvorak".into();
         cfg.migrate_key_bindings();

@@ -628,6 +628,7 @@ pub extern "system" fn CreateWindowExW(
     hook(hwnd);
     if !hwnd.is_null() && top_level {
         setup_top_level_chrome(hwnd);
+        super::mouse::register_raw_mouse(hwnd);
         boxon_gpu_vk::title_window_made(hwnd as usize);
     }
     hwnd
@@ -670,6 +671,7 @@ pub extern "system" fn CreateWindowExA(
         // SAFETY: `hwnd` was just created and `wide` is NUL-terminated UTF-16.
         unsafe { wm::SetWindowTextW(hwnd, wide.as_ptr()) };
         setup_top_level_chrome(hwnd);
+        super::mouse::register_raw_mouse(hwnd);
         boxon_gpu_vk::title_window_made(hwnd as usize);
     }
     hwnd
@@ -808,6 +810,7 @@ extern "system" fn window_proc(
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+        super::mouse::release_cursor();
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -859,9 +862,17 @@ extern "system" fn window_proc(
     // taps and Wine/Wayland syskey delivery never drop behind the 8 ms GetAsyncKeyState poll.
     // Record the timestamp so Hub::poll deduplicates the same press without double-toggling.
     if is_top_level_hwnd(hwnd) && crate::is_overlay_toggle_hotkey(message, wparam, lparam) {
+        // INVARIANT (#515): release cursor immediately on F10 so opening the
+        // Quick Menu never leaves the desktop cursor trapped.
+        super::mouse::release_cursor();
         boxon_core::live_config::note_d3d12_f10_wndproc();
         boxon_gpu_vk::hotkey(0x79);
         return 0;
+    }
+    if is_top_level_hwnd(hwnd)
+        && let Some(res) = super::mouse::handle_window_message(hwnd, message, wparam, lparam)
+    {
+        return res;
     }
     // Suppress the system beep when pressing Alt+Enter on a top-level title window.
     if is_top_level_hwnd(hwnd)
@@ -899,6 +910,7 @@ extern "system" fn window_proc(
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
+    super::mouse::release_cursor();
     static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
