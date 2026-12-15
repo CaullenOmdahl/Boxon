@@ -197,6 +197,10 @@ impl Scanner {
                 Call::ClearRtv { handle, .. } | Call::ClearDsv { handle, .. } => {
                     self.target_handles.insert(handle);
                 }
+                Call::SetName { utf16 } => {
+                    let name = decode::decode_utf16le(utf16);
+                    self.objects.set_name(seq, this, name.as_deref());
+                }
                 _ => {}
             },
         }

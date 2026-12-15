@@ -432,6 +432,37 @@ impl Dev {
         }
     }
 
+    /// Assigns a `VK_EXT_debug_utils` object label to `handle` when [`Self::has_debug_labels`]
+    /// is true (`#484`). No-op when debug labels are disabled, `handle == 0`, or `name` is empty.
+    ///
+    /// // INVARIANT (#484): Never allocates or invokes Vulkan unless `VKB_DEBUG_LABELS=1` enabled
+    /// // `self.debug_utils`.
+    #[inline]
+    pub fn set_object_name(&self, handle: u64, ty: vk::ObjectType, name: &str) {
+        let Some(du) = &self.debug_utils else { return };
+        if handle == 0 || name.is_empty() {
+            return;
+        }
+        let cstr = match std::ffi::CString::new(name) {
+            Ok(c) => c,
+            Err(_) => {
+                let sanitized: Vec<u8> = name.bytes().map(|b| if b == 0 { b'_' } else { b }).collect();
+                match std::ffi::CString::new(sanitized) {
+                    Ok(c) => c,
+                    Err(_) => return,
+                }
+            }
+        };
+        let mut info = vk::DebugUtilsObjectNameInfoEXT::default().object_name(&cstr);
+        info.object_type = ty;
+        info.object_handle = handle;
+        // SAFETY: `handle` is a live Vulkan object of type `ty` owned by `self.dev`, and `cstr`
+        // outlives the synchronous `vkSetDebugUtilsObjectNameEXT` call.
+        unsafe {
+            let _ = du.set_debug_utils_object_name(&info);
+        }
+    }
+
     pub fn find_mem(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.mem.memory_type_count).find(|&i| bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(want))
     }

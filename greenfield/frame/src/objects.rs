@@ -92,6 +92,8 @@ pub struct Object {
     pub in_window: bool,
     /// Addresses the creation handed out (title allocator / arena).
     pub addresses: Vec<u64>,
+    /// Optional debug label set by `ID3D12Object::SetName` during this object's lifetime (#484).
+    pub name: Option<Box<str>>,
 }
 
 #[derive(Default)]
@@ -157,6 +159,7 @@ impl ObjectTable {
                 gone: None,
                 in_window: false,
                 addresses: vec![],
+                name: None,
             });
         }
     }
@@ -245,7 +248,22 @@ impl ObjectTable {
             gone: None,
             in_window,
             addresses: c.addresses.clone(),
+            name: None,
         });
+    }
+
+    /// Sets or clears the optional debug label on the object with `id` alive at `seq` (#484).
+    ///
+    /// // INVARIANT (#484): Scoped to a single `Object` lifetime (`created <= seq` and not yet
+    /// // `gone`), so `GONE` + ID reuse never inherits a stale label from a previous object.
+    pub fn set_name(&mut self, seq: u64, id: u64, name: Option<&str>) {
+        if let Some(o) = self
+            .by_id
+            .get_mut(&id)
+            .and_then(|v| v.iter_mut().rev().find(|o| o.created <= seq && o.gone.is_none_or(|g| g > seq)))
+        {
+            o.name = name.filter(|s| !s.is_empty()).map(Box::from);
+        }
     }
 
     /// The object's last reference went.
@@ -365,5 +383,31 @@ mod heap_tests {
         assert!(is_uav(15));
         assert!(!is_uav(16));
         assert!(!is_uav(17));
+    }
+
+    #[test]
+    fn object_table_name_is_per_lifetime_and_cleared_on_gone_and_reuse_484() {
+        use super::{Create, CreateRec, Entry, ObjectTable};
+        let mut table = ObjectTable::default();
+        let make = |id| CreateRec {
+            entry: Entry::CreateFence,
+            this: 1,
+            made: id,
+            addresses: vec![],
+            create: Create::Fence { initial: 0, flags: 0 },
+            leftover: 0,
+        };
+        table.create(10, &make(0x100));
+        table.set_name(12, 0x100, Some("FrameFenceA"));
+        assert_eq!(table.get(0x100, 15).and_then(|o| o.name.as_deref()), Some("FrameFenceA"));
+        table.gone(20, 0x100);
+        // Second object reuses ID 0x100: must not inherit FrameFenceA.
+        table.create(25, &make(0x100));
+        assert_eq!(table.get(0x100, 26).and_then(|o| o.name.as_deref()), None);
+        // Clearing with None or empty string clears the active lifetime's label.
+        table.set_name(27, 0x100, Some("FrameFenceB"));
+        assert_eq!(table.get(0x100, 28).and_then(|o| o.name.as_deref()), Some("FrameFenceB"));
+        table.set_name(29, 0x100, None);
+        assert_eq!(table.get(0x100, 30).and_then(|o| o.name.as_deref()), None);
     }
 }

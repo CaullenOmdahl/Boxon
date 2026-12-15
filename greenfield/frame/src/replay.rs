@@ -297,6 +297,9 @@ impl<'a> Replayer<'a> {
             Some(o) => {
                 if self.created.insert((id, o.created)) {
                     be.create_object(o);
+                    if let Some(name) = o.name.as_deref() {
+                        be.set_name(id, Some(name));
+                    }
                     self.stats.objects_created += 1;
                     if let Some(g) = o.gone {
                         self.due_gone.entry(g).or_default().push(id);
@@ -553,6 +556,10 @@ impl<'a> Replayer<'a> {
                             self.resource(be, res, seq, "descriptor resource");
                         }
                     }
+                }
+                Call::SetName { utf16 } => {
+                    let name = crate::decode::decode_utf16le(*utf16);
+                    be.set_name(rec.this, name.as_deref());
                 }
                 other => self.issues.note("call not handled at device/queue level", || format!("{other:?}")),
             }

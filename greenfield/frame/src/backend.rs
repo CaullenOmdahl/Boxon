@@ -115,6 +115,9 @@ pub trait Backend {
     fn create_object(&mut self, _obj: &Object) {}
     /// An object's last reference went (its GONE event).
     fn destroy_object(&mut self, _id: Id) {}
+    /// `ID3D12Object::SetName`: optional debug label for `id` (`None` clears). Debug-only; must
+    /// never affect rendering semantics (#484).
+    fn set_name(&mut self, _id: Id, _name: Option<&str>) {}
     /// A descriptor slot now holds this view (a slot read resolved through
     /// `views.bin`, or a descriptor-creating call of the window).
     fn write_view(&mut self, _v: &SlotView) {}

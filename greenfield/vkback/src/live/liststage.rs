@@ -1520,4 +1520,21 @@ mod tests {
         let Item::Execute { lists: lists2, .. } = &d2.items[0] else { panic!("expected Execute") };
         assert_eq!(lists2[0].as_ref().unwrap().par_fb, 4);
     }
+
+    #[test]
+    fn set_name_entry_routes_as_event_not_list_call_484() {
+        let mut s = vec![];
+        let utf16: Vec<u8> = "GBufferDepth"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut args = (utf16.len() as u32).to_le_bytes().to_vec();
+        args.extend_from_slice(&utf16);
+        call(&mut s, 1, Entry::SetName as u16, 0x5555, &args);
+
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        assert_eq!(d.items.len(), 1);
+        assert!(matches!(d.items[0], Item::Event { .. }), "Entry::SetName (>= 100) must stay Item::Event");
+    }
 }

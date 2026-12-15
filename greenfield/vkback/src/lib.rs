@@ -377,6 +377,9 @@ pub struct VulkanBackend {
     mark_tags: Vec<(u64, u32, u32)>,
     prof_tags: gpuprof::ProfTags,
     prof_indirect: Vec<(u64, u64, u32)>,
+    /// Optional guest debug names from `ID3D12Object::SetName` (`#484`); empty when unnamed.
+    /// Debug-only: feeds `VK_EXT_debug_utils` object labels and `gpuprof` descriptions only.
+    pub(crate) object_names: HashMap<u64, Box<str>>,
     pub(crate) rtas: rtas::RtasPool,
     accel_fn: Option<ash::khr::acceleration_structure::Device>,
 }

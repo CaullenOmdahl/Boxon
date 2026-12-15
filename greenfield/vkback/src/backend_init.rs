@@ -360,6 +360,7 @@ impl VulkanBackend {
                 mark_tags: vec![],
                 prof_tags: gpuprof::ProfTags::default(),
                 prof_indirect: vec![],
+                object_names: HashMap::default(),
                 rtas,
                 accel_fn,
             };
@@ -1213,6 +1214,11 @@ impl VulkanBackend {
                     t.spirv = Vec::new();
                 }
                 let has_root_uav = trs.iter().any(|t| t.roots.iter().any(|(c, _)| *c == 'u'));
+                if self.d.has_debug_labels()
+                    && let Some(name) = self.object_names.get(&id)
+                {
+                    self.d.set_object_name(vk::Handle::as_raw(pipeline), vk::ObjectType::PIPELINE, name);
+                }
                 self.pipes.built.insert(id, Pipe { pipeline, vb_slots: vb_slots.into(), vb_floats, rect_gs, has_root_uav, trs: std::sync::Arc::new(trs), layout });
                 Ok(())
             }

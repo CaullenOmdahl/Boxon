@@ -273,17 +273,84 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
     f
 }
 
-/// The object methods' name setter: names only reach our log.
+/// Maximum UTF-16 code units scanned in `ID3D12Object::SetName` (`#484`).
+const MAX_SET_NAME_UNITS: usize = 1024;
+
+/// Fast-path flag: stays `false` until at least one object receives a non-empty `SetName`,
+/// keeping null/empty calls lock-free and allocation-free (`#484`).
+static HAS_NAMED_OBJECTS: AtomicBool = AtomicBool::new(false);
+
+/// Objects currently holding a non-empty `SetName` label so an empty/null clear emits a clear
+/// event only for previously named objects (`#484`).
+static NAMED_OBJECTS: std::sync::LazyLock<Mutex<std::collections::HashSet<usize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// Counts UTF-16 code units up to NUL (bounded by `max_units`). Returns `0` for null/empty.
+pub(crate) fn utf16_len(name: *const u16, max_units: usize) -> usize {
+    if name.is_null() {
+        return 0;
+    }
+    let mut len = 0;
+    while len < max_units {
+        // SAFETY: a non-null `SetName` argument is NUL-terminated UTF-16.
+        if unsafe { *name.add(len) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    len
+}
+
+/// Removes `this` from `NAMED_OBJECTS` on object destruction so recycled addresses never inherit
+/// a stale named flag (`#484`).
+#[cfg(all(windows, feature = "vklive"))]
+pub(crate) fn forget_name(this: *const ()) {
+    if HAS_NAMED_OBJECTS.load(Ordering::Relaxed) {
+        NAMED_OBJECTS.lock().unwrap().remove(&(this as usize));
+    }
+}
+
+/// `ID3D12Object::SetName(name)`: forwards non-empty debug labels (and clears of previously named
+/// objects) as raw UTF-16LE bytes over `Entry::SetName = 319` (`#484`).
+///
+/// // INVARIANT (#484): Null/empty calls on unnamed objects perform zero heap allocations, take no
+/// // lock, and emit no `boxrec` event. Non-empty names stream raw UTF-16LE bytes without allocating
+/// // a `String` unless `tracing::Level::DEBUG` is enabled.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
-    let name = if name.is_null() {
-        String::new()
-    } else {
-        // SAFETY: a non-null name is NUL-terminated UTF-16.
-        let len = (0..).take_while(|&i| unsafe { *name.add(i) } != 0).count();
-        // SAFETY: `len` units were just read.
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
-    };
-    tracing::debug!(object = ?this, %name, "named");
+    let len = utf16_len(name, MAX_SET_NAME_UNITS);
+    #[cfg(feature = "diagnostics")]
+    crate::census::set_name(len > 0);
+    if len == 0 {
+        if !HAS_NAMED_OBJECTS.load(Ordering::Relaxed) {
+            return S_OK;
+        }
+        let was_named = NAMED_OBJECTS.lock().unwrap().remove(&(this as usize));
+        if was_named {
+            #[cfg(all(windows, feature = "vklive"))]
+            crate::record::call!(
+                crate::record::Entry::SetName,
+                this,
+                crate::record::Bytes(std::ptr::null(), 0)
+            );
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                tracing::debug!(object = ?this, name = "", "named");
+            }
+        }
+        return S_OK;
+    }
+    NAMED_OBJECTS.lock().unwrap().insert(this as usize);
+    HAS_NAMED_OBJECTS.store(true, Ordering::Relaxed);
+    #[cfg(all(windows, feature = "vklive"))]
+    crate::record::call!(
+        crate::record::Entry::SetName,
+        this,
+        crate::record::Bytes(name.cast::<u8>(), len * 2)
+    );
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        // SAFETY: `len` UTF-16 code units were just read up to NUL.
+        let decoded = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) });
+        tracing::debug!(object = ?this, name = %decoded, "named");
+    }
     S_OK
 }
 
@@ -344,6 +411,8 @@ static REPORTED: [[AtomicBool; MAX_SLOTS]; KINDS.len()] =
 /// image for title calls). Wrong for a slot that returns a value instead of
 /// an `HRESULT`.
 extern "system" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
+    #[cfg(feature = "diagnostics")]
+    crate::census::missing_slot(KIND, SLOT, KINDS[KIND]);
     if !REPORTED[KIND][SLOT].swap(true, Ordering::Relaxed) {
         tracing::warn!(
             object = KINDS[KIND],
@@ -612,5 +681,25 @@ mod tests {
         );
         assert!(found.is_null());
         slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence);
+    }
+
+    #[test]
+    fn set_name_utf16_len_and_null_empty_fast_path_484() {
+        assert_eq!(utf16_len(std::ptr::null(), MAX_SET_NAME_UNITS), 0);
+        let empty: [u16; 1] = [0];
+        assert_eq!(utf16_len(empty.as_ptr(), MAX_SET_NAME_UNITS), 0);
+        let ascii: Vec<u16> = "GBufferAlbedo\0".encode_utf16().collect();
+        assert_eq!(utf16_len(ascii.as_ptr(), MAX_SET_NAME_UNITS), 13);
+        // Non-BMP surrogate pair (2 UTF-16 units) + ASCII.
+        let non_bmp: Vec<u16> = "A\u{1F600}B\0".encode_utf16().collect();
+        assert_eq!(utf16_len(non_bmp.as_ptr(), MAX_SET_NAME_UNITS), 4);
+        // Cap stops scanning when NUL is absent within max_units.
+        let uncapped = [b'X' as u16; 16];
+        assert_eq!(utf16_len(uncapped.as_ptr(), 8), 8);
+        // Null/empty calls succeed cleanly.
+        assert_eq!(set_name(std::ptr::null(), std::ptr::null()), S_OK);
+        assert_eq!(set_name(std::ptr::null(), empty.as_ptr()), S_OK);
+        assert_eq!(set_name(std::ptr::null(), ascii.as_ptr()), S_OK);
+        assert_eq!(set_name(std::ptr::null(), empty.as_ptr()), S_OK);
     }
 }

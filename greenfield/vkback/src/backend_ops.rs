@@ -140,6 +140,28 @@ impl Backend for VulkanBackend {
         self.pipes.pipe_failed.remove(&id);
         self.pipes.hold.gone(id);
         self.pipes.rect_refused.remove(&id);
+        self.object_names.remove(&id);
+    }
+
+    fn set_name(&mut self, id: Id, name: Option<&str>) {
+        // INVARIANT (#484): Debug-only label propagation. Never alters rendering, sync, or
+        // caching semantics; Vulkan debug_utils calls are gated on `self.d.has_debug_labels()`.
+        match name.filter(|s| !s.is_empty()) {
+            Some(label) => {
+                self.object_names.insert(id, Box::from(label));
+                if self.d.has_debug_labels() {
+                    if let Some(img) = self.res.images.get(&id) {
+                        self.d.set_object_name(vk::Handle::as_raw(img.image), vk::ObjectType::IMAGE, label);
+                    }
+                    if let Some(pipe) = self.pipes.built.get(&id) {
+                        self.d.set_object_name(vk::Handle::as_raw(pipe.pipeline), vk::ObjectType::PIPELINE, label);
+                    }
+                }
+            }
+            None => {
+                self.object_names.remove(&id);
+            }
+        }
     }
 
     fn slot_read(&mut self, v: &SlotView) {

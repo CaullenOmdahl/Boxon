@@ -148,19 +148,25 @@ pub(crate) struct Plane {
     resources: *const This,
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
-/// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
-extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
+/// token, flags)`; frames are paced elsewhere, so it runs as a plain one (censused in diagnostics, `#484`).
+extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: u64, flags: u32) {
+    #[cfg(feature = "diagnostics")]
+    crate::census::execute_x(token, flags);
+    let _ = (token, flags);
     execute(this, count, lists);
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
-/// submissions are complete when they return, so it signals at once.
+/// submissions are complete when they return, so it signals at once (censused in diagnostics, `#484`).
 extern "system" fn signal2_x(
     this: This,
     fence: This,
     value: u64,
-    _bottom: *const u8,
-    _top: *const u8,
+    bottom: *const u8,
+    top: *const u8,
 ) -> HRESULT {
+    #[cfg(feature = "diagnostics")]
+    crate::census::signal2_x(bottom, top);
+    let _ = (bottom, top);
     signal(this, fence, value)
 }
 /// Markers and events only matter to profilers. Logged once, so a title that calls them shows up

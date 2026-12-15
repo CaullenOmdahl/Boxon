@@ -635,6 +635,12 @@ impl Live {
             self.be.pf("live: call RtasCopy", t0);
             return;
         }
+        if let Call::SetName { utf16 } = rec.call {
+            let name = decode::decode_utf16le(utf16);
+            self.objects.set_name(seq, this, name.as_deref());
+            self.be.set_name(this, name.as_deref());
+            return;
+        }
         if matches!(rec.call, Call::ViewEntry { .. } | Call::ViewShape { .. } | Call::ViewForget { .. }) {
             let entry_idx = match &rec.call {
                 Call::ViewEntry { i, .. } => Some(*i),
