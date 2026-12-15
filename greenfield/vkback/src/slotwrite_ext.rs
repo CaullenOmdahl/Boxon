@@ -160,7 +160,7 @@ impl VulkanBackend {
         self.slot_writes.0 += 1;
         self.note("texture paced (index_slots frame budget)", || format!("slot {addr:#x} {}x{}", rd.width, rd.height));
         self.keep_prev_srv_or_null(addr, index, true, prev);
-        self.index_placed_pace(addr, &rd, has_valid_prev);
+        self.index_placed_pace(addr, id, &rd, has_valid_prev);
         self.unpin_prev_srv(prev);
         self.slot_exit(addr, Exit::Own("paced_buckets: written again by drain_paced_slots"));
         self.stride_zeros_owed();
@@ -192,7 +192,7 @@ impl VulkanBackend {
         let view = self.view_for(key, depth, true).ok()?;
         self.commit_resolved_texture_slot(addr, index, true, id, image, view, clamped_lod, true)?;
         // The clamped lower-mip view is bound: the slot shows something while it waits (#283).
-        self.index_placed_pace(addr, &img.desc, true);
+        self.index_placed_pace(addr, id, &img.desc, true);
         self.desc.uncache.push(addr);
         self.pf_count("slots: paced repeat, lower mips (count only)");
         Some(false)
@@ -317,6 +317,7 @@ impl VulkanBackend {
             if self.res.texw.wake_deferred(id) && !self.desc.index_slots {
                 self.refresh_dirty();
             }
+            self.res.hot_assets.record_activation(id, self.res.frame_no);
             return;
         }
         let old = self.res.slot_img.get_mut(index as usize).map_or(0, std::mem::take);
@@ -350,6 +351,7 @@ impl VulkanBackend {
                 slots.dedup();
             }
             self.res.unnamed.remove(&id);
+            self.res.hot_assets.record_activation(id, self.res.frame_no);
             if self.res.texw.wake_deferred(id) && !self.desc.index_slots {
                 self.refresh_dirty();
             }

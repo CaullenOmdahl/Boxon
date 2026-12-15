@@ -123,11 +123,14 @@ pub struct TexWatch {
     pub active_root_ranges: Vec<(u64, u64)>,
     /// Paced speculative `index_slots` placed-image slot addresses queued for a future present, in
     /// four fixed FIFO priority buckets drained strictly `0 -> 1 -> 2 -> 3` (#283, `PacedBucket`).
-    // INVARIANT (#283): `paced_set` records each queued slot's *current* bucket; a bucket entry is
-    // live only while `paced_set[addr] == its bucket`, so a slot re-queued at a higher priority
-    // leaves a stale lower-priority entry that `drain_paced_slots` skips. Never sort, never scan.
+    // INVARIANT (#283, #486): `paced_set` records each queued slot's *current* tag (`bucket | hot_bit`);
+    // a bucket entry is live only while `paced_set[addr]` matches its bucket and sub-queue, so a slot
+    // re-queued at a higher priority leaves a stale entry that `drain_paced_slots` skips. Inactive hot
+    // promotion never exceeds `Normal` and never precedes `Urgent`/`High`. Never sort, never scan.
     pub paced_buckets: [std::collections::VecDeque<u64>; PACED_BUCKETS],
-    /// Slot address -> index of the bucket that holds its live entry (see `paced_buckets`).
+    /// Hot-asset sub-queues drained ahead of `paced_buckets[b]` within the same bucket `b` (#486).
+    pub paced_hot_buckets: [std::collections::VecDeque<u64>; PACED_BUCKETS],
+    /// Slot address -> encoded `(bucket | hot_bit)` tag of its live entry (see `paced_buckets`).
     pub paced_set: HashMap<u64, u8>,
     pub paced_pop_frame: Option<u64>,
 }
@@ -429,6 +432,17 @@ impl TexWatch {
     /// Ranges (CPU address, length) were written. `locate(addr)` gives the backing address of a
     /// CPU address and the bytes that follow it in the same piece. Returns textures newly dirty.
     pub fn written(&mut self, ranges: &[(u64, u64)], locate: impl Fn(u64) -> Option<(u64, u64)>) -> usize {
+        self.written_notify(ranges, locate, |_| {})
+    }
+
+    /// Same as [`Self::written`], invoking `on_dirty(id)` for every watched texture touched by
+    /// `ranges` (used by `#486` to invalidate per-`id` hot-asset activation scores on overwrite).
+    pub fn written_notify(
+        &mut self,
+        ranges: &[(u64, u64)],
+        locate: impl Fn(u64) -> Option<(u64, u64)>,
+        mut on_dirty: impl FnMut(u64),
+    ) -> usize {
         let before = self.dirty.len();
         for &(start, len) in ranges {
             if len == 0 {
@@ -437,7 +451,10 @@ impl TexWatch {
             self.reports.0 += 1;
             for p in pages(start, len) {
                 if let Some(v) = self.by_title.get(&p) {
-                    self.dirty.extend(v.iter().copied());
+                    for &id in v {
+                        self.dirty.insert(id);
+                        on_dirty(id);
+                    }
                     if !self.timer.is_empty() {
                         for id in v {
                             self.timer.remove(id);
@@ -459,7 +476,10 @@ impl TexWatch {
                 let n = remaining.max(1).min(start + len - at);
                 for p in pages(dev, n) {
                     if let Some(v) = self.by_dev.get(&p) {
-                        self.dirty.extend(v.iter().copied());
+                        for &id in v {
+                            self.dirty.insert(id);
+                            on_dirty(id);
+                        }
                         if !self.timer.is_empty() {
                             for id in v {
                                 self.timer.remove(id);
@@ -943,5 +963,24 @@ mod tests {
         got.sort_unstable();
         assert_eq!(got, vec![10, 20]);
         assert!(w.ids_in_title_ranges(&[(0x20_0000, PAGE)]).is_empty());
+    }
+
+    #[test]
+    fn title_written_dirty_range_invalidates_placed_heat_486() {
+        let mut w = TexWatch::default();
+        let mut hot = crate::hotasset::HotAssets::default();
+        let id_hit = 0x8000_0000_0000_0010u64;
+        let id_other = 0x8000_0000_0000_0020u64;
+        w.add(id_hit, (0x10_0000, PAGE), vec![]);
+        w.add(id_other, (0x40_0000, PAGE), vec![]);
+        for f in 1..=4 {
+            hot.record_activation(id_hit, f);
+            hot.record_activation(id_other, f);
+        }
+        assert!(hot.is_hot(id_hit) && hot.is_hot(id_other));
+
+        w.written_notify(&[(0x10_0000, PAGE)], |_| None, |id| hot.invalidate_id(id));
+        assert_eq!(hot.score_of(id_hit), 0, "overwritten placed texture must reset heat");
+        assert!(hot.is_hot(id_other), "unrelated placed texture must keep heat");
     }
 }

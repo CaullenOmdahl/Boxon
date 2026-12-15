@@ -983,3 +983,12 @@ Removed from this queue on 2026-12-11: `#234` (steady TLAS readback was deferred
   - **Root-signature slots `0x108`/`0x110`:** `524,288` calls, `100%` `non_null`.
   - **`BarrierGroups`:** `262,144` group entries across `kind=1` (texture) and `kind=2` (buffer) with `0` null `groups`, `0` unreadable headers, and `0` unknown group kinds (`f=0` for `100%` of groups).
   - **`missing vtable slot` / `PIX marker`:** `0` calls.
+
+### #486 — MoE-Style Hot-Asset Activation Frequency Scoring (`hotasset.rs`, `O92`)
+
+- **Design constraints (T1 verified, `2026-12-15`):**
+  - `umem::Memory::cpu_read_ok` rejects `Kind::Vram` and `Kind::GttWriteCombined` (`0.02–0.16 GB/s`; see U27), so live content fingerprinting uses `selfread::read_self` (strictly `GttCached`, bounded to `64` × `32 B` samples/present) and falls back cleanly to epoch-validated per-`id` scoring for VRAM-only textures without ever stalling on PCIe reads.
+  - `umem::Memory::map_gen` is global across all mappings and is never used as a per-asset identity key; per-`id` invalidation relies on `srclife::source_sweep` (first `!source_mapped`), `refresh::title_written` (`TexWatch::written_notify`), and `placed::supersede_placed`.
+- **Hypotheses & Kill Switch:**
+  - **H1:** Prioritizing recurring hot placed textures in `paced_hot_buckets` (`Low -> Normal` + hot sub-queue, never starving `Urgent`/`High`) and tie-breaking `let_go_idle` by `(occ, score, at, id)` reduces eviction/re-creation churn and hero-asset pacing wait frames under cutscene camera cuts and tight VRAM (`--vram-limit`) with zero VRAM or `p50`/`1% low` regression.
+  - **H2:** With `#233` (`PR #498`) already landed, remaining pacing/eviction churn on 16 GiB cards is low or masked by first-time placed image creation (`max(A, B)`), making `#486` a clean zero-overhead structural win that primarily protects tight-VRAM (`6–8 GiB`) cards and camera-cut streaming bursts.

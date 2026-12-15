@@ -38,12 +38,24 @@ impl VulkanBackend {
         // DirectStorage write through the pool window never matched the texture's own view (vk50: blocks of
         // streamed textures stayed as the recycled pages' old contents).
         let spent = std::cell::Cell::new(std::time::Duration::ZERO);
-        self.res.texw.written(ranges, |a| {
-            let t0 = crate::tick::Tick::now();
-            let r = tm.and_then(|t| t.backing(a));
-            spent.set(spent.get() + crate::tick::Stamp::since(&t0));
-            r
-        });
+        // INVARIANT (#486): Any title write/remap hitting a watched placed texture invalidates its
+        // per-id activation score so same-VA/same-desc overwrites start cold until fingerprinted.
+        let hot = &mut self.res.hot_assets;
+        let has_hot = !hot.is_empty();
+        self.res.texw.written_notify(
+            ranges,
+            |a| {
+                let t0 = crate::tick::Tick::now();
+                let r = tm.and_then(|t| t.backing(a));
+                spent.set(spent.get() + crate::tick::Stamp::since(&t0));
+                r
+            },
+            |id| {
+                if has_hot {
+                    hot.invalidate_id(id);
+                }
+            },
+        );
         self.pf_add("tex:  of which backing lookups (umem state lock)", spent.get());
         // INVARIANT (#312): a CPU/remap/DirectStorage write evicts every mirror over the written
         // pages (matched by title page and by backing page alike) and queues their slots so

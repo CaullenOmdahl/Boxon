@@ -218,6 +218,13 @@ impl VulkanBackend {
                 self.res.life.gone.remove(&id);
                 continue;
             }
+            // INVARIANT (#486): On the first unmapped observation for a placed texture, reset its
+            // live activation score and bump its invalidation epoch so a reused VA never inherits
+            // stale heat from the retired asset.
+            let first_gone = !self.res.life.gone.contains_key(&id);
+            if first_gone {
+                self.res.hot_assets.invalidate_id(id);
+            }
             let since = *self.res.life.gone.entry(id).or_insert(now);
             if now.duration_since(since) >= Duration::from_millis(GONE_MS) && self.evictable(id) {
                 go.push(id);

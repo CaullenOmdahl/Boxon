@@ -208,6 +208,7 @@ impl VulkanBackend {
                     fill_info: HashMap::new(),
                     refreshed: (0, 0),
                     texw: Default::default(),
+                    hot_assets: Default::default(),
                     tex_tiling: [0; 5],
                     tex_in_place: 0,
                     fill_clock: Default::default(),

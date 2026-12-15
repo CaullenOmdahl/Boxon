@@ -461,6 +461,7 @@ impl VulkanBackend {
             let t0 = crate::tick::Tick::now();
             self.rtas_maintain_at_present();
             self.pf("rtas: maintain at present", t0);
+            self.res.hot_assets.decay_sweep(self.res.frame_no);
             self.let_go_idle();
             self.source_sweep();
         }

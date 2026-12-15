@@ -493,9 +493,11 @@ impl VulkanBackend {
         };
         let frame = self.res.frame_no;
         let now = std::time::Instant::now();
-        // INVARIANT (#194): Prefer evicting idle textures from the least-occupied arena blocks
+        // INVARIANT (#194, #486): Prefer evicting idle textures from the least-occupied arena blocks
         // (bucketed to 8 MiB) so `reclaim_empty_under_pressure` empties whole 64 MiB BOs back to
-        // RADV instead of scattering holes across dozens of pinned blocks.
+        // RADV instead of scattering holes across dozens of pinned blocks. Within each 8 MiB
+        // occupancy tier, evict cold low-activation assets (`score`) ahead of recurring hot assets,
+        // then oldest-idle (`at`).
         let mut blk_used = self.res.arena.block_used_bytes_snapshot();
         // INVARIANT (#195): Subtract parked pooled bytes (O7) so emptyable pooled blocks are not
         // treated as full (skipping `u64::MAX` tombstones).
@@ -504,7 +506,7 @@ impl VulkanBackend {
                 *used = used.saturating_sub(self.res.img_pool.pooled_bytes_in(blk));
             }
         }
-        let mut idle: Vec<(u64, std::time::Instant, u64)> = self
+        let mut idle: Vec<(u64, u16, std::time::Instant, u64)> = self
             .res
             .unnamed
             .iter()
@@ -522,7 +524,8 @@ impl VulkanBackend {
                     .and_then(|img| self.res.arena_of.get(&img.image))
                     .and_then(|&(blk, _, _)| blk_used.get(blk).copied())
                     .map_or(u64::MAX, |u| u >> 23);
-                (occ, at, id)
+                let score = self.res.hot_assets.score_of(id);
+                idle_evict_key(occ, score, at, id)
             })
             .collect();
         if idle.len() > max_evict {
@@ -531,7 +534,7 @@ impl VulkanBackend {
         }
         idle.sort_unstable();
         let mut evicted = false;
-        for (_, _, id) in idle {
+        for (_, _, _, id) in idle {
             if to_free <= 0 {
                 break;
             }
@@ -562,6 +565,15 @@ impl VulkanBackend {
         }
         self.pf("tex: let go idle (sweep)", t0);
     }
+}
+
+/// Ordering key for `let_go_idle` eviction candidates (#194, #486): coarse 8 MiB arena block
+/// occupancy (`occ`) stays primary so sparse 64 MiB BOs still empty and reclaim back to RADV;
+/// ties within an occupancy tier evict cold low-activation assets (`score`) ahead of recurring
+/// hot assets, then oldest-idle (`at`), then `id`.
+#[inline]
+pub(crate) fn idle_evict_key(occ: u64, score: u16, at: std::time::Instant, id: u64) -> (u64, u16, std::time::Instant, u64) {
+    (occ, score, at, id)
 }
 
 impl VulkanBackend {
@@ -824,5 +836,28 @@ mod tests {
         // Explicit setting: floor stays at today's 512 MiB, so the cap is exactly the legacy one.
         let r = resolve(Setting::Mb(1024), VramInfo { heap_size: 4_096 * MIB, heap_budget: 4_096 * MIB, budget_ext: true });
         assert_eq!(super::arena_streamed_cap_bytes_for(4_096 * MIB, false, r.pool_floor_bytes), super::arena_streamed_cap_bytes(4_096 * MIB));
+    }
+
+    /// INVARIANT (#194, #486): coarse 8 MiB arena-block occupancy stays primary over activation
+    /// frequency so sparse 64 MiB blocks still empty back to RADV; within equal occupancy, cold
+    /// low-activation textures evict ahead of recurring hot textures, then oldest-idle first.
+    #[test]
+    fn sparse_occupancy_primary_over_activation_score_486() {
+        let now = std::time::Instant::now();
+        let older = now - std::time::Duration::from_secs(10);
+        let newer = now - std::time::Duration::from_secs(2);
+        let mut candidates = vec![
+            // Higher occupancy (occ=4), cold, oldest
+            super::idle_evict_key(4, 0, older, 1),
+            // Lower occupancy (occ=1), very hot, newest -> still ranks before occ=4!
+            super::idle_evict_key(1, u16::MAX, newer, 2),
+            // Same lower occupancy (occ=1), cold, newer -> ranks before hot in occ=1
+            super::idle_evict_key(1, 0, newer, 3),
+            // Same lower occupancy (occ=1), cold, older -> ranks first overall
+            super::idle_evict_key(1, 0, older, 4),
+        ];
+        candidates.sort_unstable();
+        let order: Vec<u64> = candidates.into_iter().map(|(_, _, _, id)| id).collect();
+        assert_eq!(order, vec![4, 3, 2, 1]);
     }
 }

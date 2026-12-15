@@ -513,7 +513,7 @@ impl VulkanBackend {
                         // INVARIANT (#210): Keep previous valid SRV bound across pacing/refusal.
                         self.keep_prev_srv_or_null(v.addr, index, srv, prev_srv);
                         if paced {
-                            self.index_placed_pace(v.addr, &rd, has_valid_prev);
+                            self.index_placed_pace(v.addr, id, &rd, has_valid_prev);
                         } else {
                             self.desc.refused_slots.insert(v.addr);
                         }
@@ -527,7 +527,7 @@ impl VulkanBackend {
                         self.res.held_from.insert(id, tf);
                         self.bump_tex_epoch();
                         // The tail-mip fallback shows while the slot waits for its full upgrade (#283).
-                        self.index_placed_pace(v.addr, &rd, true);
+                        self.index_placed_pace(v.addr, id, &rd, true);
                         self.res.texw.record_tail_fallback(self.res.frame_no);
                     }
                     let t1 = crate::tick::Tick::now();

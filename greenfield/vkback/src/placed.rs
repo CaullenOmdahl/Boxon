@@ -104,19 +104,33 @@ pub(crate) enum PacedBucket {
     Low = 3,
 }
 
-/// The [`PacedBucket`] of a slot being paced (#283). `active`: the slot lies in a root-table window
-/// the current `Execute` binds; `shows_something`: it keeps a previous image, a resident lower-mip
-/// image or a tail-mip fallback, so waiting does not bind null; `rd`: the texture it will show.
-// INVARIANT (#283): only an active-draw slot is ever `Urgent`/`High`; the rest rank by size alone.
-pub(crate) fn paced_bucket(active: bool, shows_something: bool, rd: &ResourceDesc) -> PacedBucket {
+/// The [`PacedBucket`] of a slot being paced (#283, #486). `active`: the slot lies in a root-table
+/// window the current `Execute` binds; `shows_something`: it keeps a previous image, a resident
+/// lower-mip image or a tail-mip fallback, so waiting does not bind null; `rd`: the texture it will
+/// show; `hot`: whether `HotAssets` marks this recurring texture as high-frequency (`#486`).
+// INVARIANT (#283, #486): only an active-draw slot is ever `Urgent`/`High`; inactive hot large
+// textures promote from `Low` to `Normal` (never `Urgent`/`High`), so active draws always drain
+// strictly first.
+pub(crate) fn paced_bucket_for(active: bool, shows_something: bool, rd: &ResourceDesc, hot: bool) -> PacedBucket {
     match (active, shows_something) {
         (true, false) => PacedBucket::Urgent,
         (true, true) => PacedBucket::High,
-        (false, _) => match placed_bytes_upto(rd, crate::texwatch::PACED_NORMAL_MAX_BYTES) {
-            Some(bytes) if bytes <= crate::texwatch::PACED_NORMAL_MAX_BYTES => PacedBucket::Normal,
-            _ => PacedBucket::Low,
-        },
+        (false, _) => {
+            if hot {
+                return PacedBucket::Normal;
+            }
+            match placed_bytes_upto(rd, crate::texwatch::PACED_NORMAL_MAX_BYTES) {
+                Some(bytes) if bytes <= crate::texwatch::PACED_NORMAL_MAX_BYTES => PacedBucket::Normal,
+                _ => PacedBucket::Low,
+            }
+        }
     }
+}
+
+/// Cold-asset shorthand for [`paced_bucket_for`] (#283).
+#[cfg(test)]
+pub(crate) fn paced_bucket(active: bool, shows_something: bool, rd: &ResourceDesc) -> PacedBucket {
+    paced_bucket_for(active, shows_something, rd, false)
 }
 
 /// Whether a budget-refused SRV from level `first` gets a tail-mip fallback image instead of being
@@ -236,6 +250,7 @@ impl VulkanBackend {
                 self.res.placed_ids.remove(&key);
                 self.res.placed_at.remove(&(key.0, old));
             }
+            self.res.hot_assets.remove_id(old);
             self.destroy_object(old);
             self.res.placed_gone += 1;
         }
@@ -334,6 +349,7 @@ impl VulkanBackend {
                 if !self.res.texw.deferred.is_empty() {
                     let _ = self.res.texw.wake_deferred(new_res);
                 }
+                self.res.hot_assets.record_activation(new_res, self.res.frame_no);
             }
         }
     }
@@ -426,7 +442,7 @@ impl VulkanBackend {
                 let resident = self.res.images.get(&id).map(|i| i.desc);
                 if over && let Some(d) = resident.filter(|d| self.index_placed_over_budget_rd(d, v_addr)) {
                     // The resident lower-mip image stays bound, so the slot shows something (#283).
-                    self.index_placed_pace(v_addr, &d, true);
+                    self.index_placed_pace(v_addr, id, &d, true);
                     self.desc.uncache.push(v_addr);
                     return;
                 }
@@ -625,11 +641,16 @@ impl VulkanBackend {
     }
 
     /// Queues a paced speculative placed-image slot for uncache + retry on a later `Present`, in
-    /// the [`PacedBucket`] its current state ranks (#283). `rd`: the texture it will show;
-    /// `shows_something`: waiting for the fill leaves a previous image or fallback bound (not null).
-    pub(crate) fn index_placed_pace(&mut self, addr: u64, rd: &ResourceDesc, shows_something: bool) {
-        let bucket = paced_bucket(self.res.texw.is_active_root_addr(addr), shows_something, rd);
-        pace_placed_slot(&mut self.res.texw, addr, bucket);
+    /// the [`PacedBucket`] its current state ranks (#283, #486). `id`: placed texture id; `rd`: the
+    /// texture it will show; `shows_something`: waiting for the fill leaves a previous image or
+    /// fallback bound (not null).
+    pub(crate) fn index_placed_pace(&mut self, addr: u64, id: u64, rd: &ResourceDesc, shows_something: bool) {
+        let hot = self.res.hot_assets.is_hot(id);
+        if hot {
+            self.res.hot_assets.hot_promotions += 1;
+        }
+        let bucket = paced_bucket_for(self.res.texw.is_active_root_addr(addr), shows_something, rd, hot);
+        pace_placed_slot_hot(&mut self.res.texw, addr, bucket, hot);
     }
 
     /// Drains up to the remaining present budget of paced placed-image slots into `uncache` and
@@ -674,39 +695,71 @@ pub(crate) fn index_placed_defers_ro(
     (rd.flags & 7) == 0 && !is_packed_tail_sized(rd) && index_placed_over_budget_rd_ro(texw, frame_no, rd, addr)
 }
 
+/// Bit flag in `TexWatch::paced_set` values marking a slot queued in `paced_hot_buckets[bucket]`
+/// ahead of cold FIFO entries in the same bucket (#486).
+const PACED_HOT_BIT: u8 = 0x04;
+const PACED_BUCKET_MASK: u8 = 0x03;
+
+/// Priority rank of a `paced_set` tag (smaller = higher priority): strict bucket order
+/// `Urgent -> High -> Normal -> Low`, with hot entries before cold entries inside each bucket.
+#[inline]
+const fn paced_tag_rank(tag: u8) -> u8 {
+    ((tag & PACED_BUCKET_MASK) << 1) | if (tag & PACED_HOT_BIT) != 0 { 0 } else { 1 }
+}
+
 /// Whether no paced slot is queued in any bucket (stale entries of promoted slots included).
 #[inline]
 pub(crate) fn paced_is_empty(texw: &crate::texwatch::TexWatch) -> bool {
     texw.paced_buckets.iter().all(std::collections::VecDeque::is_empty)
+        && texw.paced_hot_buckets.iter().all(std::collections::VecDeque::is_empty)
 }
 
-/// Queues a paced speculative `index_slots` placed-image slot once, in FIFO order within `bucket`,
-/// without uncaching or scheduling a same-frame retry. O(1): a slot already queued at the same or a
-/// higher priority is left alone; one queued lower is promoted by pushing it into `bucket` and
-/// recording the new bucket in `paced_set`, which turns its old entry stale (#283).
-// INVARIANT (#283): `paced_set[addr]` names the only bucket whose entry for `addr` is live.
+/// Cold-asset shorthand for [`pace_placed_slot_hot`] (#283).
+#[cfg(test)]
 pub(crate) fn pace_placed_slot(texw: &mut crate::texwatch::TexWatch, addr: u64, bucket: PacedBucket) {
-    let bucket = bucket as u8;
+    pace_placed_slot_hot(texw, addr, bucket, false);
+}
+
+/// Queues a paced speculative `index_slots` placed-image slot once, in FIFO order within `bucket`
+/// (and its hot sub-queue when `hot` is true), without uncaching or scheduling a same-frame retry.
+/// O(1): a slot already queued at the same or a higher priority is left alone; one queued lower is
+/// promoted by pushing it into the target sub-queue and recording its new tag in `paced_set`, which
+/// turns its old entry stale (#283, #486).
+// INVARIANT (#283, #486): `paced_set[addr]` names the exact `(bucket | hot_bit)` sub-queue whose
+// entry for `addr` is live; inactive hot promotion never exceeds `Normal` and never precedes
+// `Urgent`/`High`.
+pub(crate) fn pace_placed_slot_hot(texw: &mut crate::texwatch::TexWatch, addr: u64, bucket: PacedBucket, hot: bool) {
+    let b = bucket as u8;
+    let tag = b | if hot { PACED_HOT_BIT } else { 0 };
+    let new_rank = paced_tag_rank(tag);
     match texw.paced_set.get_mut(&addr) {
-        Some(queued) if *queued <= bucket => {}
+        Some(queued) if paced_tag_rank(*queued) <= new_rank => {}
         Some(queued) => {
-            *queued = bucket;
-            texw.paced_buckets[usize::from(bucket)].push_back(addr);
+            *queued = tag;
+            if hot {
+                texw.paced_hot_buckets[usize::from(b)].push_back(addr);
+            } else {
+                texw.paced_buckets[usize::from(b)].push_back(addr);
+            }
         }
         None => {
-            texw.paced_set.insert(addr, bucket);
-            texw.paced_buckets[usize::from(bucket)].push_back(addr);
+            texw.paced_set.insert(addr, tag);
+            if hot {
+                texw.paced_hot_buckets[usize::from(b)].push_back(addr);
+            } else {
+                texw.paced_buckets[usize::from(b)].push_back(addr);
+            }
         }
     }
 }
 
 /// Drains up to `INDEX_PLACED_MAX_COUNT - placed_index_made` live paced addresses into `uncache`
 /// and `retry_slots` at most once per `frame_no`: every `Urgent` slot first, then `High`, `Normal`
-/// and `Low`, FIFO within a bucket (#283). Entries whose slot left `paced_set` (written meanwhile)
-/// or was promoted into another bucket are skipped without using budget. Pops nothing past the
-/// budget, so a present under budget drains exactly as the single FIFO did, with no sort or scan.
-// INVARIANT (#283): an entry is live only if `paced_set[addr] == its bucket`; popping it removes
-// the slot, so each slot drains once however many stale duplicates it left behind.
+/// and `Low`, hot sub-queue before cold sub-queue and FIFO within each (#283, #486). Entries whose
+/// slot left `paced_set` (written meanwhile) or was promoted into another bucket/sub-queue are
+/// skipped without using budget.
+// INVARIANT (#283, #486): an entry is live only if `paced_set[addr]` matches its `(bucket | hot_bit)`
+// tag; popping it removes the slot, so each slot drains once however many stale duplicates it left.
 pub(crate) fn drain_paced_slots(
     texw: &mut crate::texwatch::TexWatch,
     uncache: &mut Vec<u64>,
@@ -721,9 +774,20 @@ pub(crate) fn drain_paced_slots(
     let budget = (crate::texwatch::INDEX_PLACED_MAX_COUNT as usize).saturating_sub(texw.placed_index_made as usize);
     let mut popped = 0usize;
     for bucket in 0..crate::texwatch::PACED_BUCKETS {
+        let hot_tag = (bucket as u8) | PACED_HOT_BIT;
+        while popped < budget {
+            let Some(addr) = texw.paced_hot_buckets[bucket].pop_front() else { break };
+            if texw.paced_set.get(&addr) == Some(&hot_tag) {
+                texw.paced_set.remove(&addr);
+                uncache.push(addr);
+                retry_slots.push(addr);
+                popped += 1;
+            }
+        }
+        let cold_tag = bucket as u8;
         while popped < budget {
             let Some(addr) = texw.paced_buckets[bucket].pop_front() else { break };
-            if texw.paced_set.get(&addr) == Some(&(bucket as u8)) {
+            if texw.paced_set.get(&addr) == Some(&cold_tag) {
                 texw.paced_set.remove(&addr);
                 uncache.push(addr);
                 retry_slots.push(addr);
@@ -1439,5 +1503,46 @@ mod tests {
         assert_eq!(queued, vec![slot_a]);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// INVARIANT (#283, #486): hot inactive large textures promote from `Low` to `Normal`, never
+    /// into `Urgent`/`High`, so active-draw slots always drain strictly first.
+    #[test]
+    fn hot_large_inactive_promotes_only_below_high_and_never_starves_urgent_486() {
+        let rd_2k = desc(3, 2048, 1024, 1, 12, 98);
+        assert_eq!(super::paced_bucket_for(false, false, &rd_2k, false), PacedBucket::Low);
+        assert_eq!(super::paced_bucket_for(false, false, &rd_2k, true), PacedBucket::Normal);
+        assert_eq!(super::paced_bucket_for(false, true, &rd_2k, true), PacedBucket::Normal);
+        assert_eq!(super::paced_bucket_for(true, false, &rd_2k, false), PacedBucket::Urgent);
+        assert_eq!(super::paced_bucket_for(true, false, &rd_2k, true), PacedBucket::Urgent);
+        assert_eq!(super::paced_bucket_for(true, true, &rd_2k, false), PacedBucket::High);
+        assert_eq!(super::paced_bucket_for(true, true, &rd_2k, true), PacedBucket::High);
+    }
+
+    /// INVARIANT (#283, #486): within each bucket, hot sub-queue drains ahead of cold FIFO, while
+    /// strict `Urgent -> High -> Normal -> Low` bucket priority and stale-entry skipping hold.
+    #[test]
+    fn hot_subqueue_drains_after_urgent_high_and_before_cold_same_bucket_486() {
+        let mut texw = TexWatch::default();
+        // Leave budget for 5 slots so the coldest entry stays queued.
+        for _ in 0..(crate::texwatch::INDEX_PLACED_MAX_COUNT - 5) {
+            texw.index_placed_record(1, 1);
+        }
+        super::pace_placed_slot_hot(&mut texw, 0x30, PacedBucket::Low, false);
+        super::pace_placed_slot_hot(&mut texw, 0x31, PacedBucket::Low, true);
+        super::pace_placed_slot_hot(&mut texw, 0x20, PacedBucket::Normal, false);
+        super::pace_placed_slot_hot(&mut texw, 0x21, PacedBucket::Normal, true);
+        super::pace_placed_slot_hot(&mut texw, 0x10, PacedBucket::High, false);
+        super::pace_placed_slot_hot(&mut texw, 0x00, PacedBucket::Urgent, false);
+        // Promote cold 0x20 to hot Normal: stale cold entry must not double-charge budget.
+        super::pace_placed_slot_hot(&mut texw, 0x20, PacedBucket::Normal, true);
+
+        let (mut uncache, mut retry_slots) = (Vec::new(), Vec::new());
+        drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 1, true);
+        assert_eq!(uncache, vec![0x00, 0x10, 0x21, 0x20, 0x31]);
+        assert_eq!(retry_slots, uncache);
+        // Only cold Low 0x30 remains queued.
+        assert_eq!(texw.paced_set.len(), 1);
+        assert!(texw.paced_set.contains_key(&0x30));
     }
 }

@@ -141,6 +141,20 @@ impl Live {
                 let [lin, sw, xor, other, xor_mem] = self.be.res.tex_tiling;
                 let w = &self.be.res.texw;
                 (self.log)(&format!("  textures watched {} (writes reported {}, textures marked {}, through another view {}); tiling: linear {lin} (in place {}) swizzled {sw} xor {xor} (from title memory {xor_mem}) other {other}; CPU detile errors {}; GPU fills with byte runs {} ({} runs); pipelines queued {} draws dropped being made {}; placed textures superseded {} filled again from lower levels {}; placed views at 0 {} (target answered {}, targets at 0 {}); images from a level above 0 {} replaced {}; views with a min LOD clamp {}; let go idle {} refused (VRAM budget) {}; refills refused {} (put off though written again {}, filled later {}, waiting now {})", w.len(), w.reports.0, w.reports.1, w.reports.2, self.be.res.tex_in_place, frame::texture::detile_errors(), self.be.res.byte_run_fills.0, self.be.res.byte_run_fills.1, self.be.pipes.pipe_stats.0, self.be.pipes.pipe_stats.1, self.be.res.placed_gone, self.be.res.held_refills, self.be.res.at_zero.0, self.be.res.at_zero.1, self.be.res.at_zero.2, self.be.res.base_images, self.be.res.base_replaced, self.be.res.min_lod_views, self.be.res.let_go.0, self.be.res.let_go.1, w.put_off.0, w.put_off.1, w.put_off.2, w.refused_now()));
+                let ha = &self.be.res.hot_assets;
+                if ha.activations > 0 {
+                    (self.log)(&format!(
+                        "  hot assets (#486): tracked {} (content {}); activations {} invalidations {} hot_promotions {} content_hits {} samples {} (skipped {})",
+                        ha.id_len(),
+                        ha.content_len(),
+                        ha.activations,
+                        ha.invalidations,
+                        ha.hot_promotions,
+                        ha.content_hits,
+                        ha.samples_taken,
+                        ha.samples_skipped,
+                    ));
+                }
             }
             if let Some(line) = self.be.srvshadow.as_ref().map(|s| s.telemetry_line()) {
                 (self.log)(&line);

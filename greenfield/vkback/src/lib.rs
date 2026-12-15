@@ -36,6 +36,7 @@ pub mod hotkey;
 pub mod config_overlay;
 pub mod governor;
 pub mod texwatch;
+pub(crate) mod hotasset;
 pub mod srvshadow;
 pub mod backoff;
 pub mod pipejob;

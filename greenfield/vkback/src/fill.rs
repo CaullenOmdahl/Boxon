@@ -340,6 +340,14 @@ impl VulkanBackend {
                     if self.live && matches!(info.source, frame::texture::Source::TitleMemory { .. }) {
                         self.res.tex_keys.insert(id, (k, hash_bytes(&data)));
                         self.watch_texture(id, img, &info, vec![]);
+                        if let frame::texture::TexKey::Placed { desc, .. } = k {
+                            let sample_len = data.len().min(crate::hotasset::SAMPLE_BYTES);
+                            if sample_len >= 16 {
+                                let sample = &data[data.len() - sample_len..];
+                                let tb = info.tiled_bytes.unwrap_or(data.len() as u64);
+                                self.res.hot_assets.attach_content_sample(id, &desc, tb, sample, self.res.frame_no);
+                            }
+                        }
                     }
                     return self.upload_info(img, &info, &data, true);
                 }
@@ -426,6 +434,10 @@ impl VulkanBackend {
                     self.res.tex_keys.insert(id, (k, GPU_FILLED));
                     self.res.fill_info.insert(id, std::sync::Arc::new(info.clone()));
                     self.watch_texture(id, img, &info, pieces);
+                    // NOTE (#486): Live `umem` `GttCached` chunks are `VM_PFNMAP` dma-bufs where
+                    // `selfread::read_self` (`process_vm_readv`) returns `EFAULT`, and VRAM/WC-GTT
+                    // CPU reads are 0.02–0.16 GB/s; keep live GPU-detile fills on zero-syscall
+                    // epoch-validated per-id scoring (`HotAssets::by_id`).
                     if !self.res.texw.in_refresh {
                         self.res.texw.refresh_record(self.res.frame_no, t_fill.elapsed().as_micros() as u64, info.contents_bytes);
                     }

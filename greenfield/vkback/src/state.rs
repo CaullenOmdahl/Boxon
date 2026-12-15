@@ -223,6 +223,8 @@ pub struct ResidencyState {
     pub(crate) fill_info: HashMap<u64, std::sync::Arc<frame::texture::TextureInfo>>,
     pub refreshed: (u64, u64),
     pub texw: texwatch::TexWatch,
+    /// MoE-style placed-texture activation frequency table (`#486`, renderer-thread only).
+    pub(crate) hot_assets: hotasset::HotAssets,
     pub tex_tiling: [u64; 5],
     pub tex_in_place: u64,
     pub(crate) fill_clock: fillgpu::FillClock,
