@@ -62,7 +62,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    pub(crate) container: Vec<u8>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -107,17 +107,24 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .clone()
 }
 
-/// A translated shader and the console resources its code reads.
+/// Lightweight PE-side shader metadata for descriptor-slot tracking (`#471`).
+///
+/// // INVARIANT (#471): Under `vkback`, the PE side never builds Vulkan/D3D12
+/// // shaders — `vkback` owns full DXIL->SPIR-V translation via `vk-store`.
+/// // Extracting only [`boxon_vkshader::emit::ShaderMetadata`] avoids
+/// // synchronous full DXIL codegen on cold `BOXON_CACHE_DIR` boots (which
+/// // otherwise stalls >30s and trips the title's hang watchdog) while
+/// // preserving exact `draw::State::reads` (`used`, `half_views`,
+/// // `root_indexed_views`, `view_address_reads`) and `rects` detection.
 #[cfg(windows)]
 pub(crate) struct Translated {
-    pub(crate) host: boxon_vkshader::emit::HostShader,
-    pub(crate) used: Vec<boxon_vkshader::UsedResource>,
+    pub(crate) meta: boxon_vkshader::emit::ShaderMetadata,
 }
 
 #[cfg(windows)]
 impl Shader {
-    /// The translation, made on first use; a shader that does not
-    /// translate is logged once.
+    /// Extracts lightweight shader metadata on first use; a shader that cannot
+    /// be analyzed is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
@@ -131,27 +138,27 @@ impl Shader {
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    if let Ok(host) = crate::shader_cache::host_shader(&self.container) {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &host.dxil);
                     }
                 }
-                if let Ok(t) = &done {
+                if done.is_ok() {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
-                        user_data = t.host.user_data.len(),
-                        samplers = t.host.samplers.len(),
-                        "shader translated"
+                        used = t.meta.used.len(),
+                        half_views = t.meta.half_views.len(),
+                        root_indexed_views = t.meta.root_indexed_views.len(),
+                        "shader metadata extracted"
                     ),
                     Err(e) => tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
                         error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
+                        "shader metadata extraction failed; its pipelines' draws are dropped"
                     ),
                 }
                 done.ok()
@@ -170,29 +177,9 @@ pub(crate) fn translator_settings() {
 
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
-    use boxon_vkshader::{Container, FourCC, HwStage};
-    // The translation depends on the host's settings (a view index past the heap's null slot).
     translator_settings();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
-        Some(part) => boxon_vkshader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
-    let host = crate::shader_cache::host_shader(container)?;
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-    Ok(Translated {
-        host,
-        used,
-    })
+    let meta = boxon_vkshader::emit::metadata(container).map_err(|e| e.to_string())?;
+    Ok(Translated { meta })
 }
 
 /// Whether `shaders` are a pipeline of the console's ray-tracing structure builder

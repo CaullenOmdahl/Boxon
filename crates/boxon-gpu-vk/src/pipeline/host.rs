@@ -588,10 +588,12 @@ impl HostPipeline {
         };
         let mut rects = false;
         if g.topology == RECTANGLES {
-            let ps = stages.get(1).and_then(|s| s.translated());
-            let vs = &stages[0].translated()?.host.dxil;
-            match boxon_vkshader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
-                Ok(_) => rects = true,
+            // INVARIANT (#471): Validate rectangle-list GS eligibility directly from console
+            // container `OSG1`/`ISG1` signatures without running full DXIL codegen on the PE side.
+            let vs = &stages[0].container;
+            let ps = stages.get(1).map(|s| &s.container[..]);
+            match boxon_vkshader::emit::can_rect_list_gs(vs, ps) {
+                Ok(()) => rects = true,
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }

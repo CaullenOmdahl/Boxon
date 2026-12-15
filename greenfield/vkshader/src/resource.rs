@@ -338,6 +338,14 @@ pub fn track(
     }
     // What follows traces no access of one block.
     t.at.set(None);
+    // INVARIANT (#471): `root_indexed_view` depends only on `out.descriptors`, `out.scalar`, and
+    // `self.layout` (not `t.lanes` / waterfall proofs), so compute it before the `t.lanes.is_none()`
+    // early return to keep lightweight `emit::metadata` 100% identical to full `emit::translate`.
+    out.root_indexed_views = out
+        .descriptors
+        .iter()
+        .filter_map(|d| t.root_indexed_view(d, &out.scalar))
+        .collect();
     // The proof needs the per-lane form. Without it nothing is emitted, and
     // its failure is the one to report, so the reads stay unproven here.
     if t.lanes.is_none() {
@@ -369,11 +377,6 @@ pub fn track(
     out.lane_copied = t.lane_copied.take();
     out.lane_copied.sort_unstable();
     out.lane_copied.dedup();
-    out.root_indexed_views = out
-        .descriptors
-        .iter()
-        .filter_map(|d| t.root_indexed_view(d, &out.scalar))
-        .collect();
     Ok(out)
 }
 
