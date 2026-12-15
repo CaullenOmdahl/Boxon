@@ -238,10 +238,10 @@ pub fn hid_skip(
     }
 }
 
-/// Tracks the last published prompt style.
+/// Tracks the last published prompt style (including KB+M active state, #515).
 #[derive(Debug, Default)]
 pub struct PromptPublisher {
-    last: Option<(PromptStyle, Option<Family>)>,
+    last: Option<(PromptStyle, Option<Family>, bool)>,
 }
 
 impl PromptPublisher {
@@ -254,10 +254,10 @@ impl PromptPublisher {
         write: impl FnOnce(&str),
     ) {
         let style = preference.resolve(slot0);
-        if self.last == Some((style, slot0)) {
+        if self.last == Some((style, slot0, false)) {
             return;
         }
-        self.last = Some((style, slot0));
+        self.last = Some((style, slot0, false));
         tracing::info!(
             style = style.as_str(),
             preference = preference.as_str(),
@@ -266,6 +266,95 @@ impl PromptPublisher {
         );
         write(&prompt_text(style, preference, slot0));
     }
+
+    /// Publishes either `"kbm"` + active per-button keycap labels (when `kbm_active` is true and
+    /// `preference == PromptStyle::Auto`) or the resolved controller prompt style (#515).
+    pub fn update_with_kbm(
+        &mut self,
+        preference: PromptStyle,
+        slot0: Option<Family>,
+        kbm_active: bool,
+        bindings: &boxon_core::key_bindings::Bindings,
+        write: impl FnOnce(&str),
+    ) {
+        let use_kbm = kbm_active && preference == PromptStyle::Auto;
+        let style = preference.resolve(slot0);
+        if self.last == Some((style, slot0, use_kbm)) {
+            return;
+        }
+        self.last = Some((style, slot0, use_kbm));
+        if use_kbm {
+            tracing::info!(
+                style = "kbm",
+                preference = preference.as_str(),
+                slot0 = "kbm",
+                "prompt style"
+            );
+            write(&prompt_text_kbm(preference, bindings));
+        } else {
+            tracing::info!(
+                style = style.as_str(),
+                preference = preference.as_str(),
+                slot0 = slot0.map_or("none", Family::id),
+                "prompt style"
+            );
+            write(&prompt_text(style, preference, slot0));
+        }
+    }
+}
+
+fn first_key_label(
+    bindings: &boxon_core::key_bindings::Bindings,
+    action: boxon_core::key_bindings::Action,
+) -> String {
+    let layout = bindings.layout();
+    bindings
+        .keys(action)
+        .first()
+        .map(|&sc| boxon_core::key_bindings::label(sc, layout))
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+/// The published `BOXON_PROMPT_STYLE_FILE` payload when KB+M is active: `style=kbm` plus active
+/// per-button keycap labels consumed by both the Control Legend HUD (`F8`) and external `#229`
+/// glyph hooks (#515).
+pub fn prompt_text_kbm(
+    preference: PromptStyle,
+    bindings: &boxon_core::key_bindings::Bindings,
+) -> String {
+    use boxon_core::key_bindings::Action;
+    let mv = format!(
+        "{}/{}/{}/{}",
+        first_key_label(bindings, Action::LeftStickUp),
+        first_key_label(bindings, Action::LeftStickLeft),
+        first_key_label(bindings, Action::LeftStickDown),
+        first_key_label(bindings, Action::LeftStickRight),
+    );
+    format!(
+        "style=kbm\npreference={}\nslot0=kbm\n\
+         A={}\nB={}\nX={}\nY={}\n\
+         LB={}\nRB={}\nLT={}\nRT={}\n\
+         L3={}\nR3={}\nMenu={}\nView={}\n\
+         DUp={}\nDDown={}\nDLeft={}\nDRight={}\n\
+         Move={mv}\nLook=Mouse\n",
+        preference.as_str(),
+        first_key_label(bindings, Action::A),
+        first_key_label(bindings, Action::B),
+        first_key_label(bindings, Action::X),
+        first_key_label(bindings, Action::Y),
+        first_key_label(bindings, Action::LeftShoulder),
+        first_key_label(bindings, Action::RightShoulder),
+        first_key_label(bindings, Action::LeftTrigger),
+        first_key_label(bindings, Action::RightTrigger),
+        first_key_label(bindings, Action::LeftStickClick),
+        first_key_label(bindings, Action::RightStickClick),
+        first_key_label(bindings, Action::Menu),
+        first_key_label(bindings, Action::View),
+        first_key_label(bindings, Action::DpadUp),
+        first_key_label(bindings, Action::DpadDown),
+        first_key_label(bindings, Action::DpadLeft),
+        first_key_label(bindings, Action::DpadRight),
+    )
 }
 
 /// The published file: `key=value` lines a hook reads.
@@ -289,6 +378,19 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// Publishes the prompt style for the pad now in slot 0 (`None`: no pad).
 /// Without `BOXON_PROMPT_STYLE_FILE` the style is only logged.
 pub fn publish_prompt(slot0: Option<Family>) {
+    let bindings = boxon_core::key_bindings::Bindings::defaults(
+        boxon_core::key_bindings::Layout::Qwerty,
+    );
+    publish_prompt_with_kbm(slot0, false, &bindings);
+}
+
+/// Publishes the prompt style for slot 0, switching to `"kbm"` + live bound keycap labels when
+/// KB+M is the active input source (#515).
+pub fn publish_prompt_with_kbm(
+    slot0: Option<Family>,
+    kbm_active: bool,
+    bindings: &boxon_core::key_bindings::Bindings,
+) {
     static PUBLISHER: Mutex<PromptPublisher> = Mutex::new(PromptPublisher { last: None });
     static FILE: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
         boxon_core::env::var_os("BOXON_PROMPT_STYLE_FILE")
@@ -296,7 +398,7 @@ pub fn publish_prompt(slot0: Option<Family>) {
             .map(|p| host_path(&p))
     });
     let mut publisher = PUBLISHER.lock().unwrap_or_else(PoisonError::into_inner);
-    publisher.update(settings().prompt_style, slot0, |text| {
+    publisher.update_with_kbm(settings().prompt_style, slot0, kbm_active, bindings, |text| {
         if let Some(path) = FILE.as_deref()
             && let Err(error) = write_atomic(path, text)
         {
@@ -474,5 +576,45 @@ mod tests {
         let out = s.mapper(Family::DualShock4).apply(pad, &PadCal::default());
         assert!(out.holds(boxon_core::key_bindings::Action::A));
         assert!(s.mapper(Family::SwitchPro).swap_labels);
+    }
+
+    #[test]
+    fn prompt_publisher_emits_kbm_keycaps_and_flips_back_to_gamepad_515() {
+        let qwerty = boxon_core::key_bindings::Bindings::defaults(
+            boxon_core::key_bindings::Layout::Qwerty,
+        );
+        let azerty = boxon_core::key_bindings::Bindings::defaults(
+            boxon_core::key_bindings::Layout::Azerty,
+        );
+
+        let mut pub_state = PromptPublisher::default();
+        let mut out = String::new();
+        pub_state.update_with_kbm(PromptStyle::Auto, None, true, &qwerty, |t| {
+            out = t.to_owned();
+        });
+        assert!(out.contains("style=kbm\n"), "got:\n{out}");
+        assert!(out.contains("slot0=kbm\n"), "got:\n{out}");
+        assert!(out.contains("A=Space\n"), "got:\n{out}");
+        assert!(out.contains("RT=LMB\n"), "got:\n{out}");
+        assert!(out.contains("LT=RMB\n"), "got:\n{out}");
+        assert!(out.contains("Move=W/A/S/D\n"), "got:\n{out}");
+        assert!(out.contains("Look=Mouse\n"), "got:\n{out}");
+
+        // Switching to a physical DualSense flips immediately back to playstation prompts.
+        out.clear();
+        pub_state.update_with_kbm(
+            PromptStyle::Auto,
+            Some(Family::DualSense),
+            false,
+            &qwerty,
+            |t| {
+                out = t.to_owned();
+            },
+        );
+        assert_eq!(out, "style=playstation\npreference=auto\nslot0=dualsense\n");
+
+        // AZERTY bindings reflect Z/Q/S/D movement labels cleanly.
+        let az_text = prompt_text_kbm(PromptStyle::Auto, &azerty);
+        assert!(az_text.contains("Move=Z/Q/S/D\n"), "got:\n{az_text}");
     }
 }

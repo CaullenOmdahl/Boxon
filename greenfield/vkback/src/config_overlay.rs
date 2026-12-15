@@ -19,127 +19,17 @@
 mod schema;
 mod target;
 mod toml_parse;
+mod types;
+
+pub use types::*;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-pub const NAV_TOGGLE: u64 = 1;
-pub const NAV_UP: u64 = 2;
-pub const NAV_DOWN: u64 = 3;
-pub const NAV_LEFT: u64 = 4;
-pub const NAV_RIGHT: u64 = 5;
-pub const NAV_CONFIRM: u64 = 6;
-pub const NAV_BACK: u64 = 7;
-pub const NAV_PREV_TAB: u64 = 8;
-pub const NAV_NEXT_TAB: u64 = 9;
-pub const NAV_CONFIRM_RELEASE: u64 = 10;
-
-pub const OUTPUT_MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
-pub const FPS_CHOICES: [u32; 9] = [30, 40, 45, 48, 60, 90, 120, 0, u32::MAX];
-pub const ANISO_CHOICES: [u8; 4] = [0, 4, 8, 16];
-pub const REFRESH_MB_CHOICES: [u32; 4] = [32, 64, 128, 256];
-pub const DYNAMIC_TARGET_CHOICES: [u32; 3] = [30, 45, 60];
-pub const RENDER_SCALE_STEPS: [u32; 12] = [50, 55, 60, 65, 67, 70, 75, 80, 85, 90, 95, 100];
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PresentModeChoice {
-    Immediate = 0,
-    Mailbox = 1,
-    Fifo = 2,
-}
-
-impl PresentModeChoice {
-    pub fn as_str(self) -> &'static str {
-        match self { Self::Immediate => "immediate", Self::Mailbox => "mailbox", Self::Fifo => "fifo" }
-    }
-    pub fn label(self) -> &'static str {
-        match self { Self::Immediate => "Immediate", Self::Mailbox => "Mailbox", Self::Fifo => "Fifo" }
-    }
-    pub fn from_u8(v: u8) -> Self {
-        match v { 1 => Self::Mailbox, 2 => Self::Fifo, _ => Self::Immediate }
-    }
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "immediate" => Some(Self::Immediate),
-            "mailbox" => Some(Self::Mailbox),
-            "fifo" => Some(Self::Fifo),
-            _ => None,
-        }
-    }
-}
-
-/// The present scaling filter (#216, `overlay.conf` `present_filter`): how the scene plane is
-/// resampled into the window. Locked to [`PresentFilter::Scale`] in a Series S/X profile.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum PresentFilter {
-    /// Linear-light area filter (shrink) / Catmull-Rom (enlarge): the console-authentic default.
-    #[default]
-    Scale = 0,
-    /// One bilinear tap: `vkCmdBlitImage` when nothing else needs the compositor, else the
-    /// compositor's bilinear mode (the UI plane is composited either way).
-    Blit = 1,
-}
-
-impl PresentFilter {
-    pub fn as_str(self) -> &'static str {
-        match self { Self::Scale => "scale", Self::Blit => "blit" }
-    }
-    pub fn label(self) -> &'static str {
-        match self { Self::Scale => "Linear Area / Catmull-Rom", Self::Blit => "Bilinear Blit" }
-    }
-    pub fn from_u8(v: u8) -> Self {
-        if v == 1 { Self::Blit } else { Self::Scale }
-    }
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "scale" | "area" | "linear" => Some(Self::Scale),
-            "blit" | "bilinear" => Some(Self::Blit),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MiniHudMode { Off = 0, Compact = 1, Detailed = 2 }
-
-impl MiniHudMode {
-    pub fn from_u8(v: u8) -> Self {
-        match v { 1 => Self::Compact, 2 => Self::Detailed, _ => Self::Off }
-    }
-    pub fn label(self) -> &'static str {
-        match self { Self::Off => "Off", Self::Compact => "Compact", Self::Detailed => "Detailed" }
-    }
-    pub fn as_str(self) -> &'static str {
-        match self { Self::Off => "off", Self::Compact => "compact", Self::Detailed => "detailed" }
-    }
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "off" | "0" => Some(Self::Off),
-            "compact" | "1" => Some(Self::Compact),
-            "detailed" | "2" => Some(Self::Detailed),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tab { Renderer = 0, Display = 1, ExternalConfig = 2 }
-
-impl Tab {
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Renderer => "[1] Renderer",
-            Self::Display => "[2] Display & Pacing",
-            Self::ExternalConfig => "[3] External Config",
-        }
-    }
-    pub fn from_usize(i: usize) -> Self {
-        match i % 3 { 1 => Self::Display, 2 => Self::ExternalConfig, _ => Self::Renderer }
-    }
-}
-
 static OPEN: AtomicBool = AtomicBool::new(false);
+static LAST_INPUT_KEYBOARD: AtomicBool = AtomicBool::new(false);
+static CONTROL_LEGEND: AtomicBool = AtomicBool::new(false);
 static MINI_HUD: AtomicU8 = AtomicU8::new(0);
 static PRESENT_MODE: AtomicU8 = AtomicU8::new(0);
 static SWAPCHAIN_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -205,24 +95,6 @@ static UPSCALER: AtomicU32 = AtomicU32::new(6);
 static UI_EPOCH: AtomicU64 = AtomicU64::new(1);
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-#[derive(Clone, Debug)]
-pub struct MenuRow {
-    pub label: String,
-    pub value: String,
-    pub restart_required: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct MenuSnapshot {
-    pub open: bool,
-    pub tab: Tab,
-    pub selected: usize,
-    pub scroll: usize,
-    pub rows: Vec<MenuRow>,
-    pub status: Option<String>,
-    pub epoch: u64,
-}
 
 struct OverlayState {
     initialized: bool,
@@ -446,6 +318,7 @@ fn apply_conf_text(s: &mut OverlayState, text: &str) {
                 DYNAMIC_EPOCH.fetch_add(1, Ordering::Relaxed);
             },
             "mini_hud" => if let Some(m) = MiniHudMode::parse(v) { MINI_HUD.store(m as u8, Ordering::Relaxed); },
+            "control_legend" => apply_control_legend(v),
             "render_scale" => if v.eq_ignore_ascii_case("auto") {
                 RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
             } else if let Ok(sc) = v.parse::<f32>() && (0.5..=1.0).contains(&sc) {
@@ -530,6 +403,9 @@ fn format_conf(s: &OverlayState) -> String {
     if !RT_ENABLED.load(Ordering::Relaxed) {
         out.push_str("rt_enabled = false\n");
     }
+    if CONTROL_LEGEND.load(Ordering::Relaxed) {
+        out.push_str("control_legend = true\n");
+    }
     out.push_str(&format!("vrs_mode = {}\n", crate::dev::vrs::VrsMode::from_u8(VRS_MODE.load(Ordering::Relaxed)).as_str()));
     out.push_str(if QUAD_SAMPLE_FADES.load(Ordering::Relaxed) { "quad_sample_fades = on\n" } else { "quad_sample_fades = off\n" });
     out.push_str(&format!("present_filter = {}\n", PresentFilter::from_u8(PRESENT_FILTER.load(Ordering::Relaxed)).as_str()));
@@ -563,6 +439,15 @@ pub fn hdr_conf() -> [Option<String>; 2] {
     let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
     ensure_init(&mut g);
     g.hdr.clone()
+}
+
+/// Sets [`CONTROL_LEGEND`] from an `overlay.conf` / `BOXON_CONTROL_LEGEND` value (`on|off`, `1|0`, `true|false`).
+fn apply_control_legend(v: &str) {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" => CONTROL_LEGEND.store(false, Ordering::Relaxed),
+        "1" | "true" | "on" => CONTROL_LEGEND.store(true, Ordering::Relaxed),
+        _ => {}
+    }
 }
 
 /// Sets [`QUAD_SAMPLE_FADES`] from an `overlay.conf` / `VKB_QUAD_SAMPLE_FADES` value (`on|off`, `1|0`,
@@ -777,11 +662,48 @@ pub fn set_open(open: bool) {
 }
 
 pub fn toggle() -> bool {
+    toggle_with_origin(false)
+}
+
+/// Toggles the overlay and records whether the toggle came from keyboard (`F10`) vs gamepad (#515).
+pub fn toggle_with_origin(from_keyboard: bool) -> bool {
+    LAST_INPUT_KEYBOARD.store(from_keyboard, Ordering::Relaxed);
     let next = !is_open();
     set_open(next);
     if crate::present::ext_overlay::is_active() {
-        crate::present::ext_overlay::push_nav(NAV_TOGGLE);
+        let code = if from_keyboard {
+            NAV_TOGGLE | NAV_ORIGIN_KEYBOARD
+        } else {
+            NAV_TOGGLE
+        };
+        crate::present::ext_overlay::push_nav(code);
     }
+    next
+}
+
+/// Returns whether the most recent overlay toggle/nav input originated from keyboard (#515).
+#[inline]
+pub fn last_input_keyboard() -> bool {
+    LAST_INPUT_KEYBOARD.load(Ordering::Relaxed)
+}
+
+/// Returns whether the on-screen KB+M Control Legend HUD (`F8`) is currently visible (#515).
+#[inline]
+pub fn control_legend() -> bool {
+    CONTROL_LEGEND.load(Ordering::Relaxed)
+}
+
+/// Sets the on-screen KB+M Control Legend HUD visibility (#515).
+pub fn set_control_legend(on: bool) {
+    CONTROL_LEGEND.store(on, Ordering::Relaxed);
+    UI_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Toggles the on-screen KB+M Control Legend HUD (`F8`) and returns the new state (#515).
+pub fn toggle_control_legend() -> bool {
+    let next = !CONTROL_LEGEND.load(Ordering::Relaxed);
+    CONTROL_LEGEND.store(next, Ordering::Relaxed);
+    UI_EPOCH.fetch_add(1, Ordering::Relaxed);
     next
 }
 
@@ -1097,13 +1019,16 @@ pub fn set_storage_hint(hint: &str) {
 }
 
 pub fn nav(action: u64) {
-    // INVARIANT (#339): When an external Slint overlay SHM is active (`VKB_OVERLAY_SHM`),
-    // forward toggle and navigation events directly to the SHM ring instead of mutating
-    // the built-in F10 bitmap menu; keep standalone CLI bitmap menu behavior 100% identical
-    // when `ext_overlay::is_active()` is false.
+    let from_keyboard = (action & NAV_ORIGIN_KEYBOARD) != 0;
+    let base = action & NAV_CODE_MASK;
+    LAST_INPUT_KEYBOARD.store(from_keyboard, Ordering::Relaxed);
+    // INVARIANT (#339, #515): When an external Slint overlay SHM is active (`VKB_OVERLAY_SHM`),
+    // forward toggle and navigation events (with keyboard/gamepad origin tag) directly to the
+    // SHM ring instead of mutating the built-in F10 bitmap menu; keep standalone CLI bitmap menu
+    // behavior 100% identical when `ext_overlay::is_active()` is false.
     if crate::present::ext_overlay::is_active() {
-        if action == NAV_TOGGLE {
-            toggle();
+        if base == NAV_TOGGLE {
+            toggle_with_origin(from_keyboard);
         } else if is_open() {
             crate::present::ext_overlay::push_nav(action);
         }
@@ -1111,7 +1036,7 @@ pub fn nav(action: u64) {
     }
     let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
     ensure_init(&mut g);
-    if action == NAV_TOGGLE {
+    if base == NAV_TOGGLE {
         let next = !OPEN.load(Ordering::Relaxed);
         OPEN.store(next, Ordering::Relaxed);
         if next && g.tab == Tab::ExternalConfig {
@@ -1123,7 +1048,7 @@ pub fn nav(action: u64) {
     if !OPEN.load(Ordering::Relaxed) {
         return;
     }
-    match action {
+    match base {
         NAV_BACK => {
             OPEN.store(false, Ordering::Relaxed);
         }
@@ -1467,6 +1392,7 @@ pub fn snapshot() -> MenuSnapshot {
                     rows: vec![MenuRow { label: "Schema".into(), value: "None loaded".into(), restart_required: false }],
                     status: Some("No external config schema loaded".to_owned()),
                     epoch: UI_EPOCH.load(Ordering::Relaxed),
+                    last_input_keyboard: LAST_INPUT_KEYBOARD.load(Ordering::Relaxed),
                 };
             }
             Some(schema) => {
@@ -1493,6 +1419,7 @@ pub fn snapshot() -> MenuSnapshot {
         rows,
         status: if g.tab == Tab::ExternalConfig { g.status.clone() } else { None },
         epoch: UI_EPOCH.load(Ordering::Relaxed),
+        last_input_keyboard: LAST_INPUT_KEYBOARD.load(Ordering::Relaxed),
     }
 }
 

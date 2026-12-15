@@ -885,6 +885,8 @@ const NAV_BACK: u64 = 7;
 const NAV_PREV_TAB: u64 = 8;
 const NAV_NEXT_TAB: u64 = 9;
 const NAV_CONFIRM_RELEASE: u64 = 10;
+/// Bit 16 tags overlay navigation actions originated from keyboard rather than gamepad (#515).
+const NAV_ORIGIN_KEYBOARD: u64 = 1 << 16;
 
 const VIEW_MENU_HOLD: Duration = Duration::from_millis(250);
 
@@ -893,6 +895,7 @@ struct OverlayInputTracker {
     view_menu_fired: bool,
     prev_guide: bool,
     prev_nav_mask: u16,
+    prev_kb_nav_mask: u16,
     repeat_ticks: [u16; 4],
     /// Per-pad buttons held while the overlay was open (or during a View+Menu chord) that must
     /// remain masked from the title until released (#394).
@@ -909,6 +912,7 @@ impl OverlayInputTracker {
             view_menu_fired: false,
             prev_guide: false,
             prev_nav_mask: 0,
+            prev_kb_nav_mask: 0,
             repeat_ticks: [0; 4],
             latched_pad_buttons: [0; PADS],
             latched_keys: [0; 4],
@@ -983,43 +987,39 @@ impl OverlayInputTracker {
             actions.push(NAV_TOGGLE);
         }
         let mut mask = 0u16;
+        let mut kb_mask = 0u16;
         let has_key = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
         let has_btn = |bit: u32| pads.iter().flatten().any(|p| p.buttons & bit != 0);
 
-        if has_key(0x26) || has_btn(UP) {
-            mask |= 1 << 0;
-        }
-        if has_key(0x28) || has_btn(DOWN) {
-            mask |= 1 << 1;
-        }
-        if has_key(0x25) || has_btn(LEFT) {
-            mask |= 1 << 2;
-        }
-        if has_key(0x27) || has_btn(RIGHT) {
-            mask |= 1 << 3;
-        }
-        if has_key(0x0D) || has_btn(A) {
-            mask |= 1 << 4;
-        }
-        if has_key(0x1B) || has_btn(B) {
-            mask |= 1 << 5;
-        }
-        if has_btn(LEFT_SHOULDER) {
-            mask |= 1 << 6;
-        }
-        if has_key(0x09) || has_btn(RIGHT_SHOULDER) {
-            mask |= 1 << 7;
-        }
+        let mut set_bit = |bit: u16, kb: bool, pad: bool| {
+            if kb || pad {
+                mask |= bit;
+            }
+            if kb && !pad {
+                kb_mask |= bit;
+            }
+        };
+        set_bit(1 << 0, has_key(0x26), has_btn(UP));
+        set_bit(1 << 1, has_key(0x28), has_btn(DOWN));
+        set_bit(1 << 2, has_key(0x25), has_btn(LEFT));
+        set_bit(1 << 3, has_key(0x27), has_btn(RIGHT));
+        set_bit(1 << 4, has_key(0x0D), has_btn(A));
+        set_bit(1 << 5, has_key(0x1B), has_btn(B));
+        set_bit(1 << 6, false, has_btn(LEFT_SHOULDER));
+        set_bit(1 << 7, has_key(0x09), has_btn(RIGHT_SHOULDER));
 
         if !open || toggle {
             self.prev_nav_mask = if open || toggle { mask } else { 0 };
+            self.prev_kb_nav_mask = if open || toggle { kb_mask } else { 0 };
             self.repeat_ticks = [0; 4];
             return actions;
         }
 
         let newly = mask & !self.prev_nav_mask;
         let released = self.prev_nav_mask & !mask;
+        let prev_kb_mask = self.prev_kb_nav_mask;
         self.prev_nav_mask = mask;
+        self.prev_kb_nav_mask = kb_mask;
         const NAV_BITS: [(u16, u64); 8] = [
             (1 << 0, NAV_UP),
             (1 << 1, NAV_DOWN),
@@ -1032,8 +1032,13 @@ impl OverlayInputTracker {
         ];
         for (idx, (bit, act)) in NAV_BITS.iter().enumerate() {
             let held = mask & bit != 0;
+            let tagged = if kb_mask & bit != 0 {
+                *act | NAV_ORIGIN_KEYBOARD
+            } else {
+                *act
+            };
             if newly & bit != 0 {
-                actions.push(*act);
+                actions.push(tagged);
                 if idx < 4 {
                     self.repeat_ticks[idx] = 1;
                 }
@@ -1041,14 +1046,19 @@ impl OverlayInputTracker {
                 self.repeat_ticks[idx] = self.repeat_ticks[idx].saturating_add(1);
                 let t = self.repeat_ticks[idx];
                 if t >= 40 && (t - 40).is_multiple_of(8) {
-                    actions.push(*act);
+                    actions.push(tagged);
                 }
             } else if idx < 4 {
                 self.repeat_ticks[idx] = 0;
             }
         }
         if (released & (1 << 4)) != 0 {
-            actions.push(NAV_CONFIRM_RELEASE);
+            let rel = if prev_kb_mask & (1 << 4) != 0 {
+                NAV_CONFIRM_RELEASE | NAV_ORIGIN_KEYBOARD
+            } else {
+                NAV_CONFIRM_RELEASE
+            };
+            actions.push(rel);
         }
         actions
     }
@@ -2062,7 +2072,9 @@ mod host {
             };
             let played = self.slot_pad(slot);
             if slot == 0 {
-                pad_map::publish_prompt(played.map(|(family, _)| family));
+                let slot0_family = played.map(|(family, _)| family);
+                let kbm_mode = slot0_family.is_none();
+                pad_map::publish_prompt_with_kbm(slot0_family, kbm_mode, bindings());
             }
             played.map(|(_, pad)| merge_scripted(slot, pad))
         }
@@ -4233,7 +4245,10 @@ mod tests {
             ..Default::default()
         }];
         let actions = tracker.step(&pads, &keys, true);
-        assert_eq!(actions, vec![NAV_DOWN, NAV_CONFIRM, NAV_NEXT_TAB]);
+        assert_eq!(
+            actions,
+            vec![NAV_DOWN, NAV_CONFIRM, NAV_NEXT_TAB | NAV_ORIGIN_KEYBOARD]
+        );
 
         // Input masking zeroes connected pad state and clears keys without disconnecting slot 0.
         let mut state = State {

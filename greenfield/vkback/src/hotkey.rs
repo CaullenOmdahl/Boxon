@@ -24,17 +24,19 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 pub enum Action {
     Mark,
     ToggleOverlay,
+    ToggleControlLegend,
 }
-const ACTIONS: usize = 2;
+const ACTIONS: usize = 3;
 
 /// Key (Windows virtual-key code) -> action, with the key's name for the log.
 pub const BINDINGS: &[(u32, Action, &str)] = &[
+    (0x77, Action::ToggleControlLegend, "F8"),
     (0x78, Action::Mark, "F9"),
     (0x79, Action::ToggleOverlay, "F10"),
 ];
 
 /// Requests per action not taken yet, and keys that came with no binding.
-static PENDING: [AtomicU32; ACTIONS] = [AtomicU32::new(0), AtomicU32::new(0)];
+static PENDING: [AtomicU32; ACTIONS] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 static UNBOUND: AtomicU64 = AtomicU64::new(0);
 
 /// A key went down (PE side, `OP_LIVE_HOTKEY`). Any thread; never waits.
@@ -42,8 +44,16 @@ pub fn key(vk: u32) {
     match BINDINGS.iter().find(|b| b.0 == vk) {
         Some(&(_, a, _)) => {
             PENDING[a as usize].fetch_add(1, Relaxed);
-            if a == Action::ToggleOverlay {
-                crate::config_overlay::toggle();
+            match a {
+                Action::ToggleOverlay => {
+                    // INVARIANT (#515): F10 is a keyboard hotkey, so tag the toggle with
+                    // keyboard origin so the Quick Menu immediately renders keycap hints.
+                    crate::config_overlay::toggle_with_origin(true);
+                }
+                Action::ToggleControlLegend => {
+                    crate::config_overlay::toggle_control_legend();
+                }
+                Action::Mark => {}
             }
         }
         None => {
@@ -137,10 +147,22 @@ mod tests {
         take(Action::Mark);
         key(0x78);
         key(0x78);
-        key(0x77);
+        key(0x76);
         assert_eq!(take(Action::Mark), 2);
         assert_eq!(take(Action::Mark), 0);
         assert_eq!(unbound(), before + 1);
+    }
+
+    #[test]
+    fn f8_toggles_control_legend_515() {
+        let _guard = crate::config_overlay::tests::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        crate::config_overlay::set_control_legend(false);
+        take(Action::ToggleControlLegend);
+        key(0x77);
+        assert_eq!(take(Action::ToggleControlLegend), 1);
+        assert!(crate::config_overlay::control_legend());
+        key(0x77);
+        assert!(!crate::config_overlay::control_legend());
     }
 
     #[test]
