@@ -155,7 +155,9 @@ impl VulkanBackend {
                     retired: vec![],
                     arena: arena::Arena::with_memory_priority(memory_priority),
                     arena_of: HashMap::new(),
-                    img_pool: Default::default(),
+                    img_pool: imgpool::ImgPool::with_max_bytes(imgpool::ImgPool::max_bytes_for_vram(
+                        arena::detected_vram_bytes(),
+                    )),
                     views: HashMap::new(),
                     views_of: HashMap::new(),
                     attach_cache: HashMap::new(),

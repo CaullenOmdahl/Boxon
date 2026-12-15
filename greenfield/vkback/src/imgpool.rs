@@ -271,16 +271,45 @@ pub(crate) struct ImgPool {
     misses: u64,
     evicted: u64,
     expired: u64,
+    max_bytes: u64,
     precreator: Option<ImgPrecreator>,
 }
 
 impl ImgPool {
     /// Maximum number of parked images retained across all keys.
     pub(crate) const MAX_IMAGES: usize = 2048;
-    /// Maximum total parked memory (`192 MiB`) across VRAM and GTT entries.
+    /// Maximum total parked memory (`192 MiB`) across VRAM and GTT entries on `> 8.2 GiB` GPUs.
     pub(crate) const MAX_BYTES: u64 = 192 << 20;
     /// Maximum idle duration before a parked entry is eligible for expiration.
     pub(crate) const TTL: Duration = Duration::from_secs(5);
+
+    /// Scales the parked-image byte cap from usable device-local VRAM (`#503` Phase 2):
+    /// `64 MiB` on `<= 6.2 GiB`, `96 MiB` on `<= 8.2 GiB`, and `192 MiB` otherwise (or `0`).
+    ///
+    /// INVARIANT (#503): `16 GiB` cards retain the exact `192 MiB` cap while `6–8 GiB` cards
+    /// avoid parking up to `192 MiB` of retired images in VRAM under pressure.
+    #[inline]
+    pub(crate) fn max_bytes_for_vram(vram_bytes: u64) -> u64 {
+        if vram_bytes == 0 {
+            Self::MAX_BYTES
+        } else if vram_bytes <= crate::arena::LOW_USABLE_VRAM_BYTES {
+            64 << 20
+        } else if vram_bytes <= (8_400 << 20) {
+            96 << 20
+        } else {
+            Self::MAX_BYTES
+        }
+    }
+
+    /// Creates an empty pool with an explicit parked-byte cap (`0` uses [`Self::MAX_BYTES`]).
+    pub(crate) fn with_max_bytes(max_bytes: u64) -> Self {
+        Self { max_bytes, ..Self::default() }
+    }
+
+    #[inline]
+    pub(crate) fn max_bytes(&self) -> u64 {
+        if self.max_bytes == 0 { Self::MAX_BYTES } else { self.max_bytes }
+    }
 
     /// Starts the background `"vkback-imgmake"` worker thread that pre-creates unbound
     /// `(vk::Image, vk::MemoryRequirements)` handles off `vkback-live` (#195).
@@ -527,10 +556,11 @@ impl ImgPool {
         is_vram: bool,
         now: Instant,
     ) -> Vec<(vk::Image, crate::arena::Piece)> {
-        // INVARIANT (#195): Only park images whose retire_serial <= done and backing block
-        // ready <= done (O5); oversized entries (> MAX_BYTES) bypass the pool.
+        // INVARIANT (#195, #503): Only park images whose retire_serial <= done and backing block
+        // ready <= done (O5); oversized entries (> max_bytes) bypass the pool.
+        let cap = self.max_bytes();
         let size = piece.2;
-        if size > Self::MAX_BYTES {
+        if size > cap {
             return vec![(image, piece)];
         }
 
@@ -565,7 +595,7 @@ impl ImgPool {
         self.lru.push_back(id);
 
         let mut evicted = Vec::new();
-        while self.count > Self::MAX_IMAGES || self.total_bytes() > Self::MAX_BYTES {
+        while self.count > Self::MAX_IMAGES || self.total_bytes() > cap {
             let Some(oldest_id) = self.lru.pop_front() else {
                 break;
             };
@@ -938,5 +968,29 @@ mod tests {
             st.finish_one(uk, Some((vk::Image::from_raw(99), req))),
             Some(vk::Image::from_raw(99))
         );
+    }
+
+    #[test]
+    fn img_pool_scales_max_bytes_for_low_vram_503() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(ImgPool::max_bytes_for_vram(0), 192 * MIB);
+        assert_eq!(ImgPool::max_bytes_for_vram(4_096 * MIB), 64 * MIB);
+        assert_eq!(ImgPool::max_bytes_for_vram(6_144 * MIB), 64 * MIB);
+        assert_eq!(ImgPool::max_bytes_for_vram(8_192 * MIB), 96 * MIB);
+        assert_eq!(ImgPool::max_bytes_for_vram(14_400 * MIB), 192 * MIB);
+
+        let mut pool = ImgPool::with_max_bytes(ImgPool::max_bytes_for_vram(6_144 * MIB));
+        let now = Instant::now();
+        let key = test_key([1024, 1024, 1], 0);
+        // Oversized (> 64 MiB) bypasses pool.
+        let bypass = pool.park(key, vk::Image::from_raw(1), (0, 0, 65 * MIB), true, now);
+        assert_eq!(bypass.len(), 1);
+        assert_eq!(pool.total_bytes(), 0);
+        // Two 40 MiB entries evict the oldest to stay <= 64 MiB.
+        assert!(pool.park(key, vk::Image::from_raw(2), (0, 0, 40 * MIB), true, now).is_empty());
+        let ev = pool.park(key, vk::Image::from_raw(3), (0, 40 * MIB, 40 * MIB), true, now);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].0, vk::Image::from_raw(2));
+        assert_eq!(pool.total_bytes(), 40 * MIB);
     }
 }
