@@ -322,13 +322,13 @@ pub(crate) fn is_portwatch_launch_mode(launch_mode: &str) -> bool {
     )
 }
 
-/// Returns `true` when the active config locks the Dynamic Profile governor off (`#211`, `#433`,
-/// Rule 8).
+/// Returns `true` when the active effective config locks the Dynamic Profile governor off (`#211`,
+/// `#433`, `#443`, Rule 8).
 ///
-/// INVARIANT (#433): locked vs Custom profile state is determined strictly by
-/// `cfg.locked_profile().is_some()`, never by `cfg.console_profile == "series-s" | "series-x"`.
-fn governor_locked_by_profile(cfg: &GlobalConfig) -> bool {
-    is_portwatch_launch_mode(&cfg.launch_mode) || cfg.locked_profile().is_some()
+/// INVARIANT (#433, #443): locked vs Custom profile state is evaluated on `EffectiveConfig` (so
+/// per-title overrides and PortWatch launch modes are honored), never by raw `console_profile`.
+fn governor_locked_by_profile(eff: &crate::config::EffectiveConfig) -> bool {
+    is_portwatch_launch_mode(&eff.launch_mode) || eff.locked_profile().is_some()
 }
 
 fn build_overlay_items(
@@ -336,6 +336,7 @@ fn build_overlay_items(
     hdr_active: bool,
 ) -> (Vec<SettingItem>, Vec<PortablePreset>, u32) {
     let cfg = core.config();
+    let eff = core.effective_config_for_selected(&cfg);
     let preset_list = load_presets_for_overlay(core);
     let matched = presets::find_matching_preset_id(&preset_list, &cfg);
     let preset_idx = matched
@@ -345,7 +346,7 @@ fn build_overlay_items(
     let preset_names: Vec<&str> = preset_list.iter().map(|p| p.name.as_str()).collect();
     let vib_on = cfg.ui_haptics && cfg.rumble_gain_db > -29.0;
 
-    let gov_locked = governor_locked_by_profile(&cfg);
+    let gov_locked = governor_locked_by_profile(&eff);
     let mut governor_item = selector(
         "overlay.dynamic-governor",
         "Dynamic governor",
@@ -362,7 +363,7 @@ fn build_overlay_items(
         // PortWatch profiles so console/benchmark sessions stay deterministic.
         governor_item.disabled = true;
         governor_item.disabled_reason = SharedString::from(
-            if is_portwatch_launch_mode(&cfg.launch_mode) {
+            if is_portwatch_launch_mode(&eff.launch_mode) {
                 "Locked off in PortWatch"
             } else {
                 "Custom profile only"
@@ -609,9 +610,10 @@ fn step_overlay_setting(
             apply_fps_index(&mut cfg, next);
         }
         "overlay.dynamic-governor" => {
-            // INVARIANT (#211, Rule 8 & Rule 10): Reject live steps on locked Series S/X and
-            // PortWatch profiles; Custom mode writes `overlay.conf` and bumps `config_epoch`.
-            if governor_locked_by_profile(&cfg) {
+            // INVARIANT (#211, #443, Rule 8 & Rule 10): Reject live steps on locked Series S/X and
+            // PortWatch effective profiles; Custom mode writes `overlay.conf` and bumps `config_epoch`.
+            let eff = core.effective_config_for_selected(&cfg);
+            if governor_locked_by_profile(&eff) {
                 return;
             }
             let cur = dynamic_governor_index(&cfg.dynamic_profile);
@@ -633,7 +635,7 @@ fn step_overlay_setting(
         }
         _ => return,
     }
-    if let Err(e) = core.save_and_sync_overlay(cfg) {
+    if let Err(e) = core.save_and_sync_overlay_for_active_session(cfg) {
         let msg = format!("Could not save setting: {e}");
         set_overlay_status(ui, status_until, StatusTone::Fault, &msg);
         on_event(SessionEvent::Notice {
@@ -2091,6 +2093,60 @@ mod tests {
         assert!(ov_text.contains("profile_mode = custom\n"));
         assert!(ov_text.contains("dynamic_profile = on\n"));
         assert!(ov_text.contains("dynamic_target_fps = 30\n"));
+    }
+
+    #[test]
+    fn quick_menu_step_preserves_portwatch_overlay_locks_443() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let mut cfg = core.config();
+        cfg.launch_mode = "portwatch_rt_on".to_owned();
+        cfg.hdr_mode = "hdr10".to_owned();
+        cfg.dynamic_profile = "60".to_owned();
+        cfg.fps_limit = 60;
+        cfg.fps_title_native = false;
+        core.save_and_sync_overlay_for_active_session(cfg).unwrap();
+
+        let ui = OverlayWindow::new().expect("OverlayWindow");
+        let shm_path = dir.path().join("overlay_pw.shm");
+        let shm = OverlayShm::create(&shm_path).expect("create shm");
+        let status_until = Cell::new(None);
+        let sink: Arc<dyn Fn(SessionEvent) + Send + Sync> = Arc::new(|_| {});
+
+        // Dynamic governor must be locked in PortWatch.
+        let (items, _, _) = build_overlay_items(&core, false);
+        let gov = items
+            .iter()
+            .find(|i| i.id.as_str() == "overlay.dynamic-governor")
+            .unwrap();
+        assert!(gov.disabled, "PortWatch must disable Quick Menu governor (#443)");
+
+        // Stepping another setting (e.g. vibration) must not clobber PortWatch's overlay.conf
+        // locks (hdr_mode = sdr, dynamic_profile = off, fps_limit = 0).
+        step_overlay_setting(
+            &ui,
+            &core,
+            "Title",
+            &shm,
+            &sink,
+            &status_until,
+            "overlay.vibration",
+            1,
+        );
+        let ov_text = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(
+            ov_text.contains("hdr_mode = sdr\n"),
+            "PortWatch overlay.conf must keep hdr_mode = sdr after Quick Menu step (#443):\n{ov_text}"
+        );
+        assert!(
+            ov_text.contains("dynamic_profile = off\n"),
+            "PortWatch overlay.conf must keep dynamic_profile = off after Quick Menu step (#443):\n{ov_text}"
+        );
+        assert!(
+            ov_text.contains("fps_limit = uncapped\n"),
+            "PortWatch overlay.conf must keep fps_limit = uncapped after Quick Menu step (#443):\n{ov_text}"
+        );
     }
 
     #[test]

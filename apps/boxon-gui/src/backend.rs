@@ -297,6 +297,36 @@ impl AppCore {
             .clone()
     }
 
+    /// Resolves the active session's [`EffectiveConfig`] by applying the selected title's
+    /// [`TitleOverrideConfig`] (if any) on top of `cfg`.
+    pub fn effective_config_for_selected(&self, cfg: &GlobalConfig) -> EffectiveConfig {
+        let ov = self.selected_title().and_then(|t| {
+            load_title_override(&self.config_dir.join("titles"), &t.title_id).ok()
+        });
+        EffectiveConfig::resolve(cfg, ov.as_ref())
+    }
+
+    /// Normalizes, writes `boxon-gui.toml`, and syncs `overlay.conf` using
+    /// [`effective_overlay_config`] for the active/selected title so per-title overrides and
+    /// PortWatch locks are never clobbered mid-session by Quick Menu edits (`#443`, Rule 10).
+    pub fn save_and_sync_overlay_for_active_session(
+        &self,
+        mut cfg: GlobalConfig,
+    ) -> Result<GlobalConfig, String> {
+        cfg.migrate();
+        let config_path = self.config_dir.join("boxon-gui.toml");
+        save_global_config(&config_path, &cfg).map_err(|e| e.to_string())?;
+        let eff = self.effective_config_for_selected(&cfg);
+        let overlay_cfg = effective_overlay_config(&cfg, &eff);
+        // INVARIANT (#380, #443): surface overlay.conf write errors and preserve active
+        // PortWatch / per-title overrides when writing `overlay.conf` from Quick Menu.
+        write_overlay_conf(&self.config_dir, &overlay_cfg)
+            .map_err(|e| format!("Could not write overlay.conf: {e}"))?;
+        *self.global_cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
+        self.invalidate_shader_ready_cache();
+        Ok(cfg)
+    }
+
     /// Normalizes, writes `boxon-gui.toml` and `overlay.conf`, and stores `cfg`.
     pub fn save_and_sync_overlay(&self, mut cfg: GlobalConfig) -> Result<GlobalConfig, String> {
         cfg.migrate();
@@ -417,8 +447,18 @@ impl AppCore {
     }
 
     pub fn snapshot_for_telemetry(&self) -> CaptureSnapshot {
+        let cfg = self.config();
+        let detected_pads = crate::controllers::controllers_detect(
+            String::new(),
+            Some(cfg.controller.input_backend.as_str().to_owned()),
+        )
+        .devices
+        .into_iter()
+        .map(|d| d.name)
+        .filter(|n| !n.trim().is_empty())
+        .collect();
         CaptureSnapshot {
-            cfg: self.config(),
+            cfg,
             hw: self
                 .hardware
                 .lock()
@@ -439,7 +479,10 @@ impl AppCore {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
-            connected_controllers: Vec::new(),
+            // INVARIANT (#443): Populate detected controller labels as a baseline fallback so
+            // Quick Menu reports (which do not go through `UiController`'s gamepad poll) still
+            // include connected hardware when available.
+            connected_controllers: detected_pads,
         }
     }
 

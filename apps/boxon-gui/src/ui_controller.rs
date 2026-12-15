@@ -239,15 +239,22 @@ struct PreflightBannerData {
 ///
 /// Priority order:
 /// 1. Unsupported GPU / missing Vulkan 1.3 driver (`id == "graphics"` and `!ok`).
-/// 2. Missing Linux X11/XWayland display (`id == "x11_display"` and `!ok`).
+/// 2. Missing Linux X11/XWayland display (`id == "x11_display"` and `!ok`, skipped when Gamescope
+///    is enabled since `runner::plan_needs_host_x11` allows Wayland/Gamescope without `DISPLAY`).
 /// 3. Low Linux `vm.max_map_count` (`id == "vm_max_map_count"` and `!ok`) with a one-click
 ///    copyable `sysctl` fix command.
+///
+/// INVARIANT (#443): Dismissed warning IDs are tracked in a set so dismissing a higher-priority
+/// banner still surfaces remaining lower-priority warnings instead of hiding them silently.
 fn select_preflight_banner(
     hw: &gpu::HardwareReport,
-    dismissed_id: Option<&str>,
+    use_gamescope: bool,
+    dismissed_ids: &std::collections::HashSet<String>,
 ) -> Option<PreflightBannerData> {
-    let candidate = if let Some(c) = hw.checks.iter().find(|c| c.id == "graphics" && !c.ok) {
-        PreflightBannerData {
+    if !dismissed_ids.contains("graphics")
+        && let Some(c) = hw.checks.iter().find(|c| c.id == "graphics" && !c.ok)
+    {
+        return Some(PreflightBannerData {
             id: c.id.clone(),
             tone: StatusTone::Fault,
             tag: "GPU / DRIVER",
@@ -255,9 +262,13 @@ fn select_preflight_banner(
             detail: c.why.clone(),
             copy_label: None,
             copy_cmd: None,
-        }
-    } else if let Some(c) = hw.checks.iter().find(|c| c.id == "x11_display" && !c.ok) {
-        PreflightBannerData {
+        });
+    }
+    if !use_gamescope
+        && !dismissed_ids.contains("x11_display")
+        && let Some(c) = hw.checks.iter().find(|c| c.id == "x11_display" && !c.ok)
+    {
+        return Some(PreflightBannerData {
             id: c.id.clone(),
             tone: StatusTone::Fault,
             tag: "XWAYLAND",
@@ -265,10 +276,12 @@ fn select_preflight_banner(
             detail: c.why.clone(),
             copy_label: None,
             copy_cmd: None,
-        }
-    } else {
-        let c = hw.checks.iter().find(|c| c.id == "vm_max_map_count" && !c.ok)?;
-        PreflightBannerData {
+        });
+    }
+    if !dismissed_ids.contains("vm_max_map_count")
+        && let Some(c) = hw.checks.iter().find(|c| c.id == "vm_max_map_count" && !c.ok)
+    {
+        return Some(PreflightBannerData {
             id: c.id.clone(),
             tone: StatusTone::Info,
             tag: "MEMORY MAP",
@@ -276,12 +289,9 @@ fn select_preflight_banner(
             detail: c.why.clone(),
             copy_label: Some("Copy fix command"),
             copy_cmd: Some(gpu::VM_MAX_MAP_COUNT_FIX_CMD),
-        }
-    };
-    if dismissed_id == Some(candidate.id.as_str()) {
-        return None;
+        });
     }
-    Some(candidate)
+    None
 }
 
 type CoverCache = std::collections::HashMap<PathBuf, (Option<SystemTime>, Option<slint::Image>)>;
@@ -309,7 +319,7 @@ struct ControllerState {
     hw_refresh_gen: u64,
     report_sending: bool,
     picker_busy: bool,
-    preflight_dismissed_id: Option<String>,
+    preflight_dismissed_ids: std::collections::HashSet<String>,
     // INVARIANT (#384): Keep a single `arboard::Clipboard` alive for the controller's lifetime so
     // X11/Wayland clipboard selection ownership persists after copying without a clipboard manager.
     clipboard: Option<arboard::Clipboard>,
@@ -415,7 +425,7 @@ impl GuiController {
             hw_refresh_gen: 0,
             report_sending: false,
             picker_busy: false,
-            preflight_dismissed_id: None,
+            preflight_dismissed_ids: std::collections::HashSet::new(),
             clipboard: None,
             cover_cache: RefCell::new(std::collections::HashMap::new()),
             #[cfg(test)]
@@ -1079,6 +1089,8 @@ impl ControllerState {
                 self.report_sending = false;
                 match result {
                     Ok(report_id) => {
+                        app.global::<AppState>()
+                            .set_report_text(SharedString::default());
                         self.clear_report_attach_state(app);
                         self.close_sheet(app);
                         let suffix = if attach_requested && !screenshot_attached {
@@ -1387,6 +1399,38 @@ impl ControllerState {
         decoded
     }
 
+    /// Loads artwork for `title`, trying `cover_image` first and falling back to `splash_image`
+    /// if `cover_image` is missing, corrupt, or exceeds size/dimension caps (`#443`).
+    fn load_title_artwork_cached(&self, title: &crate::library::TitleEntry) -> Option<slint::Image> {
+        title
+            .cover_image
+            .as_deref()
+            .and_then(|p| self.load_cover_image_cached(p))
+            .or_else(|| {
+                title
+                    .splash_image
+                    .as_deref()
+                    .and_then(|p| self.load_cover_image_cached(p))
+            })
+    }
+
+    /// Retains only artwork paths still referenced by `entries` so rescans never leak decoded
+    /// images from removed titles or previous library folders (`#443`).
+    fn prune_cover_cache(&self, entries: &[crate::library::TitleEntry]) {
+        let mut live = std::collections::HashSet::<&std::path::Path>::new();
+        for e in entries {
+            if let Some(ref p) = e.cover_image {
+                live.insert(p.as_path());
+            }
+            if let Some(ref p) = e.splash_image {
+                live.insert(p.as_path());
+            }
+        }
+        self.cover_cache
+            .borrow_mut()
+            .retain(|path, _| live.contains(path.as_path()));
+    }
+
     fn sync_library(&self, app: &BoxonApp) {
         #[cfg(test)]
         self.library_sync_count
@@ -1476,10 +1520,11 @@ impl ControllerState {
             .unwrap_or_default();
         s.set_hero_fps_band(SharedString::from(fps_band));
 
+        self.prune_cover_cache(&report.entries);
+
         let hero_art = selected
             .as_ref()
-            .and_then(|t| t.cover_image.as_deref().or(t.splash_image.as_deref()))
-            .and_then(|p| self.load_cover_image_cached(p));
+            .and_then(|t| self.load_title_artwork_cached(t));
         if let Some(img) = hero_art {
             s.set_hero_cover(img);
             s.set_hero_has_cover(true);
@@ -1501,11 +1546,7 @@ impl ControllerState {
                 } else {
                     "Shaders not prepared"
                 };
-                let cover_opt = e
-                    .cover_image
-                    .as_deref()
-                    .or(e.splash_image.as_deref())
-                    .and_then(|p| self.load_cover_image_cached(p));
+                let cover_opt = self.load_title_artwork_cached(e);
                 let has_cover = cover_opt.is_some();
                 LibraryTitle {
                     id: SharedString::from(e.title_id.as_str()),
@@ -1527,8 +1568,11 @@ impl ControllerState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let use_gamescope = self.core.config().use_gamescope;
         let s = app.global::<AppState>();
-        if let Some(banner) = select_preflight_banner(&hw, self.preflight_dismissed_id.as_deref()) {
+        if let Some(banner) =
+            select_preflight_banner(&hw, use_gamescope, &self.preflight_dismissed_ids)
+        {
             s.set_preflight_visible(true);
             s.set_preflight_tone(banner.tone);
             s.set_preflight_tag(SharedString::from(banner.tag));
@@ -2736,12 +2780,22 @@ impl ControllerState {
 
     fn snapshot_for_telemetry(&self) -> telemetry::CaptureSnapshot {
         let mut snap = self.core.snapshot_for_telemetry();
-        snap.connected_controllers = self
+        let live_pads: Vec<String> = self
             .gamepad
             .connected_pads()
             .iter()
             .map(ConnectedPad::display_label)
             .collect();
+        if !live_pads.is_empty() {
+            snap.connected_controllers = live_pads;
+        } else if !self.sysfs_devices.is_empty() {
+            snap.connected_controllers = self
+                .sysfs_devices
+                .iter()
+                .map(|d| d.name.clone())
+                .filter(|n| !n.trim().is_empty())
+                .collect();
+        }
         snap
     }
 
@@ -3732,7 +3786,8 @@ impl ControllerState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let active = select_preflight_banner(&hw, self.preflight_dismissed_id.as_deref());
+        let use_gamescope = self.core.config().use_gamescope;
+        let active = select_preflight_banner(&hw, use_gamescope, &self.preflight_dismissed_ids);
         match action {
             "copy-fix" => {
                 if let Some(cmd) = active.and_then(|b| b.copy_cmd) {
@@ -3745,7 +3800,7 @@ impl ControllerState {
             }
             "dismiss" => {
                 if let Some(banner) = active {
-                    self.preflight_dismissed_id = Some(banner.id);
+                    self.preflight_dismissed_ids.insert(banner.id);
                 }
                 self.sync_preflight_banner(app);
                 self.binding.invalidate();
@@ -6266,6 +6321,96 @@ mod tests {
         assert!(
             s.get_toast_message().as_str().contains("Restart queued"),
             "activating updates.check-now with staged update must invoke restart (#433)"
+        );
+    }
+
+    #[test]
+    fn preflight_banner_surfaces_secondary_warning_and_respects_gamescope_443() {
+        let hw = gpu::HardwareReport {
+            gpus: Vec::new(),
+            selected_gpu: None,
+            checks: vec![
+                gpu::SetupHealthCheck {
+                    id: "x11_display".to_owned(),
+                    label: "X11 display".to_owned(),
+                    ok: false,
+                    why: "DISPLAY unset".to_owned(),
+                    steps: Vec::new(),
+                },
+                gpu::SetupHealthCheck {
+                    id: "vm_max_map_count".to_owned(),
+                    label: "vm.max_map_count".to_owned(),
+                    ok: false,
+                    why: "Too low".to_owned(),
+                    steps: Vec::new(),
+                },
+            ],
+            hdr10: None,
+        };
+        let mut dismissed = std::collections::HashSet::new();
+        let first = select_preflight_banner(&hw, false, &dismissed).expect("x11 first");
+        assert_eq!(first.id, "x11_display");
+        dismissed.insert(first.id);
+        let second = select_preflight_banner(&hw, false, &dismissed)
+            .expect("dismissing x11 must surface vm_max_map_count (#443)");
+        assert_eq!(second.id, "vm_max_map_count");
+
+        // With Gamescope enabled, x11_display is skipped so vm_max_map_count surfaces directly.
+        let empty = std::collections::HashSet::new();
+        let gs = select_preflight_banner(&hw, true, &empty).expect("gamescope skips x11");
+        assert_eq!(gs.id, "vm_max_map_count");
+    }
+
+    #[test]
+    fn corrupt_cover_falls_back_to_splash_and_prunes_stale_cache_443() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt = dir.path().join("corrupt.png");
+        let splash = dir.path().join("splash.png");
+        std::fs::write(&corrupt, b"not a valid png").unwrap();
+        // Minimal valid 1x1 RGBA PNG.
+        let png_1x1: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99,
+            0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(&splash, png_1x1).unwrap();
+
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        *core.report.lock().unwrap_or_else(|e| e.into_inner()) = crate::library::DiscoveryReport {
+            entries: vec![crate::library::TitleEntry {
+                title_id: "00000001".to_owned(),
+                display_name: "Test".to_owned(),
+                version: "1.0".to_owned(),
+                root_dir: dir.path().to_path_buf(),
+                manifest_path: dir.path().join("MicrosoftGame.config"),
+                executable: None,
+                splash_image: Some(splash.clone()),
+                cover_image: Some(corrupt.clone()),
+                warnings: Vec::new(),
+            }],
+            skipped: Vec::new(),
+        };
+        let app = BoxonApp::new().expect("BoxonApp");
+        let ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+        let s = app.global::<AppState>();
+        assert!(
+            s.get_hero_has_cover(),
+            "corrupt cover_image must fall back to valid splash_image (#443)"
+        );
+
+        // Clearing library entries and re-syncing must prune stale cover_cache entries.
+        *core.report.lock().unwrap_or_else(|e| e.into_inner()) = crate::library::DiscoveryReport {
+            entries: Vec::new(),
+            skipped: Vec::new(),
+        };
+        ctrl.inner.borrow().sync_library(&app);
+        assert!(
+            ctrl.inner.borrow().cover_cache.borrow().is_empty(),
+            "cover_cache must prune stale entries after library rescan (#443)"
         );
     }
 }
