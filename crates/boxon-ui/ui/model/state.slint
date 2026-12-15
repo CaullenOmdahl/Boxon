@@ -81,6 +81,10 @@ export global AppState {
     in-out property <bool> splash-visible: false;
     in property <[ActionHint]> hints;
 
+    // Interactive keyboard / mouse button capture overlay (#515 Phase 4).
+    in-out property <bool> capture-bind-active: false;
+    in property <string> capture-bind-label;
+
     // One activation / step / hold contract for pointer, keyboard and gamepad alike.
     callback activate(string);
     callback step(string, int);
@@ -89,6 +93,8 @@ export global AppState {
     callback route-changed(UiRoute);
     callback sheet-changed(SheetKind);
     callback toast-undo();
+    // Interactive key / mouse-button capture result (`Mouse1..5`, `WheelUp`, `WheelDown`, or Slint key text).
+    callback bind-captured(string);
     // Raw key forwarding: (key text, shift held) -> accepted. Mapped by `nav_input_from_key`.
     callback key-pressed(string, bool) -> bool;
     callback key-released(string);

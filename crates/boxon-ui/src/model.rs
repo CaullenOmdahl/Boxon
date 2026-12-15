@@ -649,7 +649,7 @@ fn developer_items() -> Vec<SettingItem> {
     ]
 }
 
-/// The five Quick Menu rows: Preset, Frame rate limit, Dynamic governor, Menu brightness, Controller vibration.
+/// Quick Menu rows: graphics/display, controller vibration, and live KB+M controls (#515).
 #[must_use]
 pub fn overlay_items() -> Vec<SettingItem> {
     vec![
@@ -696,6 +696,47 @@ pub fn overlay_items() -> Vec<SettingItem> {
             "Controller vibration",
             "Rumble in game.",
             true,
+        ),
+        toggle(
+            "overlay.mouse-camera",
+            "Mouse camera look",
+            "Capture mouse to steer the camera.",
+            true,
+        ),
+        selector(
+            "overlay.mouse-sens",
+            "Mouse sensitivity",
+            "Adjusts camera look speed live.",
+            &[
+                "0.25x", "0.50x", "0.75x", "1.00x", "1.25x", "1.50x", "2.00x", "2.50x", "3.00x",
+            ],
+            3,
+        ),
+        selector(
+            "overlay.mouse-ads-scale",
+            "Mouse ADS scale",
+            "Aim-down-sights sensitivity multiplier.",
+            &["0.25x", "0.40x", "0.50x", "0.65x", "0.80x", "1.00x", "1.25x"],
+            3,
+        ),
+        toggle(
+            "overlay.mouse-invert-y",
+            "Invert mouse Y",
+            "Flips vertical mouse camera look live.",
+            false,
+        ),
+        selector(
+            "overlay.sprint-mode",
+            "Sprint mode",
+            "Hold or toggle Left Stick Click (Shift) for sprint.",
+            &["Hold", "Toggle"],
+            0,
+        ),
+        toggle(
+            "overlay.control-legend",
+            "Control legend (F8)",
+            "Compact bottom-left KB+M binding reference.",
+            false,
         ),
     ]
 }

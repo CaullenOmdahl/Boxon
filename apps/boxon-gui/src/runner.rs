@@ -1855,6 +1855,39 @@ impl LaunchPlan {
             "BOXON_KEY_BINDINGS".to_owned(),
             cfg.key_bindings_env.clone(),
         ));
+        // INVARIANT (#515): always export explicit KB+M mouse camera & control-legend variables
+        // alongside `overlay.conf` so launcher and CLI runs share identical defaults (Rule 10).
+        let ms = cfg.mouse_stick.sanitized();
+        env.push((
+            "BOXON_MOUSE_CAMERA".to_owned(),
+            if ms.enabled { "1" } else { "0" }.to_owned(),
+        ));
+        env.push(("BOXON_MOUSE_SENS".to_owned(), format!("{:.2}", ms.sensitivity)));
+        env.push((
+            "BOXON_MOUSE_ADS_SCALE".to_owned(),
+            format!("{:.2}", ms.ads_sensitivity_scale),
+        ));
+        env.push((
+            "BOXON_MOUSE_DEADZONE".to_owned(),
+            format!("{:.2}", ms.deadzone_comp),
+        ));
+        env.push(("BOXON_MOUSE_CURVE".to_owned(), format!("{:.2}", ms.exponent)));
+        env.push((
+            "BOXON_MOUSE_SMOOTHING_MS".to_owned(),
+            format!("{:.1}", ms.smoothing_ms),
+        ));
+        env.push((
+            "BOXON_MOUSE_INVERT_Y".to_owned(),
+            if ms.invert_y { "1" } else { "0" }.to_owned(),
+        ));
+        env.push((
+            "BOXON_SPRINT_MODE".to_owned(),
+            if ms.sprint_toggle { "toggle" } else { "hold" }.to_owned(),
+        ));
+        env.push((
+            "BOXON_CONTROL_LEGEND".to_owned(),
+            if cfg.control_legend { "1" } else { "0" }.to_owned(),
+        ));
         // INVARIANT (#284): always push every controller variable (`ControllerSettings::to_env`,
         // empty / identity values for the defaults), the rumble gain and the prompt-style file, so
         // a stale shell value never changes a launcher run and a CLI run without them maps pads

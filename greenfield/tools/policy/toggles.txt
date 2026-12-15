@@ -164,4 +164,5 @@ VKB_UNIX_LIB                             path   override path to Wine libvkback_
 BOXON_VKBACK_UNIX_DISABLE                option 1 = disable Wine libvkback_unix.so and route in-process via vkback-bridge (auto on native Windows)
 BOXON_VIEW_THREADS                     gpu
 BOXON_VKBACK_FENCE_LOG                 gpu
+BOXON_CONTROL_LEGEND                   option
 BOXON_WRITE_SITES                      gpu

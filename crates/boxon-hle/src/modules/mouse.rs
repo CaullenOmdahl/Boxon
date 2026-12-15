@@ -21,9 +21,9 @@
 //!   safe and idempotent to call from any exit path (`F10`, `F6`, `Alt+Tab` /
 //!   `WM_KILLFOCUS`, `SC_CLOSE`, `end_title`, and crash/panic handlers).
 
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Instant;
+use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Instant, SystemTime};
 
 #[cfg(any(windows, test))]
 use boxon_core::mouse_stick::{BTN_MOUSE1, BTN_MOUSE2};
@@ -70,6 +70,8 @@ static CURSOR_CAPTURED: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static MANUAL_UNLOCK: AtomicBool = AtomicBool::new(false);
 static SENSITIVITY_MILLI: AtomicU32 = AtomicU32::new(0);
+static LAST_OVERLAY_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_OVERLAY_STAMP: Mutex<Option<(SystemTime, u64)>> = Mutex::new(None);
 
 #[inline]
 fn now_ms() -> u64 {
@@ -95,7 +97,69 @@ pub fn step_live_sensitivity(increase: bool) -> f32 {
     let next = MouseStickConfig::step_sensitivity(cur, increase);
     let milli = (next * 1000.0).round().max(1.0) as u32;
     SENSITIVITY_MILLI.store(milli, Ordering::Release);
+    let mut cfg = boxon_core::live_config::mouse_stick_config();
+    cfg.sensitivity = next;
+    boxon_core::live_config::apply_mouse_stick(cfg);
     next
+}
+
+/// Polls `~/.config/boxon/overlay.conf` at most once every 250 ms and applies any live
+/// Quick Menu KB+M changes (`mouse_camera`, `mouse_sensitivity`, `mouse_ads_scale`,
+/// `mouse_deadzone`, `mouse_curve`, `mouse_smoothing_ms`, `mouse_invert_y`, `sprint_mode`)
+/// without requiring a restart (`#515`).
+///
+/// Returns `true` when `boxon_core::live_config::mouse_stick_config()` changed.
+pub fn poll_live_overlay_config() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let now = now_ms();
+    let prev = LAST_OVERLAY_CHECK_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 250 {
+        return false;
+    }
+    if LAST_OVERLAY_CHECK_MS
+        .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    let Some(path) = boxon_core::live_config::overlay_conf_path() else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    let stamp = (mtime, meta.len());
+    {
+        let mut guard = LAST_OVERLAY_STAMP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *guard == Some(stamp) {
+            return false;
+        }
+        *guard = Some(stamp);
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let current = boxon_core::live_config::mouse_stick_config();
+    let updated = boxon_core::live_config::parse_mouse_overlay_conf(&text, current);
+    if updated == current {
+        return false;
+    }
+    // INVARIANT (#515): Keep `SENSITIVITY_MILLI` and `live_config` synchronized when Quick Menu
+    // updates `overlay.conf`, and immediately release the cursor if `mouse_camera` turns off.
+    let milli = (updated.sensitivity * 1000.0).round().max(1.0) as u32;
+    SENSITIVITY_MILLI.store(milli, Ordering::Release);
+    if !updated.enabled {
+        release_cursor();
+    }
+    boxon_core::live_config::apply_mouse_stick(updated);
+    true
 }
 
 /// Returns whether the cursor is currently captured for mouse camera look.
@@ -154,7 +218,7 @@ fn capture_cursor(hwnd: HWND) {
     if hwnd.is_null() || boxon_core::live_config::is_overlay_open() {
         return;
     }
-    if !MouseStickConfig::from_env().enabled {
+    if !boxon_core::live_config::mouse_stick_config().enabled {
         return;
     }
     let mut rect = RECT::default();

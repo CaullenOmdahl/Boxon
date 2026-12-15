@@ -200,6 +200,143 @@ pub fn frame_interval_override() -> Option<(u64, u64)> {
     Some((ns, FRAME_INTERVAL_EPOCH.load(Ordering::Acquire)))
 }
 
+/// Live mouse-camera / sprint settings shared between `overlay.conf` reloads, Quick Menu,
+/// and `boxon-hle::modules::{mouse,gameinput}` (`#515`).
+static MOUSE_INIT: AtomicBool = AtomicBool::new(false);
+static MOUSE_ENABLED: AtomicBool = AtomicBool::new(true);
+static MOUSE_SENS_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static MOUSE_ADS_BITS: AtomicU32 = AtomicU32::new(0.65f32.to_bits());
+static MOUSE_DEADZONE_BITS: AtomicU32 = AtomicU32::new(0.18f32.to_bits());
+static MOUSE_CURVE_BITS: AtomicU32 = AtomicU32::new(0.85f32.to_bits());
+static MOUSE_SMOOTH_BITS: AtomicU32 = AtomicU32::new(12.0f32.to_bits());
+static MOUSE_INVERT_Y: AtomicBool = AtomicBool::new(false);
+static MOUSE_SPRINT_TOGGLE: AtomicBool = AtomicBool::new(false);
+static MOUSE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Initializes the live [`crate::mouse_stick::MouseStickConfig`] atomics once at startup.
+pub fn init_mouse_stick(cfg: crate::mouse_stick::MouseStickConfig) {
+    if !MOUSE_INIT.swap(true, Ordering::AcqRel) {
+        store_mouse_stick(cfg);
+    }
+}
+
+/// Applies an updated [`crate::mouse_stick::MouseStickConfig`] live (e.g. after Quick Menu
+/// writes `overlay.conf` or `[` / `]` hotkeys step sensitivity) and bumps [`mouse_stick_epoch`].
+pub fn apply_mouse_stick(cfg: crate::mouse_stick::MouseStickConfig) {
+    MOUSE_INIT.store(true, Ordering::Release);
+    store_mouse_stick(cfg);
+    MOUSE_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+fn store_mouse_stick(cfg: crate::mouse_stick::MouseStickConfig) {
+    let c = cfg.sanitized();
+    MOUSE_ENABLED.store(c.enabled, Ordering::Relaxed);
+    MOUSE_SENS_BITS.store(c.sensitivity.to_bits(), Ordering::Relaxed);
+    MOUSE_ADS_BITS.store(c.ads_sensitivity_scale.to_bits(), Ordering::Relaxed);
+    MOUSE_DEADZONE_BITS.store(c.deadzone_comp.to_bits(), Ordering::Relaxed);
+    MOUSE_CURVE_BITS.store(c.exponent.to_bits(), Ordering::Relaxed);
+    MOUSE_SMOOTH_BITS.store(c.smoothing_ms.to_bits(), Ordering::Relaxed);
+    MOUSE_INVERT_Y.store(c.invert_y, Ordering::Relaxed);
+    MOUSE_SPRINT_TOGGLE.store(c.sprint_toggle, Ordering::Relaxed);
+}
+
+/// Reads the current live [`crate::mouse_stick::MouseStickConfig`], lazily initializing from
+/// `MouseStickConfig::from_env()` if [`init_mouse_stick`] has not run yet.
+pub fn mouse_stick_config() -> crate::mouse_stick::MouseStickConfig {
+    if !MOUSE_INIT.load(Ordering::Acquire) {
+        init_mouse_stick(crate::mouse_stick::MouseStickConfig::from_env());
+    }
+    crate::mouse_stick::MouseStickConfig {
+        enabled: MOUSE_ENABLED.load(Ordering::Relaxed),
+        sensitivity: f32::from_bits(MOUSE_SENS_BITS.load(Ordering::Relaxed)),
+        ads_sensitivity_scale: f32::from_bits(MOUSE_ADS_BITS.load(Ordering::Relaxed)),
+        deadzone_comp: f32::from_bits(MOUSE_DEADZONE_BITS.load(Ordering::Relaxed)),
+        exponent: f32::from_bits(MOUSE_CURVE_BITS.load(Ordering::Relaxed)),
+        smoothing_ms: f32::from_bits(MOUSE_SMOOTH_BITS.load(Ordering::Relaxed)),
+        invert_y: MOUSE_INVERT_Y.load(Ordering::Relaxed),
+        sprint_toggle: MOUSE_SPRINT_TOGGLE.load(Ordering::Relaxed),
+    }
+    .sanitized()
+}
+
+/// Monotonic counter incremented whenever [`apply_mouse_stick`] updates the live config.
+pub fn mouse_stick_epoch() -> u64 {
+    MOUSE_EPOCH.load(Ordering::Acquire)
+}
+
+/// Parses mouse-camera and sprint keys from `overlay.conf` text on top of `base` (`#515`).
+pub fn parse_mouse_overlay_conf(
+    text: &str,
+    mut base: crate::mouse_stick::MouseStickConfig,
+) -> crate::mouse_stick::MouseStickConfig {
+    let parse_bool = |v: &str| match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    };
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "mouse_camera" => {
+                if let Some(b) = parse_bool(v) {
+                    base.enabled = b;
+                }
+            }
+            "mouse_sensitivity" => {
+                if let Ok(x) = v.parse::<f32>()
+                    && x.is_finite()
+                {
+                    base.sensitivity = x;
+                }
+            }
+            "mouse_ads_scale" => {
+                if let Ok(x) = v.parse::<f32>()
+                    && x.is_finite()
+                {
+                    base.ads_sensitivity_scale = x;
+                }
+            }
+            "mouse_deadzone" => {
+                if let Ok(x) = v.parse::<f32>()
+                    && x.is_finite()
+                {
+                    base.deadzone_comp = x;
+                }
+            }
+            "mouse_curve" => {
+                if let Ok(x) = v.parse::<f32>()
+                    && x.is_finite()
+                {
+                    base.exponent = x;
+                }
+            }
+            "mouse_smoothing_ms" => {
+                if let Ok(x) = v.parse::<f32>()
+                    && x.is_finite()
+                {
+                    base.smoothing_ms = x;
+                }
+            }
+            "mouse_invert_y" => {
+                if let Some(b) = parse_bool(v) {
+                    base.invert_y = b;
+                }
+            }
+            "sprint_mode" => match v.to_ascii_lowercase().as_str() {
+                "toggle" => base.sprint_toggle = true,
+                "hold" => base.sprint_toggle = false,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    base.sanitized()
+}
+
 /// Startup defaults parsed from `~/.config/boxon/overlay.conf`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OverlayDefaults {
@@ -1051,5 +1188,35 @@ console_profile = series-x
         mark_shutting_down();
         assert!(is_shutting_down());
         SHUTTING_DOWN.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn mouse_stick_live_config_parses_and_updates_epoch_515() {
+        let base = crate::mouse_stick::MouseStickConfig::default();
+        let conf = "\
+mouse_camera = false
+mouse_sensitivity = 1.75
+mouse_ads_scale = 0.50
+mouse_deadzone = 0.25
+mouse_curve = 1.25
+mouse_smoothing_ms = 8.0
+mouse_invert_y = true
+sprint_mode = toggle
+";
+        let parsed = parse_mouse_overlay_conf(conf, base);
+        assert!(!parsed.enabled);
+        assert!((parsed.sensitivity - 1.75).abs() < 1e-4);
+        assert!((parsed.ads_sensitivity_scale - 0.50).abs() < 1e-4);
+        assert!((parsed.deadzone_comp - 0.25).abs() < 1e-4);
+        assert!((parsed.exponent - 1.25).abs() < 1e-4);
+        assert!((parsed.smoothing_ms - 8.0).abs() < 1e-4);
+        assert!(parsed.invert_y);
+        assert!(parsed.sprint_toggle);
+
+        let before = mouse_stick_epoch();
+        apply_mouse_stick(parsed);
+        assert!(mouse_stick_epoch() > before);
+        assert_eq!(mouse_stick_config(), parsed);
+        apply_mouse_stick(base);
     }
 }

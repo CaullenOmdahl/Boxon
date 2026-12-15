@@ -331,6 +331,28 @@ fn governor_locked_by_profile(eff: &crate::config::EffectiveConfig) -> bool {
     is_portwatch_launch_mode(&eff.launch_mode) || eff.locked_profile().is_some()
 }
 
+const MOUSE_SENS_VALUES: [f32; 9] = [0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00];
+const MOUSE_SENS_LABELS: [&str; 9] = [
+    "0.25x", "0.50x", "0.75x", "1.00x", "1.25x", "1.50x", "2.00x", "2.50x", "3.00x",
+];
+const MOUSE_ADS_VALUES: [f32; 7] = [0.25, 0.40, 0.50, 0.65, 0.80, 1.00, 1.25];
+const MOUSE_ADS_LABELS: [&str; 7] = ["0.25x", "0.40x", "0.50x", "0.65x", "0.80x", "1.00x", "1.25x"];
+const SPRINT_MODE_VALUES: [&str; 2] = ["hold", "toggle"];
+const SPRINT_MODE_LABELS: [&str; 2] = ["Hold", "Toggle"];
+
+fn nearest_f32_index(values: &[f32], cur: f32) -> usize {
+    values
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (*a - cur)
+                .abs()
+                .partial_cmp(&(*b - cur).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map_or(0, |(i, _)| i)
+}
+
 fn build_overlay_items(
     core: &AppCore,
     hdr_active: bool,
@@ -406,6 +428,45 @@ fn build_overlay_items(
             "Controller vibration",
             "Rumble in game (applies on next launch).",
             vib_on,
+        ),
+        toggle(
+            "overlay.mouse-camera",
+            "Mouse camera look",
+            "Applies immediately; capture mouse to steer the camera.",
+            cfg.mouse_camera,
+        ),
+        selector(
+            "overlay.mouse-sens",
+            "Mouse sensitivity",
+            "Applies immediately without restarting.",
+            &MOUSE_SENS_LABELS,
+            nearest_f32_index(&MOUSE_SENS_VALUES, cfg.mouse_sensitivity),
+        ),
+        selector(
+            "overlay.mouse-ads-scale",
+            "Mouse ADS scale",
+            "Applies immediately; aim-down-sights sensitivity multiplier.",
+            &MOUSE_ADS_LABELS,
+            nearest_f32_index(&MOUSE_ADS_VALUES, cfg.mouse_ads_scale),
+        ),
+        toggle(
+            "overlay.mouse-invert-y",
+            "Invert mouse Y",
+            "Applies immediately; flips vertical mouse look.",
+            cfg.mouse_invert_y,
+        ),
+        selector(
+            "overlay.sprint-mode",
+            "Sprint mode",
+            "Applies immediately; Hold or Toggle Left Stick Click (Shift).",
+            &SPRINT_MODE_LABELS,
+            usize::from(crate::config::normalize_sprint_mode(&cfg.sprint_mode) == "toggle"),
+        ),
+        toggle(
+            "overlay.control-legend",
+            "Control legend (F8)",
+            "Applies immediately; compact bottom-left KB+M binding reference.",
+            cfg.control_legend,
         ),
     ];
     (items, preset_list, cfg.ui_nits)
@@ -633,6 +694,30 @@ fn step_overlay_setting(
             cfg.ui_haptics = next;
             cfg.rumble_gain_db = if next { 0.0 } else { -30.0 };
         }
+        "overlay.mouse-camera" => {
+            cfg.mouse_camera = !cfg.mouse_camera;
+        }
+        "overlay.mouse-sens" => {
+            let cur = nearest_f32_index(&MOUSE_SENS_VALUES, cfg.mouse_sensitivity);
+            let next = wrap_step(cur, MOUSE_SENS_VALUES.len(), delta);
+            cfg.mouse_sensitivity = MOUSE_SENS_VALUES[next];
+        }
+        "overlay.mouse-ads-scale" => {
+            let cur = nearest_f32_index(&MOUSE_ADS_VALUES, cfg.mouse_ads_scale);
+            let next = wrap_step(cur, MOUSE_ADS_VALUES.len(), delta);
+            cfg.mouse_ads_scale = MOUSE_ADS_VALUES[next];
+        }
+        "overlay.mouse-invert-y" => {
+            cfg.mouse_invert_y = !cfg.mouse_invert_y;
+        }
+        "overlay.sprint-mode" => {
+            let cur = usize::from(crate::config::normalize_sprint_mode(&cfg.sprint_mode) == "toggle");
+            let next = wrap_step(cur, SPRINT_MODE_VALUES.len(), delta);
+            cfg.sprint_mode = SPRINT_MODE_VALUES[next].to_owned();
+        }
+        "overlay.control-legend" => {
+            cfg.control_legend = !cfg.control_legend;
+        }
         _ => return,
     }
     if let Err(e) = core.save_and_sync_overlay_for_active_session(cfg) {
@@ -830,6 +915,12 @@ fn wire_overlay_callbacks(
                     | "overlay.dynamic-governor"
                     | "overlay.menu-brightness"
                     | "overlay.vibration"
+                    | "overlay.mouse-camera"
+                    | "overlay.mouse-sens"
+                    | "overlay.mouse-ads-scale"
+                    | "overlay.mouse-invert-y"
+                    | "overlay.sprint-mode"
+                    | "overlay.control-legend"
             ) {
                 step_overlay_setting(
                     &ui,
@@ -1591,8 +1682,8 @@ mod tests {
         assert!(meta.w > 0 && meta.h > 0);
         assert!(pixels.iter().any(|&px| px != 0), "rendered overlay pixels must be non-empty");
 
-        // Navigate down past the 5 setting rows + Report + Resume, then right to Hold-to-Quit.
-        for _ in 0..7 {
+        // Navigate down past the 11 setting rows + Report + Resume, then right to Hold-to-Quit.
+        for _ in 0..13 {
             assert!(shm.push_nav(shm_nav::DOWN));
             std::thread::sleep(Duration::from_millis(25));
         }

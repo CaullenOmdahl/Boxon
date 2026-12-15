@@ -727,6 +727,8 @@ fn now() -> u64 {
 
 impl Hub {
     fn new(source: Box<dyn Source>) -> &'static Hub {
+        let mouse_cfg = MouseStickConfig::from_env();
+        boxon_core::live_config::init_mouse_stick(mouse_cfg);
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -745,7 +747,7 @@ impl Hub {
                 mouse_wheel_y: 0,
                 mouse_stick: MouseStickState::default(),
                 sprint_toggle: SprintToggle::default(),
-                mouse_cfg: MouseStickConfig::from_env(),
+                mouse_cfg,
                 last_poll_us: now(),
             }),
             returned: Condvar::new(),
@@ -836,6 +838,9 @@ impl Hub {
         // still held on close until released, and suppress View+Menu while held together before the
         // 250 ms combo threshold so neither leaks as a spurious in-game press.
         lock(&TRACKER).mask_for_title(&mut pads, &mut keys, masked);
+        if super::mouse::poll_live_overlay_config() {
+            self.state().mouse_cfg = boxon_core::live_config::mouse_stick_config();
+        }
         let events = self.state().poll(&self.devices, pads, keys, mouse);
         self.deliver(events);
     }
