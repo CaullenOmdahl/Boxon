@@ -1696,9 +1696,13 @@ impl LaunchPlan {
             )
             .to_owned(),
         ));
-        if let Some(profile) = cfg.locked_profile() {
-            base_env.push(("BOXON_PROFILE_MODE".to_owned(), profile.to_owned()));
-        }
+        // INVARIANT (#443, Rule 10): Always emit `BOXON_PROFILE_MODE` (including `"custom"` when
+        // unlocked) so an inherited parent-shell `BOXON_PROFILE_MODE=series-s|series-x` cannot
+        // override `overlay.conf` and silently lock out the Dynamic Profile governor.
+        base_env.push((
+            "BOXON_PROFILE_MODE".to_owned(),
+            cfg.locked_profile().unwrap_or("custom").to_owned(),
+        ));
         // #215: the title's 2x2 quad sample masks (a locked Series S/X profile and PortWatch
         // always have them on).
         base_env.push((
@@ -1941,11 +1945,19 @@ impl LaunchPlan {
             if !cfg.data_dir.is_empty() {
                 vk_env.push(("BOXON_DATA_DIR".to_owned(), cfg.data_dir.clone()));
             }
+            // INVARIANT (#443, Rule 10): Propagate `VK_DRIVER_FILES` / `VK_ICD_FILENAMES` into
+            // `vk-store` `pipeline_steps` (`bake-compute` / `bake-pipelines`) so dual RADV+AMDVLK
+            // Linux hosts bake pipelines against the same Vulkan ICD used to launch the title.
             for (key, val) in &env {
                 let keep = key.starts_with("BOXON_")
                     || matches!(
                         key.as_str(),
-                        "VKB_HW_RT" | "VKB_SHADER_STORE" | "VKB_TRANSLATE_DIR" | "VKB_DXIL_PROBE"
+                        "VKB_HW_RT"
+                            | "VKB_SHADER_STORE"
+                            | "VKB_TRANSLATE_DIR"
+                            | "VKB_DXIL_PROBE"
+                            | "VK_DRIVER_FILES"
+                            | "VK_ICD_FILENAMES"
                     );
                 if keep
                     && !matches!(
@@ -3493,7 +3505,7 @@ INVALID_LINE
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.clone())
         };
-        assert_eq!(env_get("BOXON_PROFILE_MODE"), None);
+        assert_eq!(env_get("BOXON_PROFILE_MODE").as_deref(), Some("custom"));
         let strength = env_get("BOXON_DS_TRIGGER_STRENGTH");
         assert_eq!(strength.as_deref(), Some("medium"));
         assert_eq!(env_get("BOXON_DS_LIGHTBAR").as_deref(), Some("dynamic"));
@@ -4317,5 +4329,61 @@ INVALID_LINE
             missing_runtime_tools_for(&rt, true).is_empty(),
             "complete Windows zip bundle must report zero missing tools"
         );
+    }
+
+    #[test]
+    fn custom_profile_emits_explicit_custom_mode_and_vk_store_keeps_radv_icd_443() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("title.exe");
+        let shaders = dir.path().join("shaders");
+        let vk_store = dir.path().join("vk-store");
+        let boxon = dir.path().join("boxon-release.exe");
+        std::fs::create_dir_all(&shaders).unwrap();
+        std::fs::write(&exe, b"pe").unwrap();
+        std::fs::write(&vk_store, b"elf").unwrap();
+        std::fs::write(&boxon, b"pe").unwrap();
+
+        let cfg = crate::config::GlobalConfig {
+            console_profile: "custom".to_owned(),
+            dynamic_profile: "60".to_owned(),
+            ..Default::default()
+        };
+        let eff = EffectiveConfig::resolve(&cfg, None);
+        let rt = RuntimePaths {
+            boxon_bin: boxon,
+            host_boxon_bin: None,
+            runner_bin: Some(PathBuf::from("/usr/bin/wine")),
+            compat_data_path: None,
+            compat_client_path: None,
+            umem_so: None,
+            vk_store_bin: Some(vk_store),
+        };
+        let plan =
+            LaunchPlan::build_warm_and_run_commands(&rt, &exe, Some(&shaders), &eff);
+        assert!(
+            plan.env
+                .iter()
+                .any(|(k, v)| k == "BOXON_PROFILE_MODE" && v == "custom"),
+            "Custom launch must push BOXON_PROFILE_MODE=custom so parent shell cannot lock profile (#443): {:?}",
+            plan.env
+        );
+        // When the run env carries VK_DRIVER_FILES / VK_ICD_FILENAMES (e.g. RADV auto-selection),
+        // every vk-store pipeline step must inherit the same ICD env.
+        let run_icd_keys: Vec<(&str, &str)> = plan
+            .env
+            .iter()
+            .filter(|(k, _)| matches!(k.as_str(), "VK_DRIVER_FILES" | "VK_ICD_FILENAMES"))
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert!(!plan.pipeline_steps.is_empty());
+        for step in &plan.pipeline_steps {
+            for (k, v) in &run_icd_keys {
+                assert!(
+                    step.env.iter().any(|(sk, sv)| sk == k && sv == v),
+                    "vk-store step {:?} missing {k}={v} from run env (#443)",
+                    step.label
+                );
+            }
+        }
     }
 }

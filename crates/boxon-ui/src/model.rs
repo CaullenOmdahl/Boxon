@@ -219,15 +219,12 @@ pub fn tune_sections(opts: TuneOptions) -> Vec<SettingSection> {
             &["Console default", "Sharp spatial (RCAS)", "Bilinear"],
             0,
         ),
-        disabled(
-            selector(
-                "tune.dynamic-governor",
-                "Dynamic governor",
-                "Automatically adjusts render scale and FSR to hold a target frame rate.",
-                &["Off", "Target 30 FPS", "Target 45 FPS", "Target 60 FPS"],
-                0,
-            ),
-            "Unavailable — dynamic governor is not wired to runtime yet (#211).",
+        selector(
+            "tune.dynamic-governor",
+            "Dynamic governor",
+            "Auto-adjusts render scale, RCAS sharpening, and detile budget to hold target FPS.",
+            &["Off", "Target 30 FPS", "Target 45 FPS", "Target 60 FPS"],
+            0,
         ),
         toggle(
             "tune.ray-tracing",
@@ -666,15 +663,12 @@ pub fn overlay_items() -> Vec<SettingItem> {
             ],
             5,
         ),
-        disabled(
-            selector(
-                "overlay.dynamic-governor",
-                "Dynamic governor",
-                "Auto-adjusts render scale and FSR to hold target FPS.",
-                &["Off", "Target 30 FPS", "Target 45 FPS", "Target 60 FPS"],
-                0,
-            ),
-            "Unavailable — dynamic governor is not wired to runtime yet (#211).",
+        selector(
+            "overlay.dynamic-governor",
+            "Dynamic governor",
+            "Auto-adjusts render scale, RCAS sharpening, and detile budget to hold target FPS.",
+            &["Off", "Target 30 FPS", "Target 45 FPS", "Target 60 FPS"],
+            0,
         ),
         selector(
             "overlay.menu-brightness",
@@ -690,4 +684,34 @@ pub fn overlay_items() -> Vec<SettingItem> {
             true,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slint::Model;
+
+    #[test]
+    fn dynamic_governor_defaults_are_wired_in_tune_and_overlay_models_443() {
+        let tune_gov = tune_sections(TuneOptions::default())
+            .into_iter()
+            .flat_map(|sec| sec.items.iter().collect::<Vec<_>>())
+            .find(|i| i.id.as_str() == "tune.dynamic-governor")
+            .expect("tune.dynamic-governor");
+        assert!(
+            !tune_gov.disabled,
+            "tune.dynamic-governor must not ship disabled (#443)"
+        );
+        assert!(!tune_gov.consequence.as_str().contains("FSR"));
+
+        let ov_gov = overlay_items()
+            .into_iter()
+            .find(|i| i.id.as_str() == "overlay.dynamic-governor")
+            .expect("overlay.dynamic-governor");
+        assert!(
+            !ov_gov.disabled,
+            "overlay.dynamic-governor must not ship disabled (#443)"
+        );
+        assert!(!ov_gov.consequence.as_str().contains("FSR"));
+    }
 }

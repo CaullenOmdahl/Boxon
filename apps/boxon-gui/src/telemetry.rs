@@ -498,21 +498,39 @@ fn normalize_kind(raw: &str) -> String {
     }
 }
 
+fn insert_path_redaction_variants(set: &mut BTreeSet<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    set.insert(trimmed.to_owned());
+    // INVARIANT (#443, Rule #1): Wine launch logs contain `Z:\...` backslash paths derived via
+    // `to_wine_path`. Register both native and Wine backslash variants so title paths outside
+    // `$HOME` never leak into telemetry logs or GitHub reports.
+    if trimmed.starts_with('/') {
+        let wine = format!("Z:{}", trimmed.replace('/', "\\"));
+        set.insert(wine);
+    } else if trimmed.contains('\\') {
+        set.insert(trimmed.replace('\\', "/"));
+    }
+}
+
 fn collect_redaction_tokens(snap: &CaptureSnapshot) -> Vec<String> {
     let mut set = BTreeSet::<String>::new();
-    if !snap.cfg.library_root.trim().is_empty() {
-        set.insert(snap.cfg.library_root.trim().to_owned());
-    }
-    if !snap.cfg.data_dir.trim().is_empty() {
-        set.insert(snap.cfg.data_dir.trim().to_owned());
-    }
+    insert_path_redaction_variants(&mut set, &snap.cfg.library_root);
+    insert_path_redaction_variants(&mut set, &snap.cfg.data_dir);
     for entry in &snap.library.entries {
-        if entry.display_name.trim().len() >= 4 {
+        if entry.display_name.trim().len() >= 3 {
             set.insert(entry.display_name.trim().to_owned());
         }
-        set.insert(entry.root_dir.display().to_string());
+        insert_path_redaction_variants(&mut set, &entry.root_dir.display().to_string());
+        if let Some(dir_name) = entry.root_dir.file_name().and_then(|s| s.to_str())
+            && dir_name.trim().len() >= 3
+        {
+            set.insert(dir_name.trim().to_owned());
+        }
         if let Some(ref exe) = entry.executable {
-            set.insert(exe.display().to_string());
+            insert_path_redaction_variants(&mut set, &exe.display().to_string());
             if let Some(fname) = exe.file_name().and_then(|s| s.to_str()) {
                 set.insert(fname.to_owned());
             }
@@ -523,7 +541,7 @@ fn collect_redaction_tokens(snap: &CaptureSnapshot) -> Vec<String> {
             .into_iter()
             .flatten()
         {
-            set.insert(img.display().to_string());
+            insert_path_redaction_variants(&mut set, &img.display().to_string());
             if let Some(fname) = img.file_name().and_then(|s| s.to_str())
                 && fname.len() >= 4
             {
@@ -737,12 +755,19 @@ fn build_report_from_snapshot(
         .and_then(|g| g.effective_budget_bytes)
         .or_else(|| metrics.vram_budget_mb.map(|mb| mb << 20));
 
-    let controller_backend = if cfg!(target_os = "linux") {
-        "sdl3-native".to_owned()
-    } else if cfg!(target_os = "windows") {
-        "xinput-hid".to_owned()
-    } else {
-        "native".to_owned()
+    let controller_backend = match snap.cfg.controller.input_backend {
+        boxon_core::controller::BackendRequest::Auto => {
+            if cfg!(target_os = "linux") {
+                "sdl3-native".to_owned()
+            } else if cfg!(target_os = "windows") {
+                "xinput-hid".to_owned()
+            } else {
+                "native".to_owned()
+            }
+        }
+        boxon_core::controller::BackendRequest::Unixlib => "sdl3-native".to_owned(),
+        boxon_core::controller::BackendRequest::Hid => "hid".to_owned(),
+        boxon_core::controller::BackendRequest::Native => "native".to_owned(),
     };
     let connected_controllers: Vec<String> = snap
         .connected_controllers
@@ -938,7 +963,7 @@ pub fn sanitize_telemetry_text(
     if let Some(home) = home_dir.map(str::trim).filter(|s| !s.is_empty()) {
         let clean_home = home.trim_end_matches(['/', '\\']);
         if !clean_home.is_empty() {
-            out = out.replace(clean_home, "~");
+            out = replace_ascii_case_insensitive(&out, clean_home, "~");
         }
     }
 
@@ -951,7 +976,7 @@ pub fn sanitize_telemetry_text(
             "windows", "vulkan",
         ];
         if !safe_words.contains(&low.as_str()) {
-            out = replace_whole_word_exact(&out, user, "<user>");
+            out = replace_whole_word_ascii_case_insensitive(&out, user, "<user>");
         }
     }
 
@@ -978,13 +1003,22 @@ fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &st
     out
 }
 
-fn replace_whole_word_exact(text: &str, word: &str, replacement: &str) -> String {
+fn replace_whole_word_ascii_case_insensitive(
+    text: &str,
+    word: &str,
+    replacement: &str,
+) -> String {
+    if word.is_empty() {
+        return text.to_owned();
+    }
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     let bytes = text.as_bytes();
-    let wlen = word.len();
+    let t_low = text.to_ascii_lowercase();
+    let w_low = word.to_ascii_lowercase();
+    let wlen = w_low.len();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while let Some(pos) = text[i..].find(word) {
+    while let Some(pos) = t_low[i..].find(&w_low) {
         let start = i + pos;
         let end = start + wlen;
         let left_ok = start == 0 || !is_word(bytes[start - 1]);
@@ -2166,5 +2200,88 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
         assert!(!draft.pretty_json.contains("secret_splash.png"), "{}", draft.pretty_json);
         assert!(!draft.github_issue_url.contains("secret_cover_480.png"), "{}", draft.github_issue_url);
         assert!(!draft.github_issue_url.contains("secret_splash.png"), "{}", draft.github_issue_url);
+    }
+
+    #[test]
+    fn telemetry_redacts_wine_z_paths_short_names_and_mixed_case_windows_home_443() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let root = PathBuf::from("/mnt/games/SecretPkgFolder");
+        let exe = root.join("game_bin.exe");
+        let mut cfg = GlobalConfig {
+            library_root: "/mnt/games".to_owned(),
+            ..Default::default()
+        };
+        cfg.controller.input_backend = boxon_core::controller::BackendRequest::Hid;
+        let snap = CaptureSnapshot {
+            cfg,
+            library: DiscoveryReport {
+                entries: vec![crate::library::TitleEntry {
+                    title_id: "00000001".to_owned(),
+                    display_name: "XYZ".to_owned(),
+                    version: "1.0".to_owned(),
+                    root_dir: root.clone(),
+                    manifest_path: root.join("MicrosoftGame.config"),
+                    executable: Some(exe),
+                    splash_image: None,
+                    cover_image: None,
+                    warnings: Vec::new(),
+                }],
+                skipped: Vec::new(),
+            },
+            hw: HardwareReport {
+                gpus: Vec::new(),
+                selected_gpu: None,
+                checks: Vec::new(),
+                hdr10: None,
+            },
+            launch_status: LaunchStatus::Idle,
+            session_logs: vec![
+                "run: boxon.exe Z:\\mnt\\games\\SecretPkgFolder\\game_bin.exe".to_owned(),
+                "title=XYZ folder=SecretPkgFolder".to_owned(),
+            ],
+            connected_controllers: Vec::new(),
+        };
+        let draft = build_report_draft(
+            &snap,
+            &data_dir,
+            "stable",
+            Some("bug"),
+            Some("Wine path redaction"),
+            Some("In-game report (XYZ) in SecretPkgFolder"),
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !draft.pretty_json.contains("SecretPkgFolder"),
+            "Wine Z:\\ path and folder name must be redacted (#443):\n{}",
+            draft.pretty_json
+        );
+        assert!(
+            !draft.pretty_json.contains("game_bin.exe"),
+            "Wine Z:\\ executable must be redacted (#443):\n{}",
+            draft.pretty_json
+        );
+        assert!(
+            !draft.pretty_json.contains("XYZ"),
+            "3-char title name must be redacted (#443):\n{}",
+            draft.pretty_json
+        );
+        assert_eq!(
+            draft.report.input.as_ref().unwrap().controller_backend,
+            "hid",
+            "InputTelemetry must report configured controller.input_backend (#443)"
+        );
+
+        let mixed = sanitize_telemetry_text(
+            "path=c:\\users\\AliceDev\\AppData user=alicedev",
+            Some("C:\\Users\\AliceDev"),
+            Some("AliceDev"),
+            &[],
+        );
+        assert!(!mixed.to_ascii_lowercase().contains("alicedev"), "mixed={mixed}");
     }
 }
