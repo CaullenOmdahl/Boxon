@@ -2864,6 +2864,12 @@ impl ControllerState {
             && let Some((pid, _)) = rest.rsplit_once('.')
             && pid != "modified"
         {
+            // INVARIANT (#445): Built-in presets have no delete HoldButton in `PresetTile`;
+            // never move focus to a nonexistent `preset.<id>.delete` node.
+            if presets::is_built_in_id(pid) {
+                self.show_toast(&app, "Built-in presets cannot be deleted.", None);
+                return;
+            }
             let target = format!("preset.{pid}.delete");
             app.global::<Focus>().set_current(SharedString::from(target.as_str()));
             self.binding.engine().borrow_mut().request_focus(&target);
@@ -6411,6 +6417,45 @@ mod tests {
         assert!(
             ctrl.inner.borrow().cover_cache.borrow().is_empty(),
             "cover_cache must prune stale entries after library rescan (#443)"
+        );
+    }
+
+    #[test]
+    fn secondary_y_rejects_builtin_preset_and_focuses_measured_delete_445() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().expect("BoxonApp");
+        let ctrl =
+            GuiController::attach_headless_for_test(&app, Arc::clone(&core), Some(Shell::Desktop));
+
+        // Built-in preset must not focus a nonexistent delete node.
+        app.global::<Focus>()
+            .set_current(SharedString::from("preset.series-x.apply"));
+        ctrl.inner
+            .borrow_mut()
+            .handle_secondary_y("preset.series-x.apply");
+        assert_eq!(
+            app.global::<Focus>().get_current().as_str(),
+            "preset.series-x.apply",
+            "built-in preset Y-action must not focus nonexistent delete node (#445)"
+        );
+        assert!(
+            app.global::<AppState>()
+                .get_toast_message()
+                .as_str()
+                .contains("Built-in presets cannot be deleted"),
+            "expected built-in protection toast (#445)"
+        );
+
+        // Measured (non-built-in) preset must focus its delete HoldButton.
+        ctrl.inner
+            .borrow_mut()
+            .handle_secondary_y("preset.measured-auto.apply");
+        assert_eq!(
+            app.global::<Focus>().get_current().as_str(),
+            "preset.measured-auto.delete",
+            "measured preset Y-action must focus its delete HoldButton (#445)"
         );
     }
 }

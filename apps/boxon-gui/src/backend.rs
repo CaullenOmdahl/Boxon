@@ -892,24 +892,15 @@ impl AppCore {
                 on_event(SessionEvent::WarmProgressChanged);
                 (ok, msg)
             };
-            if matches!(res, LaunchStatus::Exited(0)) {
-                let _ = save_warm_stamp(&core.config_dir, &title_id_stamp, &expected_stamp);
-            }
-            *core.launch_state.lock().unwrap_or_else(|e| e.into_inner()) = res.clone();
-            on_event(SessionEvent::LaunchStatusChanged);
-            let notice = match &res {
-                LaunchStatus::Exited(0) => (StatusTone::Ok, format!("{title_name}: {summary}")),
-                LaunchStatus::Stopped => (
-                    StatusTone::Info,
-                    format!("Stopped preparation for {title_name}."),
-                ),
-                LaunchStatus::Failed(err) => (StatusTone::Fault, err.clone()),
-                other => (StatusTone::Info, other.display_label()),
-            };
-            on_event(SessionEvent::Notice {
-                tone: notice.0,
-                message: notice.1,
-            });
+            finish_warm_title_result(
+                &core,
+                title_id_stamp,
+                &title_name,
+                Some(&expected_stamp),
+                res,
+                summary,
+                &on_event,
+            );
         });
 
         Ok(())
@@ -1852,6 +1843,56 @@ fn prune_already_seeded_plan(plan: &mut LaunchPlan) {
         .retain(|step| step.cmd.iter().any(|arg| arg == "bake-pipelines"));
 }
 
+/// Finalizes a standalone `warm_title_async` run, handing off to `launch_title_async` when the
+/// user clicked "Skip to launch" (`skip_warm == true`) during warming (#445).
+fn finish_warm_title_result(
+    core: &Arc<AppCore>,
+    title_id: String,
+    title_name: &str,
+    expected_stamp: Option<&WarmStamp>,
+    res: LaunchStatus,
+    summary: String,
+    on_event: &EventSink,
+) {
+    if matches!(res, LaunchStatus::Exited(0))
+        && let Some(stamp) = expected_stamp
+    {
+        let _ = save_warm_stamp(&core.config_dir, &title_id, stamp);
+    }
+    // INVARIANT (#445): Standalone "Prepare shaders" exposes the same "Skip to launch" primary
+    // action (`library.skip` -> `skip_warm_to_launch()`) as launch-time warming. When warming
+    // stops with `skip_warm` armed, transition straight into `launch_title_async(warm_first=false)`
+    // instead of silently stopping.
+    if matches!(res, LaunchStatus::Stopped) && core.skip_warm.swap(false, Ordering::AcqRel) {
+        *core.launch_state.lock().unwrap_or_else(|e| e.into_inner()) = LaunchStatus::Stopped;
+        core.launch_ctrl.reset();
+        core.user_stopped.store(false, Ordering::Release);
+        if let Err(err) = core.launch_title_async(title_id, false, None, on_event.clone()) {
+            on_event(SessionEvent::LaunchStatusChanged);
+            on_event(SessionEvent::Notice {
+                tone: StatusTone::Fault,
+                message: err,
+            });
+        }
+        return;
+    }
+    *core.launch_state.lock().unwrap_or_else(|e| e.into_inner()) = res.clone();
+    on_event(SessionEvent::LaunchStatusChanged);
+    let notice = match &res {
+        LaunchStatus::Exited(0) => (StatusTone::Ok, format!("{title_name}: {summary}")),
+        LaunchStatus::Stopped => (
+            StatusTone::Info,
+            format!("Stopped preparation for {title_name}."),
+        ),
+        LaunchStatus::Failed(err) => (StatusTone::Fault, err.clone()),
+        other => (StatusTone::Info, other.display_label()),
+    };
+    on_event(SessionEvent::Notice {
+        tone: notice.0,
+        message: notice.1,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2303,5 +2344,63 @@ mod tests {
         };
         core.save_and_sync_overlay(next_cfg).unwrap();
         assert!(!core.is_title_shader_ready(&title));
+    }
+
+    #[test]
+    fn warm_title_skip_to_launch_hands_off_instead_of_stopping_445() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(tmp.path().join("cfg"), true));
+
+        // Normal Stop (skip_warm == false) emits Info notice and does not attempt launch.
+        *core.launch_state.lock().unwrap() = LaunchStatus::Warming;
+        let events: Arc<Mutex<Vec<(StatusTone, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_clone = Arc::clone(&events);
+        let sink: EventSink = Arc::new(move |ev| {
+            if let SessionEvent::Notice { tone, message } = ev {
+                ev_clone.lock().unwrap().push((tone, message));
+            }
+        });
+        finish_warm_title_result(
+            &core,
+            "missing-title".to_owned(),
+            "Sample",
+            None,
+            LaunchStatus::Stopped,
+            String::new(),
+            &sink,
+        );
+        {
+            let notices = events.lock().unwrap();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].0, StatusTone::Info);
+            assert!(notices[0].1.contains("Stopped preparation"));
+        }
+
+        // Skip to launch (skip_warm == true) consumes the flag and invokes launch_title_async.
+        events.lock().unwrap().clear();
+        *core.launch_state.lock().unwrap() = LaunchStatus::Warming;
+        core.skip_warm_to_launch();
+        assert!(core.skip_warm.load(Ordering::Acquire));
+        finish_warm_title_result(
+            &core,
+            "missing-title".to_owned(),
+            "Sample",
+            None,
+            LaunchStatus::Stopped,
+            String::new(),
+            &sink,
+        );
+        assert!(
+            !core.skip_warm.load(Ordering::Acquire),
+            "skip_warm flag must be consumed on handoff (#445)"
+        );
+        let notices = events.lock().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(
+            notices[0].0,
+            StatusTone::Fault,
+            "expected launch_title_async handoff error, not Stopped preparation (#445)"
+        );
+        assert!(notices[0].1.contains("Select a valid title before launching"));
     }
 }
