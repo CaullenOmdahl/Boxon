@@ -82,6 +82,7 @@ impl VulkanBackend {
             };
             let mut rtas = rtas::RtasPool::new(if accel_fn.is_some() { rtas::RtasPool::query_min_scratch_alignment(&d.instance, d.phys) } else { 256 });
             if accel_fn.is_some() { rtas.set_desc_layout(dbx.get_descriptor_set_layout_binding_offset(l0, layout::AS_BINDING), props.acceleration_structure_descriptor_size as u64, n.max(RAW_TWIN)); }
+            let memory_priority = d.memory_priority;
             let mut be = VulkanBackend {
                 rec: listrec::ListRec::new(),
                 status: vec![],
@@ -151,7 +152,7 @@ impl VulkanBackend {
                 res: state::ResidencyState {
                     images: HashMap::new(),
                     retired: vec![],
-                    arena: Default::default(),
+                    arena: arena::Arena::with_memory_priority(memory_priority),
                     arena_of: HashMap::new(),
                     img_pool: Default::default(),
                     views: HashMap::new(),

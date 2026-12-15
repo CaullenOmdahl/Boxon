@@ -167,6 +167,22 @@ pub struct Arena {
     serial: std::sync::Arc<AtomicU64>,
     /// Padding telemetry of blocks already freed (`#273`), so the totals outlive `reclaim_empty`.
     pad_retired: PadStats,
+    /// `VK_EXT_memory_priority` enabled on the device (#453).
+    memory_priority: bool,
+}
+
+impl Arena {
+    /// Creates an empty arena with optional `VK_EXT_memory_priority` tagging (#453).
+    pub fn with_memory_priority(memory_priority: bool) -> Self {
+        Self { memory_priority, ..Self::default() }
+    }
+}
+
+/// Priority hint for an arena block: persistent targets/objects stay hot (`0.9`) while
+/// transient streamed placed-texture blocks evict first (`0.3`) under VRAM pressure (#453).
+#[inline]
+pub(crate) fn block_memory_priority(is_target: bool) -> f32 {
+    if is_target { 0.9 } else { 0.3 }
 }
 
 /// Blocks made ahead on thread `vkback-arena` (2026-11-29): a 256 MiB vkAllocateMemory took
@@ -182,7 +198,7 @@ struct Maker {
 }
 
 impl Maker {
-    fn start(dev: &ash::Device, serial: std::sync::Arc<AtomicU64>) -> Option<Maker> {
+    fn start(dev: &ash::Device, serial: std::sync::Arc<AtomicU64>, memory_priority: bool) -> Option<Maker> {
         let (ask, asked) = std::sync::mpsc::channel::<(u32, bool, u64)>();
         let (done, made) = std::sync::mpsc::channel();
         let dev = dev.clone();
@@ -191,7 +207,15 @@ impl Maker {
             .spawn(move || {
                 for (ty, is_target, size) in asked {
                     let _tag = umem::memreport::tag("vkback arena block");
-                    let m = unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty), None) }.ok();
+                    let mut prio = vk::MemoryPriorityAllocateInfoEXT::default()
+                        .priority(block_memory_priority(is_target));
+                    let mut ai = vk::MemoryAllocateInfo::default()
+                        .allocation_size(size)
+                        .memory_type_index(ty);
+                    if memory_priority {
+                        ai = ai.push_next(&mut prio);
+                    }
+                    let m = unsafe { dev.allocate_memory(&ai, None) }.ok();
                     let ready = serial.load(Ordering::Acquire) + 1;
                     if done.send((ty, is_target, size, m, ready)).is_err() {
                         if let Some(m) = m {
@@ -685,7 +709,7 @@ impl Arena {
     fn queue_maker_spare(&mut self, dev: Option<&ash::Device>, ty: u32, is_target: bool, blk_size: u64) -> bool {
         if self.maker.is_none()
             && let Some(d) = dev {
-                self.maker = Maker::start(d, std::sync::Arc::clone(&self.serial));
+                self.maker = Maker::start(d, std::sync::Arc::clone(&self.serial), self.memory_priority);
             }
         match &self.maker {
             Some(mk) if mk.ask.send((ty, is_target, blk_size)).is_ok() => {
@@ -886,7 +910,15 @@ impl Arena {
 
     fn new_block(&mut self, dev: &ash::Device, ty: u32, is_target: bool, size: u64, ready: u64) -> bool {
         let _tag = umem::memreport::tag("vkback arena block");
-        let Ok(memory) = (unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty), None) }) else {
+        let mut prio = vk::MemoryPriorityAllocateInfoEXT::default()
+            .priority(block_memory_priority(is_target));
+        let mut ai = vk::MemoryAllocateInfo::default()
+            .allocation_size(size)
+            .memory_type_index(ty);
+        if self.memory_priority {
+            ai = ai.push_next(&mut prio);
+        }
+        let Ok(memory) = (unsafe { dev.allocate_memory(&ai, None) }) else {
             return false;
         };
         self.push_block(memory, ty, is_target, size, ready);
@@ -2083,5 +2115,18 @@ mod tests {
         // to the free ranges as holes, the physical waste is only the dust below.
         assert_eq!((st.gap, st.padded_takes), (109_615_616, 7794));
         assert_eq!((dust, dust_b), (14, 13_568));
+    }
+
+    #[test]
+    fn arena_block_memory_priority_ranks_targets_above_streamed_textures_453() {
+        let target_prio = block_memory_priority(true);
+        let streamed_prio = block_memory_priority(false);
+        assert!((0.0..=1.0).contains(&target_prio));
+        assert!((0.0..=1.0).contains(&streamed_prio));
+        assert!(target_prio > 0.5 && streamed_prio < 0.5 && target_prio > streamed_prio);
+        let a = Arena::with_memory_priority(true);
+        assert!(a.memory_priority);
+        let b = Arena::default();
+        assert!(!b.memory_priority);
     }
 }

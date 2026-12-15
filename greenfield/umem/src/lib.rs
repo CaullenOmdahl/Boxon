@@ -604,6 +604,8 @@ pub struct Memory {
     host_image_copy: bool,
     fragment_shading_rate: bool,
     pipeline_robustness: bool,
+    /// `VK_EXT_memory_priority` enabled with `memoryPriority` feature active (#453).
+    memory_priority: bool,
     compute_derivatives: derivatives::ComputeDerivatives,
     sparse_queue: vk::Queue,
     present_queue: Option<(vk::Queue, u32)>,
