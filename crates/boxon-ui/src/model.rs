@@ -200,9 +200,9 @@ pub fn tune_sections(opts: TuneOptions) -> Vec<SettingSection> {
     let advanced = vec![
         selector(
             "tune.console-profile",
-            "Console target",
-            "Base console hardware profile (Series S targets 1080p-1440p; Series X targets 4K and needs more VRAM).",
-            &["Series S", "Series X"],
+            "Profile",
+            "Series S (1:1 1080p), Series X (1:1 4K), or Whiskey — Max FPS (non-1:1 960×544 internal, RT off, half shadows, mip drop 1).",
+            &["Series S", "Series X", "Whiskey — Max FPS (non-1:1)"],
             0,
         ),
         selector(

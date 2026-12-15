@@ -164,9 +164,23 @@ static VRS_SUPPORTED: AtomicBool = AtomicBool::new(false);
 static QUAD_SAMPLE_FADES: AtomicBool = AtomicBool::new(true);
 static RENDER_SCALE_BITS: AtomicU32 = AtomicU32::new((2.0_f32 / 3.0).to_bits());
 static RENDER_SCALE_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
-/// A launcher-written locked Series S/X profile: the title keeps its own scale and
-/// the tuning rows do not change it (the launcher's Custom mode does).
+/// A launcher-written locked 1:1 console profile (`series-s` / `series-x`): the title keeps its
+/// own scale and the tuning rows stay native (the launcher's Custom and Whiskey modes do not set
+/// this lock).
 static PROFILE_LOCKED: AtomicBool = AtomicBool::new(false);
+/// INVARIANT (#457): Only 1:1 console profiles (`series-s` | `series-x`) enable `PROFILE_LOCKED`;
+/// `whiskey` clears `PROFILE_LOCKED` and sets `PROFILE_WHISKEY` so non-1:1 knobs stay active.
+fn apply_profile_mode(v: &str) {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "series-s" | "series-x" => { PROFILE_LOCKED.store(true, Ordering::Relaxed); PROFILE_WHISKEY.store(false, Ordering::Relaxed); }
+        "whiskey" => { PROFILE_LOCKED.store(false, Ordering::Relaxed); PROFILE_WHISKEY.store(true, Ordering::Relaxed); }
+        "custom" => { PROFILE_LOCKED.store(false, Ordering::Relaxed); PROFILE_WHISKEY.store(false, Ordering::Relaxed); }
+        _ => {}
+    }
+}
+
+/// Non-1:1 max-FPS `whiskey` profile marker (#457) for `overlay.conf` round-trip.
+static PROFILE_WHISKEY: AtomicBool = AtomicBool::new(false);
 /// Opt-in closed-loop Dynamic Profile governor configuration (#211). Always disabled when
 /// `PROFILE_LOCKED` is true (Series S/X and PortWatch presets) and off by default.
 static DYNAMIC_PROFILE: AtomicBool = AtomicBool::new(false);
@@ -327,11 +341,7 @@ fn ensure_init(s: &mut OverlayState) {
         RENDER_SCALE_OVERRIDDEN.store(true, Ordering::Relaxed);
     }
     if let Ok(v) = std::env::var("BOXON_PROFILE_MODE") {
-        match v.trim().to_ascii_lowercase().as_str() {
-            "series-s" | "series-x" => PROFILE_LOCKED.store(true, Ordering::Relaxed),
-            "custom" => PROFILE_LOCKED.store(false, Ordering::Relaxed),
-            _ => {}
-        }
+        apply_profile_mode(&v);
     }
     // `VKB_VRS_MODE=native|off` (#214): the launcher exports it next to `overlay.conf`'s `vrs_mode`.
     if let Ok(v) = std::env::var("VKB_VRS_MODE")
@@ -442,11 +452,7 @@ fn apply_conf_text(s: &mut OverlayState, text: &str) {
                 RENDER_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
                 RENDER_SCALE_OVERRIDDEN.store(true, Ordering::Relaxed);
             },
-            "profile_mode" => match v.to_ascii_lowercase().as_str() {
-                "series-s" | "series-x" => PROFILE_LOCKED.store(true, Ordering::Relaxed),
-                "custom" => PROFILE_LOCKED.store(false, Ordering::Relaxed),
-                _ => {}
-            },
+            "profile_mode" => apply_profile_mode(v),
             "fps_limit" => apply_env_fps_limit(v),
             "output_resolution" => if let Some((w, h)) = v.split_once(['x', 'X'])
                 && let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>())
@@ -479,11 +485,7 @@ fn format_conf(s: &OverlayState) -> String {
     } else {
         "auto".to_owned()
     };
-    let profile_mode = if PROFILE_LOCKED.load(Ordering::Relaxed) {
-        console
-    } else {
-        "custom"
-    };
+    let profile_mode = if PROFILE_LOCKED.load(Ordering::Relaxed) { console } else if PROFILE_WHISKEY.load(Ordering::Relaxed) { "whiskey" } else { "custom" };
     let mut out = format!(
         "# Boxon in-game overlay configuration\n\
          present_mode = {}\n\
@@ -2071,6 +2073,82 @@ precision = 2
             let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
             st.conf_path_override = None;
         }
+        RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whiskey_profile_mode_preserves_non_1_to_1_knobs_457() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "vkback-cfg-whiskey-457-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf_path = dir.join("overlay.conf");
+        std::fs::write(
+            &conf_path,
+            "console_profile = series-s\n\
+             profile_mode = whiskey\n\
+             output_resolution = 1920x1080\n\
+             render_scale = 0.50\n\
+             fps_limit = uncapped\n\
+             present_mode = immediate\n\
+             present_filter = blit\n\
+             rt_enabled = false\n\
+             shadow_scale = half\n\
+             mip_drop = 1\n\
+             quad_sample_fades = off\n\
+             vrs_mode = native\n",
+        )
+        .unwrap();
+
+        {
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            *st = OverlayState {
+                initialized: true,
+                conf_path_override: Some(conf_path.clone()),
+                ..Default::default()
+            };
+        }
+        INIT_DONE.store(true, Ordering::Release);
+        // Start from locked state to prove `profile_mode = whiskey` unlocks 1:1 overrides.
+        PROFILE_LOCKED.store(true, Ordering::Relaxed);
+        PROFILE_WHISKEY.store(false, Ordering::Relaxed);
+
+        assert!(reload_from_disk());
+        assert!(!PROFILE_LOCKED.load(Ordering::Relaxed), "whiskey must not enable 1:1 PROFILE_LOCKED");
+        assert!(PROFILE_WHISKEY.load(Ordering::Relaxed));
+        assert!(!rt_enabled(), "whiskey must preserve rt_enabled = false");
+        assert_eq!(shadow_scale_pct(), 50, "whiskey must preserve shadow_scale = half");
+        assert_eq!(mip_drop(), 1, "whiskey must preserve mip_drop = 1");
+        assert!(!quad_sample_fades(), "whiskey must preserve quad_sample_fades = off");
+        assert_eq!(present_filter(), PresentFilter::Blit, "whiskey must preserve present_filter = blit");
+        assert_eq!(present_mode(), PresentModeChoice::Immediate);
+        assert_eq!(vrs_mode(), crate::dev::vrs::VrsMode::Native);
+        assert_eq!(fps_limit(), 0);
+        assert!((f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed)) - 0.50).abs() < 1e-4);
+
+        let formatted = {
+            let st = state().lock().unwrap_or_else(|e| e.into_inner());
+            format_conf(&st)
+        };
+        assert!(formatted.contains("profile_mode = whiskey\n"), "{formatted}");
+        assert!(formatted.contains("console_profile = series-s\n"), "{formatted}");
+
+        // Restore clean test state.
+        {
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            st.conf_path_override = None;
+        }
+        PROFILE_LOCKED.store(false, Ordering::Relaxed);
+        PROFILE_WHISKEY.store(false, Ordering::Relaxed);
+        RT_ENABLED.store(true, Ordering::Relaxed);
+        SHADOW_SCALE_PCT.store(100, Ordering::Relaxed);
+        MIP_DROP.store(0, Ordering::Relaxed);
+        QUAD_SAMPLE_FADES.store(true, Ordering::Relaxed);
+        PRESENT_FILTER.store(PresentFilter::Scale as u8, Ordering::Relaxed);
         RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&dir);
     }

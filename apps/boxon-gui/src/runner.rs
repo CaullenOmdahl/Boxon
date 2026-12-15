@@ -1810,16 +1810,17 @@ impl LaunchPlan {
                 if cfg.rt_enabled { "1" } else { "0" }.to_owned(),
             ));
         }
-        // INVARIANT (#214): always push an explicit `VKB_VRS_MODE`; PortWatch and the locked Series
-        // profiles run `native` (the console's own shading), only Custom may choose `off`.
-        let vrs_mode = if is_pw || cfg.locked_profile().is_some() {
+        // INVARIANT (#214, #457): always push an explicit `VKB_VRS_MODE`; PortWatch and the locked
+        // 1:1 Series profiles force `native` (the console's own shading), while Whiskey also sets
+        // `vrs_mode = "native"` explicitly and Custom may choose `off`.
+        let vrs_mode = if is_pw || cfg.is_console_locked_profile() {
             "native"
         } else {
             crate::config::normalize_vrs_mode(&cfg.vrs_mode)
         };
         env.push(("VKB_VRS_MODE".to_owned(), vrs_mode.to_owned()));
-        // INVARIANT (#211): Always push explicit `VKB_DYNAMIC_PROFILE` (`off` | `30` | `45` | `60`);
-        // PortWatch and locked Series S/X profiles force `"off"` (Rules 8 & 10).
+        // INVARIANT (#211, #457): Always push explicit `VKB_DYNAMIC_PROFILE` (`off` | `30` | `45` | `60`);
+        // PortWatch and built-in profiles (`series-s`, `series-x`, `whiskey`) force `"off"` (Rules 8 & 10).
         let dyn_prof = if is_pw || cfg.locked_profile().is_some() {
             "off"
         } else {
@@ -1837,10 +1838,10 @@ impl LaunchPlan {
             "BOXON_DS_LIGHTBAR".to_owned(),
             crate::config::normalize_controller_lightbar(&cfg.controller_lightbar).to_owned(),
         ));
-        // INVARIANT (#219): always push an explicit `BOXON_XDSP`; PortWatch and the locked Series
-        // profiles run the console's convolution reverb (`on`), only Custom may choose `bypass`
-        // (a dry mix). `boxon-hle::modules::dsp` reads it when the title connects to the DSP.
-        let xdsp = if is_pw || cfg.locked_profile().is_some() || cfg.xdsp_reverb {
+        // INVARIANT (#219, #457): always push an explicit `BOXON_XDSP`; PortWatch and the locked
+        // 1:1 Series profiles run the console's convolution reverb (`on`), while Whiskey (non-1:1)
+        // and Custom honor `cfg.xdsp_reverb` (`bypass` when `false`).
+        let xdsp = if is_pw || cfg.is_console_locked_profile() || cfg.xdsp_reverb {
             "on"
         } else {
             "bypass"
@@ -4411,5 +4412,47 @@ INVALID_LINE
                 );
             }
         }
+    }
+
+    #[test]
+    fn whiskey_profile_exports_exact_non_1_to_1_runtime_env_457() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("title.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let boxon = dir.path().join("boxon-release.exe");
+        std::fs::write(&boxon, b"MZ").unwrap();
+
+        let mut cfg = crate::config::GlobalConfig::default();
+        assert!(cfg.apply_locked_profile("whiskey"));
+        let eff = EffectiveConfig::resolve(&cfg, None);
+        let rt = RuntimePaths {
+            boxon_bin: boxon,
+            host_boxon_bin: None,
+            runner_bin: Some(PathBuf::from("/usr/bin/wine")),
+            compat_data_path: None,
+            compat_client_path: None,
+            umem_so: None,
+            vk_store_bin: None,
+        };
+        let plan = LaunchPlan::build_warm_and_run_commands(&rt, &exe, None, &eff);
+        let env_get = |k: &str| {
+            plan.env
+                .iter()
+                .rev()
+                .find(|(ek, _)| ek == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(env_get("BOXON_PROFILE_MODE"), Some("whiskey"));
+        assert_eq!(env_get("BOXON_CONSOLE"), Some("series-s"));
+        assert_eq!(env_get("BOXON_OUTPUT"), Some("1920x1080"));
+        assert_eq!(env_get("BOXON_RENDER_SCALE"), Some("0.50"));
+        assert_eq!(env_get("BOXON_RT"), Some("0"));
+        assert_eq!(env_get("BOXON_XDSP"), Some("bypass"));
+        assert_eq!(env_get("VKB_QUAD_SAMPLE_FADES"), Some("off"));
+        assert_eq!(env_get("VKB_UPSCALER"), Some("bilinear"));
+        assert_eq!(env_get("VKB_PRESENT_MODE"), Some("immediate"));
+        assert_eq!(env_get("BOXON_FRAME_INTERVAL_MS"), Some("0"));
+        assert_eq!(env_get("VKB_VRS_MODE"), Some("native"));
+        assert_eq!(env_get("VKB_DYNAMIC_PROFILE"), Some("off"));
     }
 }

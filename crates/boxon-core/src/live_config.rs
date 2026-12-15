@@ -189,7 +189,8 @@ pub struct OverlayDefaults {
     pub output_resolution: Option<(u32, u32)>,
     pub console_profile: Option<String>,
     /// `series-s` / `series-x` when the launcher wrote a locked native profile,
-    /// `custom` otherwise. `None` for an older or hand-written file.
+    /// `whiskey` for the non-1:1 max-FPS profile (#457), `custom` otherwise.
+    /// `None` for an older or hand-written file.
     pub profile_mode: Option<String>,
     pub render_scale: Option<f32>,
     pub fps_limit: Option<u32>,
@@ -259,7 +260,7 @@ pub fn parse_overlay_conf(text: &str) -> OverlayDefaults {
             }
             "profile_mode" => {
                 let lower = v.to_ascii_lowercase();
-                if matches!(lower.as_str(), "series-s" | "series-x" | "custom") {
+                if matches!(lower.as_str(), "series-s" | "series-x" | "whiskey" | "custom") {
                     out.profile_mode = Some(lower);
                 }
             }
@@ -734,6 +735,27 @@ fps_limit = 60
             Some("custom")
         );
         assert_eq!(parse_overlay_conf("profile_mode = nonsense").profile_mode, None);
+    }
+
+    #[test]
+    fn parses_whiskey_profile_mode_and_preserves_series_s_console_457() {
+        let d = parse_overlay_conf(
+            "console_profile = series-s\n\
+             profile_mode = whiskey\n\
+             output_resolution = 1920x1080\n\
+             render_scale = 0.50\n\
+             fps_limit = uncapped\n",
+        );
+        assert_eq!(d.console_profile.as_deref(), Some("series-s"));
+        assert_eq!(d.profile_mode.as_deref(), Some("whiskey"));
+        assert_eq!(d.output_resolution, Some((1920, 1080)));
+        assert_eq!(d.render_scale, Some(0.50));
+        assert_eq!(d.fps_limit, Some(0));
+        assert!(!d.fps_limit_native);
+        assert_eq!(
+            parse_overlay_conf("profile_mode = WHISKEY").profile_mode.as_deref(),
+            Some("whiskey")
+        );
     }
 
     #[test]

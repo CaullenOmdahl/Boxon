@@ -63,7 +63,7 @@ usage() {
 Usage: $0 [options]
   --no-build               Skip rebuilding libvkback_unix.so
   --fast                   Use [profile.fast] when rebuilding libvkback_unix.so
-  --preset NAME            Preset defaults: bare, series-s, series-x, max
+  --preset NAME            Preset defaults: bare, whiskey (non-1:1 max FPS), series-s, series-x, max
   --data-dir PATH          Source BOXON_DATA_DIR (staged into out-dir when set)
   --save-slot SLOT         Stage only save slot SLOT (e.g. SARC0006) + Player/Settings
   --output WxH             Output resolution (1280x720, 1920x1080, 2560x1440, 3840x2160)
@@ -152,7 +152,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -n "$PRESET" ]] && ! boxon_apply_preset "$PRESET"; then
-  echo "[smoke-gate] ERROR: unknown --preset '$PRESET' (expected bare, series-s, series-x, max)" >&2
+  echo "[smoke-gate] ERROR: unknown --preset '$PRESET' (expected bare, whiskey, series-s, series-x, max)" >&2
   exit 2
 fi
 

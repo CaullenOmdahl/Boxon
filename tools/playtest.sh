@@ -4,7 +4,7 @@
 # skip, no screenshot, texcheck or gpuprof (nothing that drains or serializes a queue) and no time
 # limit. The run ends when the title exits, its window is closed, or Ctrl-C in this terminal.
 #
-# Usage: tools/playtest.sh --preset series-x|series-s|bare [options]; --help lists them.
+# Usage: tools/playtest.sh --preset series-x|series-s|whiskey|bare [options]; --help lists them.
 #
 # Run directory: ~/.cache/boxon-vulkan/playtest/<YYYYMMDD-HHMMSS>-<preset>/
 #   lat.txt (VKB_LAT), autorun.txt (world clock), vk.log, portwatch.csv, sched.txt (schedsamp.py),
@@ -31,8 +31,8 @@ OUT_ROOT="$HOME/.cache/boxon-vulkan/playtest"
 
 usage() {
   cat <<EOF
-Usage: $0 --preset series-x|series-s|bare [options]
-  --preset NAME          series-x (4K@0.67), series-s (1080p@0.67), bare (1080p@0.50, RT off)
+Usage: $0 --preset series-x|series-s|whiskey|bare [options]
+  --preset NAME          series-x (4K@0.67), series-s (1080p@0.67), whiskey (non-1:1 max-FPS 960x544), bare (1080p@0.50, RT off)
   --output WxH           Override output resolution (e.g. 2560x1440, 1920x1080)
   --data-dir PATH        Saves to play with, written to as you play (default: $DATA_DIR)
   --title PATH           Path to the guest executable (default: BOXON_TITLE_EXE, else the launcher's library)
@@ -64,8 +64,8 @@ done
 die() { echo "[playtest] ERROR: $*" >&2; exit 2; }
 
 case "$PRESET" in
-  series-x|series-s|bare) ;;
-  *) die "--preset must be series-x, series-s or bare" ;;
+  series-x|series-s|whiskey|bare) ;;
+  *) die "--preset must be series-x, series-s, whiskey or bare" ;;
 esac
 case "$MINI_HUD" in
   off|compact|detailed) ;;
