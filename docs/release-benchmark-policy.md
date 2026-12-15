@@ -1,6 +1,6 @@
 # Release Benchmark Policy
 
-Every tagged release (`v*`) must pass a full benchmark sweep across all four standard presets and update [README.md](../README.md) before the release tag is cut.
+Every tagged **minor (`vX.Y.0`) and major (`vX.0.0`)** release must pass a full benchmark sweep across the standard presets and update [README.md](../README.md) before the release tag is cut. Patch releases (`vX.Y.Z`, `Z > 0`) use the fix-verified gate (`tools/ci-local.sh`, `cargo xtask policy`, and targeted live `smoke-gate.sh` + `VKB_LIVE_SHOT` verification) without requiring a full multi-preset sweep.
 
 ## Rule
 
