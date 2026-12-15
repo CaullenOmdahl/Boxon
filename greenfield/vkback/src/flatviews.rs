@@ -36,10 +36,12 @@ pub(crate) const FLAT_PAST: u32 = FLAT_VIEWS + 1;
 /// `spv_pass::flatbda` (default on; `VKB_FLAT_BDA=0` opts out) once in `main`'s entry block.
 pub(crate) const FLAT_BDA_INFO: u32 = FLAT_PAST + 1;
 const FLAT_BDA_INFO_BYTES: u64 = 32;
-/// Size of the permanently unbound sparse null-slice buffer (`4 GiB`): covers every possible
-/// `u32` dword offset (`dw << 2 < 4 GiB`) with zero physical VRAM, returning `0` on loads and
-/// dropping stores under `residencyNonResidentStrict` whenever `slice >= FLAT_VIEWS`.
-const FLAT_BDA_NULL_BYTES: u64 = 1u64 << 32;
+/// Size of the permanently unbound sparse null-slice buffer (`8 GiB + 64 KiB`): rounding
+/// `null_da` up to a `4 GiB` boundary (`null_da_4g`) guarantees `[null_da_4g, null_da_4g + 4 GiB
+/// + 64 KiB)` stays strictly inside this buffer on every Vulkan driver with zero physical VRAM,
+/// returning `0` on loads and dropping stores under `residencyNonResidentStrict` whenever
+/// `slice >= FLAT_VIEWS` (including `DirectMode::FullBase` offsets `< 64 KiB`).
+const FLAT_BDA_NULL_BYTES: u64 = (2u64 << 32) + (1u64 << 16);
 /// The count's per-shader table (boxon-vkshader `FLAT_PAST_TABLE`, `FLAT_PAST_ENTRIES`): from this byte,
 /// entries of four dwords by container id: count, id, a recent address (low, high).
 pub(crate) const FLAT_PAST_TABLE: u32 = 64;
@@ -90,10 +92,12 @@ impl VulkanBackend {
         }
         // INVARIANT (#228): `spv_pass::flatbda` loads `[window_da, null_slice_da]` from slot
         // `mem_base + FLAT_BDA_INFO` through either binding 4 (read-only) or binding 5 (writable).
-        // `null_slice_da` is a 4 GiB permanently unbound sparse buffer (`0` bytes VRAM) so out-of-
-        // window accesses (`slice >= FLAT_VIEWS`) read zeros and drop writes without GPUVM faults,
-        // while keeping per-element BDA offsets purely linear for RADV `global_load_dwordx4`
-        // auto-vectorization.
+        // `null_slice_da` is rounded up to a 4 GiB boundary inside an `8 GiB + 64 KiB` permanently
+        // unbound sparse buffer (`0` bytes VRAM) so out-of-window accesses (`slice >= FLAT_VIEWS`,
+        // plus `DirectMode::FullBase` offsets `< 64 KiB`) read zeros and drop writes without GPUVM
+        // faults. When both `window_da` and `null_da_4g` have low 32 bits == 0 (`BIAS_REQUEST` is
+        // `0xffff_a000_0000_0000`), `flatbda` packs `(lo & !3, hi_sel)` directly with zero 64-bit
+        // carry-add; otherwise `set_aligned_4g(false)` falls back cleanly to the general add path.
         let null_res = unsafe {
             self.d.create_shared_buffer(
                 FLAT_BDA_NULL_BYTES,
@@ -106,11 +110,13 @@ impl VulkanBackend {
                 let null_da = unsafe {
                     self.d.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(null_buf))
                 };
+                let null_da_4g = (null_da + 0xffff_ffff) & !0xffff_ffff;
+                let aligned_4g = (da & 0xffff_ffff) == 0 && (null_da_4g & 0xffff_ffff) == 0;
                 match self.d.buffer_readback(FLAT_BDA_INFO_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER) {
                     Ok(b) => {
                         // SAFETY: host-visible and FLAT_BDA_INFO_BYTES (32) long; no GPU work names it yet.
                         unsafe {
-                            let header = [da, null_da, 0u64, 0u64];
+                            let header = [da, null_da_4g, 0u64, 0u64];
                             std::ptr::copy_nonoverlapping(header.as_ptr().cast::<u8>(), b.ptr, FLAT_BDA_INFO_BYTES as usize);
                         }
                         for binding in [4u32, 5] {
@@ -119,6 +125,7 @@ impl VulkanBackend {
                         }
                         self.pipes.flat_bda = Some(b);
                         self.pipes.flat_bda_null = Some(null_buf);
+                        crate::spv_pass::flatbda::set_aligned_4g(aligned_4g);
                         crate::spv_pass::flatbda::set_runtime_ready(true);
                     }
                     Err(e) => {
@@ -211,5 +218,18 @@ mod tests {
         let (start, len) = view_range(FLAT_VIEWS - 1);
         assert_eq!(start + len, 1 << 37, "the last view ends with the window");
         assert!(len < u64::from(u32::MAX), "a view fits a descriptor's range");
+    }
+
+    #[test]
+    fn null_slice_buffer_covers_4g_aligned_window_plus_direct_offset_228() {
+        for null_da in [0x1_0000_0000u64, 0x1_0000_0004, 0x1_0001_0000, 0x1_ffff_fffc] {
+            let null_da_4g = (null_da + 0xffff_ffff) & !0xffff_ffff;
+            assert_eq!(null_da_4g & 0xffff_ffff, 0);
+            assert!(null_da_4g >= null_da);
+            assert!(
+                null_da_4g + (1u64 << 32) + (1u64 << 16) <= null_da + FLAT_BDA_NULL_BYTES,
+                "4 GiB null slice + 64 KiB FullBase offset must stay within FLAT_BDA_NULL_BYTES"
+            );
+        }
     }
 }

@@ -89,12 +89,22 @@ const DIRECT_MAX_BYTE_OFF: u32 = 1 << 16;
 
 /// Cache salt folded into `pipejob::post_translation_pass_hash` when `VKB_FLAT_BDA=0` opts out.
 const CACHE_SALT_OFF: u32 = 0x4244_4130;
+/// Cache salt folded into `pipejob::post_translation_pass_hash` when 4 GiB-aligned direct BDA
+/// packing (`win_lo == 0 && null_lo == 0`) is active.
+const CACHE_SALT_4G: u32 = 0x4244_4132;
 
 /// Runtime readiness gate updated by `flatviews::write_flat_views`: defaults to `true` for offline
 /// tools (`vk-xlcost`, `vk-store bake-pipelines`), and is flipped to `false` if a live session has
 /// no sparse `title_window()` or fails to allocate the `FLAT_BDA_INFO` / null-slice buffers so a
 /// shader never dereferences device address `0`.
 static RUNTIME_READY: AtomicBool = AtomicBool::new(true);
+
+/// Whether both `window_da` and `null_slice_da` are 4 GiB-aligned (`low 32 bits == 0`).
+/// Defaults to `true` for offline tools (`umem::BIAS_REQUEST` is `0xffff_a000_0000_0000` and
+/// `flatviews::write_flat_views` rounds `null_da_4g` up to a 4 GiB boundary); updated at runtime
+/// by `write_flat_views` so any driver that ignores low-32 alignment on `title_window` falls back
+/// cleanly to the general 64-bit add path.
+static ALIGNED_4G: AtomicBool = AtomicBool::new(true);
 
 /// Rewrite summary returned by [`apply`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +117,16 @@ pub(crate) struct Stats {
 /// Records whether `write_flat_views` succeeded in populating `mem_base + FLAT_BDA_INFO`.
 pub(crate) fn set_runtime_ready(ready: bool) {
     RUNTIME_READY.store(ready, Relaxed);
+}
+
+/// Records whether `window_da` and `null_slice_da` both have low 32 bits equal to zero.
+pub(crate) fn set_aligned_4g(aligned: bool) {
+    ALIGNED_4G.store(aligned, Relaxed);
+}
+
+/// Returns `true` when `window_da` and `null_slice_da` are both 4 GiB-aligned.
+pub(crate) fn aligned_4g() -> bool {
+    ALIGNED_4G.load(Relaxed)
 }
 
 /// Returns `true` unless `VKB_FLAT_BDA=0|false|off` is set in the process environment.
@@ -124,11 +144,18 @@ pub(crate) fn enabled() -> bool {
     env_enabled() && RUNTIME_READY.load(Relaxed)
 }
 
-/// Returns a non-zero cache salt when `VKB_FLAT_BDA=0` opts out, or `0` on the default path.
-// INVARIANT (#228): Folded into `pipejob::post_translation_pass_hash()` so default-on
-// (`VKB_FLAT_BDA=1`/unset) and opt-out (`VKB_FLAT_BDA=0`) never collide in `VkPipelineCache`.
+/// Returns the cache salt for the active flat-BDA mode.
+// INVARIANT (#228): Folded into `pipejob::post_translation_pass_hash()` so default-on 4 GiB-aligned
+// (`VKB_FLAT_BDA=1`/unset + `ALIGNED_4G`), unaligned fallback, and opt-out (`VKB_FLAT_BDA=0`) never
+// collide in `VkPipelineCache`.
 pub(crate) fn active_cache_salt() -> u32 {
-    if env_enabled() { 0 } else { CACHE_SALT_OFF }
+    if !env_enabled() {
+        CACHE_SALT_OFF
+    } else if aligned_4g() {
+        CACHE_SALT_4G
+    } else {
+        0
+    }
 }
 
 /// Applies the `memory_flat` BDA pass when enabled and runtime `FLAT_BDA_INFO` is ready.
@@ -198,6 +225,10 @@ fn decode_str(words: &[u32]) -> String {
 /// Otherwise `code` is rewritten in-place with updated ID bound and valid `PhysicalStorageBuffer64`
 /// instructions passing `spirv-val --target-env vulkan1.3`.
 pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
+    apply_with_aligned_4g(code, aligned_4g())
+}
+
+pub(crate) fn apply_with_aligned_4g(code: &mut Cow<'_, [u32]>, use_aligned_4g: bool) -> Stats {
     if code.len() < 5 || code[0] != 0x0723_0203 {
         return Stats::default();
     }
@@ -779,6 +810,8 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
         id
     };
 
+    let need_full_da = !use_aligned_4g || ssbo_mode.values().any(|m| matches!(m, DirectMode::SliceFallback));
+
     // Pre-allocate IDs for the hoisted `FlatBdaInfo` load (`win_lo/hi`, `null_lo/hi`,
     // `win_da`, `null_da`) and per-ssbo bounds-selected `slice_base`.
     let win_lo_id = alloc();
@@ -865,6 +898,17 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
             let fs = cand_ssbos[&ws[2]];
             let sbase = slice_base_of[&fs.ssbo_id];
             match ssbo_mode[&fs.ssbo_id] {
+                DirectMode::HiBaseOnly { hi8, .. } if use_aligned_4g => {
+                    // INVARIANT (#228): `window_da` and `null_da_4g` both have low 32 bits == 0,
+                    // so `sbase` is just the selected high 32-bit dword (`in_win ? win_hi + hi8 :
+                    // null_hi`); each element packs `uvec2(lo & !3, sbase)` directly with zero
+                    // 64-bit carry-add (`v_add_co_u32` / `v_add_co_ci_u32`).
+                    let in_win = alloc();
+                    let w_hi = alloc();
+                    push_inst(&mut out, OP_ULESS_THAN, &[bool_ty, in_win, hi8, c_direct_hi_lim]);
+                    push_inst(&mut out, OP_IADD, &[uint_ty, w_hi, win_hi_id, hi8]);
+                    push_inst(&mut out, OP_SELECT, &[uint_ty, sbase, in_win, w_hi, null_hi_id]);
+                }
                 DirectMode::HiBaseOnly { hi8, .. } => {
                     // `in_win ? pack64(win_lo, win_hi + hi8) : pack64(null_lo, null_hi)`.
                     // Adding `hi8 << 32` only touches the high 32 bits (zero carry from low),
@@ -879,6 +923,23 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
                     push_inst(&mut out, OP_SELECT, &[uint_ty, b_lo, in_win, win_lo_id, null_lo_id]);
                     push_inst(&mut out, OP_SELECT, &[uint_ty, b_hi, in_win, w_hi, null_hi_id]);
                     push_inst(&mut out, OP_COMPOSITE_CONSTRUCT, &[uvec2_ty, b_vec, b_lo, b_hi]);
+                    push_inst(&mut out, OP_BITCAST, &[ulong_ty, sbase, b_vec]);
+                }
+                DirectMode::FullBase { hi8, lo } if use_aligned_4g => {
+                    // INVARIANT (#228): `window_da` and `null_da_4g` both have low 32 bits == 0,
+                    // and `null_buf` is `8 GiB + 64 KiB` so `pack64(lo & !3, null_hi) + off`
+                    // (`off < 64 KiB`) stays strictly inside `null_buf` with zero 64-bit carry-add
+                    // on the base address.
+                    let in_win = alloc();
+                    let w_hi = alloc();
+                    let hi_sel = alloc();
+                    let lo_al = alloc();
+                    let b_vec = alloc();
+                    push_inst(&mut out, OP_ULESS_THAN, &[bool_ty, in_win, hi8, c_direct_hi_lim]);
+                    push_inst(&mut out, OP_IADD, &[uint_ty, w_hi, win_hi_id, hi8]);
+                    push_inst(&mut out, OP_SELECT, &[uint_ty, hi_sel, in_win, w_hi, null_hi_id]);
+                    push_inst(&mut out, OP_BITWISE_AND, &[uint_ty, lo_al, lo, c_u_not3]);
+                    push_inst(&mut out, OP_COMPOSITE_CONSTRUCT, &[uvec2_ty, b_vec, lo_al, hi_sel]);
                     push_inst(&mut out, OP_BITCAST, &[ulong_ty, sbase, b_vec]);
                 }
                 DirectMode::FullBase { hi8, lo } => {
@@ -921,6 +982,15 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
             let elem = cand_elems[&eid];
             let sbase = slice_base_of[&elem.ssbo_id];
             match ssbo_mode[&elem.ssbo_id] {
+                DirectMode::HiBaseOnly { lo, .. } if use_aligned_4g => {
+                    let lo_al = alloc();
+                    let vec_id = alloc();
+                    let addr = alloc();
+                    push_inst(&mut out, OP_BITWISE_AND, &[uint_ty, lo_al, lo, c_u_not3]);
+                    push_inst(&mut out, OP_COMPOSITE_CONSTRUCT, &[uvec2_ty, vec_id, lo_al, sbase]);
+                    push_inst(&mut out, OP_BITCAST, &[ulong_ty, addr, vec_id]);
+                    push_inst(&mut out, OP_CONVERT_UTOPTR, &[psb_uint_ptr_ty, eid, addr]);
+                }
                 DirectMode::HiBaseOnly { lo, .. } => {
                     let lo_al = alloc();
                     let lo64 = alloc();
@@ -980,8 +1050,17 @@ pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
             push_inst(&mut out, OP_IADD, &[uint_ty, info_slot, mem_base_id, c_bda_slot]);
             push_inst(&mut out, OP_EXT_INST, &[uint_ty, info_idx, glsl_ext, GLSL_UMIN, info_slot, c_heap_max]);
             push_inst(&mut out, OP_ACCESS_CHAIN, &[info_ssbo.ssbo_ptr_ty, info_ssbo_id, info_ssbo.var_id, info_idx]);
-            emit_u64_pair(&mut out, &mut alloc, info_ssbo_id, c_u0, c_u1, win_lo_id, win_hi_id, win_da_id);
-            emit_u64_pair(&mut out, &mut alloc, info_ssbo_id, c_u2, c_u3, null_lo_id, null_hi_id, null_da_id);
+            if need_full_da {
+                emit_u64_pair(&mut out, &mut alloc, info_ssbo_id, c_u0, c_u1, win_lo_id, win_hi_id, win_da_id);
+                emit_u64_pair(&mut out, &mut alloc, info_ssbo_id, c_u2, c_u3, null_lo_id, null_hi_id, null_da_id);
+            } else {
+                let p_win_hi = alloc();
+                let p_null_hi = alloc();
+                push_inst(&mut out, OP_ACCESS_CHAIN, &[info_elem_ptr_ty, p_win_hi, info_ssbo_id, c_u0, c_u1]);
+                push_inst(&mut out, OP_LOAD, &[uint_ty, win_hi_id, p_win_hi]);
+                push_inst(&mut out, OP_ACCESS_CHAIN, &[info_elem_ptr_ty, p_null_hi, info_ssbo_id, c_u0, c_u3]);
+                push_inst(&mut out, OP_LOAD, &[uint_ty, null_hi_id, p_null_hi]);
+            }
         }
     }
 
@@ -1405,34 +1484,52 @@ mod tests {
         };
 
         validate(&m);
-        let mut cow = Cow::Borrowed(&m[..]);
-        let st = apply(&mut cow);
-        assert_eq!(st, Stats { ssbos_rewritten: 2, loads_rewritten: 3, stores_rewritten: 1 });
-        validate(&cow);
+        let mut cow_4g = Cow::Borrowed(&m[..]);
+        let st_4g = apply_with_aligned_4g(&mut cow_4g, true);
+        assert_eq!(st_4g, Stats { ssbos_rewritten: 2, loads_rewritten: 3, stores_rewritten: 1 });
+        validate(&cow_4g);
 
-        // Verify direct-VA path emitted OpCompositeConstruct + OpBitcast (pack64) and no u64(slice) << 31.
-        let mut saw_pack = false;
-        let mut u64_consts = HashMap::new();
-        let mut ulong_ty = None;
-        let mut i = 5;
-        while i < cow.len() {
-            let op = cow[i] & 0xffff;
-            let len = (cow[i] >> 16) as usize;
-            let ws = &cow[i..i + len];
-            if op == OP_TYPE_INT && len == 4 && ws[2] == 64 {
-                ulong_ty = Some(ws[1]);
+        let mut cow_unaligned = Cow::Borrowed(&m[..]);
+        let st_unaligned = apply_with_aligned_4g(&mut cow_unaligned, false);
+        assert_eq!(st_unaligned, Stats { ssbos_rewritten: 2, loads_rewritten: 3, stores_rewritten: 1 });
+        validate(&cow_unaligned);
+
+        // Count 64-bit OpIAdd instructions and verify pack64 + zero u64(slice) << 31 on both modes.
+        let count_u64_iadd = |words: &[u32]| -> (bool, usize) {
+            let mut saw_pack = false;
+            let mut u64_iadds = 0usize;
+            let mut u64_consts = HashMap::new();
+            let mut ulong_ty = None;
+            let mut i = 5;
+            while i < words.len() {
+                let op = words[i] & 0xffff;
+                let len = (words[i] >> 16) as usize;
+                let ws = &words[i..i + len];
+                if op == OP_TYPE_INT && len == 4 && ws[2] == 64 {
+                    ulong_ty = Some(ws[1]);
+                }
+                if op == OP_CONSTANT && len == 5 && Some(ws[1]) == ulong_ty {
+                    u64_consts.insert(ws[2], u64::from(ws[3]) | (u64::from(ws[4]) << 32));
+                }
+                if op == OP_COMPOSITE_CONSTRUCT {
+                    saw_pack = true;
+                }
+                if op == OP_IADD && len == 5 && Some(ws[1]) == ulong_ty {
+                    u64_iadds += 1;
+                }
+                if op == OP_SHIFT_LEFT_LOGICAL && len == 5 && u64_consts.get(&ws[4]) == Some(&31) {
+                    panic!("direct-VA path must not emit u64(slice) << 31");
+                }
+                i += len;
             }
-            if op == OP_CONSTANT && len == 5 && Some(ws[1]) == ulong_ty {
-                u64_consts.insert(ws[2], u64::from(ws[3]) | (u64::from(ws[4]) << 32));
-            }
-            if op == OP_COMPOSITE_CONSTRUCT {
-                saw_pack = true;
-            }
-            if op == OP_SHIFT_LEFT_LOGICAL && len == 5 && u64_consts.get(&ws[4]) == Some(&31) {
-                panic!("direct-VA path must not emit u64(slice) << 31");
-            }
-            i += len;
-        }
-        assert!(saw_pack, "expected pack64 OpCompositeConstruct on direct-VA path");
+            (saw_pack, u64_iadds)
+        };
+        let (saw_pack_4g, u64_iadds_4g) = count_u64_iadd(&cow_4g);
+        let (saw_pack_un, u64_iadds_un) = count_u64_iadd(&cow_unaligned);
+        assert!(saw_pack_4g && saw_pack_un, "expected pack64 OpCompositeConstruct on both direct-VA modes");
+        // 4G-aligned mode eliminates the 2 base 64-bit OpIAdds (HiBaseOnly elem + FullBase base),
+        // keeping only the 2 non-zero constant element offsets (+16 and +20 bytes).
+        assert_eq!(u64_iadds_4g, 2);
+        assert_eq!(u64_iadds_un, 4);
     }
 }
