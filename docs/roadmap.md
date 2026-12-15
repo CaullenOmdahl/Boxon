@@ -29,13 +29,25 @@ flowchart TB
 
 Boxon's GitHub milestones follow a **capability-gated** scheme rather than a fixed countdown to `v1.0.0`:
 
-- **`v0.x.0` (`v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, …):** Focused incremental development and tuning waves, ordered **top-down by active critical path** so each wave peels the dominant ceiling before attacking masked work (`AGENTS.md` Rule 17):
-  - **`v0.8.0`:** Tail-latency & console parity wave (VRS `#214`, quad sample mask fades `#215`, batched demotion migrations `#235`, CPU-only sparse-bind skip `#236`, `#228` audit/TLAS fix).
-  - **`v0.9.0`:** GPU-wall wave (`28.5 ms/f`, 61.6% of Series X frame time) — host-to-GPU submission bubbles (`#258` `inter_cb_gap` + transfer-queue overlap) and hot compute shader SGPR spills (`#259` exec-mask guard re-derivation).
-  - **`v0.10.0`:** CPU-ceiling & remaining streaming wave — GPU-driven descriptor scatter (`#209`, `8.5 ms/f`) and lazy/copy-only GPU sparse binding (`#260`).
-  - **`v0.11.0`:** Visual, display, audio, and input fidelity wave — linear-light 2-plane UI (`#216`), HDR10 (`#217`), `XDsp` reverb (`#219`), Opus pitch-ramp (`#221`), and impulse triggers (`#222`).
-- **`v1.0.0`:** Not a sequential version number after `v0.9.0` — it represents reaching a **100% playable state** (complete core Xbox Series X|S hardware, GDK, audio, input, and visual parity).
-- **`v1.x`:** Post-1.0 enhancements beyond core Xbox Series X|S parity (e.g., closed-loop DRS governor, native Windows host Vulkan backend, Apple Silicon portability, XMP mods).
+- **`v0.x.0` (`v0.5.0`–`v0.15.x`, …):** Focused incremental development and tuning waves, ordered **top-down by active critical path** so each wave peels the dominant ceiling before attacking masked work (`AGENTS.md` Rule 17):
+  - **`v0.8.0`–`v0.11.0`:** Tail-latency & console parity (VRS `#214`, quad sample mask fades `#215`, submission overlap `#258`, exec-mask spills `#259`), linear-light 2-plane UI (`#216`), HDR10 (`#217`), `XDsp` reverb (`#219`), Opus pitch-ramp (`#221`), and impulse triggers (`#222`).
+  - **`v0.12.0`–`v0.15.x`:** Native Slint **Pit Wall** unified Desktop/Leanback/Quick Menu shell (`#339`, `#405`), audio DSP `memtype=7` fix (`#310`), UMA/APU runtime fast-path (`#362`), and continuous `#228` shader/dispatch waterfall reductions (`REGIONS`, BVH box lowering, `flatbda`).
+- **`v1.0.0`:** Capability-gated release representing a **100% playable, desktop-ready state** meeting every formal gate below.
+- **`v1.x`:** Post-1.0 enhancements beyond core desktop parity (handheld/APU live sign-off, XMP mods `#229`, Apple Silicon `#230`, GPU descriptor scatter `#209`, non-SSE4a/locale peripheral matrix, hardware RT default).
+
+---
+
+## `v1.0.0` Release Gates
+
+Every gate below must pass before tagging `v1.0.0` (in addition to [release-benchmark-policy.md](release-benchmark-policy.md) and `cargo xtask policy`):
+
+| Gate | Requirement | Tracking |
+|---|---|---|
+| **1. Platforms & GPUs** | Full **Linux (AMD)** + **Native Windows (AMD Adrenalin & NVIDIA)** desktop dGPU parity live-verified on real hardware (`0` faults, clean swapchain present, working launcher & Quick Menu). *(Integrated APUs / Handhelds deferred to `v1.x`.)* | `#449` (`#70`, `#378`, `#339`) |
+| **2. Performance Floor** *(reference rig: RX 6800 16 GB / 5900X)* | Console-parity 30 FPS lockable: **`Series X` (`4K @ 0.67×`, RT on) `>= 30 FPS` p50 & `>= 24 FPS` 1% low**; **`Series S` `>= 35 FPS` p50**; zero major streaming hitches; full `tools/bench-scenarios.sh` sweep + README update with no uninvestigated regression. | `#228`, `#233` |
+| **3. Stability, Visual & Audio Soak** | **30–60 min** live soak across cutscenes, open world, driving, save/load, and mid-save Quick Menu Quit (`#397`); **`0` crashes, `0` GPUVM faults, `0` dropped lists, `0` unresolved targets, `0.0 s` warm PSO stalls, `texcheck_dirty = 0`**; `0` open P0/P1 visual/audio bugs; live **SDR + HDR10** visual sign-off. | `#449` (`#397`) |
+| **4. First-Run UX & Distribution** | Zero-friction install: **`#373` one-click managed Wine/Proton runtime installer** on Linux (backed by a published `CaullenOmdahl/boxon-radv-runtime` versioned release + SHA-256 manifest), standalone Windows `boxon-gui.exe` + native `vkback`, working in-app auto-updater, verified portable Linux & Windows packages, and primary controller (**Xbox / DualSense**) live sign-off (`#284`, `#296`, `#394`). | `#373`, `#449` |
+| **5. `v1.x` Boundary (Non-Blocking)** | Explicitly deferred out of `v1.0.0`: Handheld/APU live sign-off (`#362`, `#272`, Leanback), XMP mods (`#229`), Apple Silicon (`#230`), GPU descriptor scatter (`#209`), steady-state TLAS readback (`#270`, unless needed for Gate 2), shelved-masked queue (`#450`), non-SSE4a Intel (`#271`), AZERTY/QWERTZ (`#274`), and Switch Pro/IMU calibration (`#297`). | `v1.x` milestone, `#449`, `#450` |
 
 ---
 
@@ -60,17 +72,16 @@ Boxon's GitHub milestones follow a **capability-gated** scheme rather than a fix
 3. **Native Windows Vulkan Backend (`#30` — *Planned*):**
    - Support native `VirtualAlloc2` unified memory + `VK_EXT_external_memory_host` + in-process `vkback` bridge on Windows 10/11 (zero Wine/Proton required on Windows).
 
-### Phase 3 — Developer Runtime & Workload Launcher GUI (`#42` — *In Progress*, `P3`)
-1. **Launcher Shell (`apps/boxon-gui` — *In Progress*):**
-   - Multi-title desktop GUI built with **Tauri 2** (Rust backend + web frontend) acting as a parent controller that spawns `boxon run` as an isolated child workload process for clean restarts, live log streaming, and GPU-fault recovery.
-2. **Core Launcher Capabilities (*In Progress*):**
-   - **Workload Library:** Scan user workload directories via `MicrosoftGame.config`, display Title ID / GDK generation / compatibility status / runtime stats, and trigger 1-click per-workload `boxon warm` shader pre-compilation.
-   - **Global + Per-Workload Settings Inheritance (`boxon.toml` + `profiles/<title_id>.toml`):** Configure Backend (`Vulkan`/`D3D12`), Console Tier (`Series X`/`Series S`), Resolution, Render Scale, Upscaler, FPS Cap, Present Mode, AF/CAS, Streaming Budget, Display / Gamescope, `BOXON_XUID` (`#39`), and advanced developer overrides.
-   - **Extensions & Hooks Tab:** Declarative toggle cards generated from optional external `TitleProfile` / `ConfigSchema` manifests.
-   - **Universal `XGameSave` & Benchmark Tabs:** Container browser/backup/import/export and per-workload FPS / frame-time / VRAM / draw-count comparison charts.
-3. **Single-Artifact Distribution (*Planned*):**
-   - **Windows:** Single standalone `boxon.exe` (post-`#30`).
-   - **Linux / SteamOS:** Self-contained AppImage / Flatpak bundling `boxon.exe` + `libvkback_unix.so` with automatic Proton/Wine runtime detection.
+### Phase 3 — Unified Pit Wall Launcher & Quick Menu (`#339`, `#405` — *Implemented*, `#373` — *In Progress*)
+1. **Native Slint Shell (`apps/boxon-gui` + `crates/boxon-ui` — *Implemented*):**
+   - Native Slint **Pit Wall** Desktop, 10-foot Leanback, and in-game Quick Menu (`OverlayShm`) shell acting as a parent controller that spawns `boxon` as an isolated child process (`ProcessSupervisor`) with clean restarts, live log streaming, and GPU-fault recovery.
+2. **Core Launcher Capabilities (*Implemented*):**
+   - **Workload Library:** Scan user workload directories via `MicrosoftGame.config` (with package artwork `#358`), display Title ID / status / measured FPS, and trigger 1-click per-workload shader pre-compilation.
+   - **Global + Per-Workload Settings & Portable Presets:** Configure Console Tier (`Series X`/`Series S`), Resolution, Render Scale, Upscaler, FPS Cap, Present Mode, AF/Sharpen, Streaming Budget, Display / Gamescope, Dynamic Profile governor (`#211`), controller mapping/prompt styles, and measured Vulkan Auto-Tune.
+   - **Universal `XGameSave` & Diagnostics:** Safe save backup/restore/import and opt-in telemetry / hardware diagnostics export.
+3. **Zero-Friction Distribution (`#373` — *In Progress for `v1.0.0`*):**
+   - **Linux:** One-click managed Wine/Proton runtime installer in `boxon-gui` backed by versioned `CaullenOmdahl/boxon-radv-runtime` releases, alongside portable tarballs, `.deb`/`.rpm`/Arch packages, and in-app auto-updates.
+   - **Windows:** Standalone `boxon-gui.exe` + native `vkback` (`os_win.rs`, zero Wine/Proton required).
 
 ### Phase 4 — D3D12.X Hardware Breadth (`#45`, `P3`)
 1. **Ray Tracing (`DXR 1.1` — *Software Lowering Implemented / Hardware Acceleration Planned*):**
