@@ -183,6 +183,16 @@ impl Live {
         // heavy part runs on a helper thread); it may only start at the telemetry window.
         let td = crate::tick::Tick::now();
         self.be.step_vram_demotion(demote_tick, &mut *self.log);
+        if let Some(sh) = self.be.srvshadow.clone() {
+            let done = self.be.sync.done_serial;
+            if demote_tick || self.stats.presents.is_multiple_of(15) {
+                if sh.reclaim_under_pressure(done) > 0 {
+                    self.be.srv_shadow_retry_slots();
+                }
+            } else {
+                sh.reap_retired_slabs(done);
+            }
+        }
         self.be.pf("present: VRAM demotion planner step", td);
         if let Some(base) = crate::envc!("VKB_LIVE_SHOT").ok().map(std::ffi::OsStr::new).map(std::path::PathBuf::from) {
             // RenderDoc (ENABLE_VULKAN_RENDERDOC_CAPTURE=1): while `<shot>.rdc` exists, one frame
