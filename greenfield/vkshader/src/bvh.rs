@@ -875,4 +875,90 @@ pub(crate) mod tests {
         assert!(!guard.step());
         assert!(guard.aborted());
     }
+
+    /// Regression test for `#228`: the packed 64-bit `vertex_map` shift and
+    /// `dz` sign-bit XOR used by `emit::intersect::bvh_triangle` match
+    /// `bvh::vertex_map` and `bvh::triangle` across all triangle kinds, axes,
+    /// signs, edge hits, zero-direction rays, and NaNs.
+    #[test]
+    fn bvh_triangle_packed_vertex_map_and_sign_flip_match_reference_228() {
+        let packed = u64::from(vertex_map(0))
+            | (u64::from(vertex_map(1)) << 16)
+            | (u64::from(vertex_map(2)) << 32)
+            | (u64::from(vertex_map(3)) << 48);
+        for kind in 0..4u32 {
+            let map = (packed >> (kind << 4)) as u32;
+            for n in 0..4u32 {
+                assert_eq!(
+                    (map >> (n << 2)) & 0xf,
+                    (vertex_map(kind) >> (n << 2)) & 0xf,
+                    "kind={kind} n={n}"
+                );
+            }
+        }
+        let no_swap = |p: &[[f32; 3]; 3], ray: &Ray| -> [f32; 4] {
+            let d = ray.direction;
+            let size = d.map(f32::abs);
+            let kz = if size[0] >= size[1] {
+                if size[0] >= size[2] { 0 } else { 2 }
+            } else if size[1] >= size[2] {
+                1
+            } else {
+                2
+            };
+            let (kx, ky) = ((kz + 1) % 3, (kz + 2) % 3);
+            let flip = d[kz].to_bits() & 0x8000_0000;
+            let sz = ray.inverse[kz];
+            let (sx, sy) = (d[kx] * sz, d[ky] * sz);
+            let sheared = |v: &[f32; 3]| {
+                let r = [
+                    v[0] - ray.origin[0],
+                    v[1] - ray.origin[1],
+                    v[2] - ray.origin[2],
+                ];
+                (r[kx] - sx * r[kz], r[ky] - sy * r[kz], sz * r[kz])
+            };
+            let (ax, ay, az) = sheared(&p[0]);
+            let (bx, by, bz) = sheared(&p[1]);
+            let (cx, cy, cz) = sheared(&p[2]);
+            let u = cx * by - cy * bx;
+            let v = ax * cy - ay * cx;
+            let w = bx * ay - by * ax;
+            let behind = u < 0.0 || v < 0.0 || w < 0.0;
+            let before = u > 0.0 || v > 0.0 || w > 0.0;
+            let det = u + (v + w);
+            let t = (u * az + v * bz) + w * cz;
+            let ahead = det > 0.0 && t >= 0.0 || det < 0.0 && t <= 0.0;
+            if !(behind && before) && ahead {
+                [t, det, v, w].map(|x| f32::from_bits(x.to_bits() ^ flip))
+            } else {
+                MISS
+            }
+        };
+        let rays = [
+            Ray::new([0.25, -0.5, 0.0], [0.0625, 0.125, 1.0], 100.0),
+            Ray::new([0.25, -0.5, 10.0], [-0.0625, -0.125, -1.0], 100.0),
+            Ray::new([0.0, 0.0, 10.0], [0.0, 0.0, -1.0], 100.0),
+            Ray::new([-1.0, -1.0, 10.0], [0.0, 0.0, -1.0], 100.0),
+            Ray::new([10.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 100.0),
+            Ray::new([0.0, 10.0, 0.0], [0.0, -1.0, 0.0], 100.0),
+            Ray::new([0.0, 0.0, 0.0], [0.0, 0.0, -0.0], 100.0),
+            Ray::new([0.0, 0.0, 0.0], [0.0, 0.0, f32::NAN], 100.0),
+        ];
+        for (idx, ray) in rays.iter().enumerate() {
+            let expected = triangle(&TRIANGLE, ray);
+            let got = no_swap(&TRIANGLE, ray);
+            for k in 0..4 {
+                if expected[k] == 0.0 {
+                    assert_eq!(got[k], 0.0, "ray {idx} lane {k}: {got:?} vs {expected:?}");
+                } else {
+                    assert_eq!(
+                        got[k].to_bits(),
+                        expected[k].to_bits(),
+                        "ray {idx} lane {k}: {got:?} vs {expected:?}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -26,7 +26,7 @@
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
 //! box node, 16 for a 16-bit one, 10 for a triangle.
 
-use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
+use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
 use crate::resource::BvhNodes;
 
@@ -492,16 +492,23 @@ impl<'a> Lower<'a> {
         let first = self.s.m.bin(c, Bin::Sub, first, j);
         let first = self.s.m.bin(c, Bin::And, first, k3);
         // The node's vertices the triangle is made of, four bits each.
-        let (k0, k1) = (k(self, 0), k(self, 1));
-        let maps: [V; 4] = std::array::from_fn(|n| k(self, bvh::vertex_map(n as u32)));
-        let (is0, is1, is2) = (
-            self.s.m.cmp(c, pred::EQ, kind, k0),
-            self.s.m.cmp(c, pred::EQ, kind, k1),
-            self.s.m.cmp(c, pred::EQ, kind, k2),
-        );
-        let map = self.s.m.select(c, is2, maps[2], maps[3]);
-        let map = self.s.m.select(c, is1, maps[1], map);
-        let map = self.s.m.select(c, is0, maps[0], map);
+        // INVARIANT (#228): `kind` is guaranteed 0..=3 in `bvh_triangle`
+        // (`is_triangle = kind < 4`). Packing the four 12-bit vertex maps
+        // (0x210, 0x231, 0x432, 0x042) into one 64-bit constant at 16-bit
+        // strides replaces 3 compares + 3 selects + 3 SGPR masks per site
+        // while preserving `(map >> (n << 2)) & 15` (and zero for nibble 3).
+        let packed_maps = u64::from(bvh::vertex_map(0))
+            | (u64::from(bvh::vertex_map(1)) << 16)
+            | (u64::from(bvh::vertex_map(2)) << 32)
+            | (u64::from(bvh::vertex_map(3)) << 48);
+        let i64t = self.s.m.int(64);
+        let packed = self.s.m.int_const(i64t, packed_maps as i64);
+        let k4 = k(self, 4);
+        let map_shift = self.s.m.bin(c, Bin::Shl, kind, k4);
+        let map_shift64 = self.s.m.cast(c, Cast::ZExt, map_shift, i64t);
+        let map64 = self.s.m.bin(c, Bin::LShr, packed, map_shift64);
+        let map = self.s.m.cast(c, Cast::Trunc, map64, self.s.t.i32);
+        self.s.flags |= flags::INT64;
         let mut p = Vec::with_capacity(3);
         for n in [first, i, j] {
             let nibble = self.s.m.bin(c, Bin::Shl, n, k2);
@@ -534,22 +541,21 @@ impl<'a> Lower<'a> {
             let rest = l.s.m.select(c, z1, q[(1 + n) % 3], q[(2 + n) % 3]);
             l.s.m.select(c, z0, q[n % 3], rest)
         };
+        // INVARIANT (#228): Swapping (x, y) when `dz < 0.0` negates every
+        // 2D cross product (`u, v, w`), `det`, and `t` while leaving `inside`
+        // and `ahead` invariant (and `dz == -0.0` or `NaN` always misses).
+        // Skipping the 8 per-axis `backwards` selects and XORing `[t, det, v, w]`
+        // with `dz`'s sign bit at the end preserves hit/miss and signed outputs.
         let dz = pick(self, ray.direction, 0);
-        let backwards = self.s.m.cmp(c, pred::OLT, dz, fzero);
-        // (x, y, z) of `q`: the two after the largest axis, swapped for a
-        // ray that runs backwards along it.
-        let axes = |l: &mut Self, q: [V; 3]| {
-            let (x, y) = (pick(l, q, 1), pick(l, q, 2));
-            [
-                l.s.m.select(c, backwards, y, x),
-                l.s.m.select(c, backwards, x, y),
-                pick(l, q, 0),
-            ]
-        };
-        let d = axes(self, ray.direction);
+        let dz_bits = self.as_int(dz);
+        let sign_bit = self.s.m.i32(0x8000_0000);
+        let flip = self.s.m.bin(c, Bin::And, dz_bits, sign_bit);
+        let axes = |l: &mut Self, q: [V; 3]| [pick(l, q, 1), pick(l, q, 2), pick(l, q, 0)];
+        let dx = pick(self, ray.direction, 1);
+        let dy = pick(self, ray.direction, 2);
         let sz = pick(self, ray.inverse, 0);
-        let sx = self.s.m.bin(c, Bin::Mul, d[0], sz);
-        let sy = self.s.m.bin(c, Bin::Mul, d[1], sz);
+        let sx = self.s.m.bin(c, Bin::Mul, dx, sz);
+        let sy = self.s.m.bin(c, Bin::Mul, dy, sz);
         let mut sheared = Vec::with_capacity(3);
         for r in p {
             let r = axes(self, r);
@@ -601,11 +607,12 @@ impl<'a> Lower<'a> {
         let back = self.s.m.bin(c, Bin::And, back, back_ahead);
         let ahead = self.s.m.bin(c, Bin::Or, front, back);
         let hit = self.s.m.bin(c, Bin::And, inside, ahead);
-        let miss = bvh::MISS.map(|f| self.s.m.f32(f.to_bits()));
+        let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
         let out = [t, det, v, w];
         std::array::from_fn(|n| {
-            let f = self.s.m.select(c, hit, out[n], miss[n]);
-            self.as_int(f)
+            let bits = self.as_int(out[n]);
+            let bits = self.s.m.bin(c, Bin::Xor, bits, flip);
+            self.s.m.select(c, hit, bits, miss[n])
         })
     }
 }
