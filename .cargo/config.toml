@@ -1,2 +1,8 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# INVARIANT (#479): Statically link the MSVC CRT (/MT) for all x86_64-pc-windows-msvc builds
+# (release binaries and xwin test binaries) so clean Windows installs without vc_redist never
+# fail before main() with 0xC0000135 (STATUS_DLL_NOT_FOUND for VCRUNTIME140.dll / MSVCP140.dll).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

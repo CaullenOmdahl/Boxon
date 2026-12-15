@@ -176,7 +176,7 @@ Run **`boxon-gui`** (or pass `--leanback` for the 10-foot TV/controller shell), 
 ### Windows (Native)
 
 1. Download **`boxon-windows-x86_64.zip`** from the [GitHub Releases](https://github.com/CaullenOmdahl/Boxon/releases) page and extract the entire folder somewhere writable (for example `C:\Boxon\`). The archive includes `boxon-gui.exe`, `boxon.exe`, and the Windows shader toolchain (`vk-store.exe`, `translate-dir.exe`, `rect-gs.exe`, `dxil-probe.exe`, `dxil-spirv-c-shared.dll`) side-by-side so no manual placement is required.
-2. Ensure you have a current **AMD RDNA2 or newer** GPU with **AMD Adrenalin Vulkan 1.3** drivers installed and the Microsoft Visual C++ Redistributable (x64).
+2. Ensure you have a current **AMD RDNA2 or newer** GPU with **AMD Adrenalin Vulkan 1.3** drivers installed (the MSVC CRT is statically linked, so no Visual C++ Redistributable install is required).
 3. Launch **`boxon-gui.exe`**, point it at your user-supplied D3D12.X executable, pick a preset (or run **Auto-Tune**), and click **Continue**.
 
 Boxon runs natively on Windows (`os_win` Vulkan backend + `Windows.Gaming.Input` / HID controller support, no Wine required).

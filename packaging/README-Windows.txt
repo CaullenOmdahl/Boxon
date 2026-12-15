@@ -17,8 +17,7 @@ Prerequisites
   - AMD Radeon (Adrenalin)
   - NVIDIA GeForce (Game Ready / Studio)
   - Intel Arc / Xe Graphics
-- Microsoft Visual C++ Redistributable 2015-2022 (x64) if not already
-  installed on your system.
+  (The MSVC C runtime is statically linked; no separate Visual C++ Redistributable install is required.)
 
 Included Files
 --------------
