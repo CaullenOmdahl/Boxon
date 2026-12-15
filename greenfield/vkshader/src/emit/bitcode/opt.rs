@@ -593,6 +593,43 @@ impl Module {
         }
     }
 
+    /// True when `v`'s 32-bit pattern (as an IEEE-754 `f32`) is guaranteed to
+    /// be a normal finite non-zero float (neither ±0, subnormal, ±Inf, nor NaN),
+    /// so it cannot flush to zero even under FTZ/DAZ.
+    pub(crate) fn finite_nonzero_f32(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k.is_normal();
+        }
+        if let Some((32, bits)) = self.int_k(v) {
+            return f32::from_bits(bits as u32).is_normal();
+        }
+        let V::Inst(i) = v else { return false };
+        let Some(depth) = depth.checked_sub(1) else { return false };
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, x) => self.finite_nonzero_f32(*x, depth),
+            Op::Select(_, a, b) => {
+                self.finite_nonzero_f32(*a, depth) && self.finite_nonzero_f32(*b, depth)
+            }
+            Op::Bin(Bin::Xor, a, b) => {
+                (self.int_k(*b) == Some((32, 0x8000_0000)) && self.finite_nonzero_f32(*a, depth))
+                    || (self.int_k(*a) == Some((32, 0x8000_0000))
+                        && self.finite_nonzero_f32(*b, depth))
+            }
+            Op::Bin(Bin::And, a, b) => {
+                (self.int_k(*b) == Some((32, 0x7fff_ffff)) && self.finite_nonzero_f32(*a, depth))
+                    || (self.int_k(*a) == Some((32, 0x7fff_ffff))
+                        && self.finite_nonzero_f32(*b, depth))
+            }
+            Op::Call(_, args) => {
+                matches!(args.first().and_then(|op| self.int_k(*op)), Some((_, 6)))
+                    && args
+                        .get(1)
+                        .is_some_and(|x| self.finite_nonzero_f32(*x, depth))
+            }
+            _ => false,
+        }
+    }
+
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {

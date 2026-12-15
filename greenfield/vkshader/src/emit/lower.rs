@@ -1678,6 +1678,60 @@ mod tests {
     }
 
     #[test]
+    fn legacy_multiplies_with_one_finite_factor_keep_rdna_fmin_pattern_on_rdna() {
+        // v_cvt_f32_u32 v2, v1: v2 is finite whatever v1 holds; v1 is unknown.
+        let cvt = 0x7E00_0000 | 2 << 17 | 0x006 << 9 | 257;
+        let run = |rdna_bits: u32, body: &[u32]| {
+            super::wave_analysis::TEST_RDNA.with(|bits| {
+                bits.set(Some(rdna_bits));
+                let lowered = lowers_valu_lowered(body).expect("lower");
+                bits.set(None);
+                lowered
+            })
+        };
+        let plain = run(super::rdna::LEGACY, &[cvt, 0x08 << 25 | 1 << 9 | 258]);
+        let legacy_rdna = run(super::rdna::LEGACY, &[cvt, 0x07 << 25 | 1 << 9 | 258]);
+        let legacy_off = run(0, &[cvt, 0x07 << 25 | 1 << 9 | 258]);
+        // On RDNA, one-finite-factor legacy_mul keeps `fmin(|a|, |b|) == 0`
+        // (FAbs + FMin + OEQ + select) so RADV NIR lowers it to a single
+        // `v_mul_legacy_f32` instruction (#228), whereas off-RDNA uses the
+        // one-comparison shape without FAbs/FMin.
+        assert_eq!(legacy_rdna.selects, plain.selects + 1);
+        assert_eq!(legacy_rdna.cmp_preds.len(), plain.cmp_preds.len() + 1);
+        assert!(
+            legacy_rdna.op_names.iter().any(|n| n == "unary.f32")
+                && legacy_rdna.op_names.iter().any(|n| n == "binary.f32"),
+            "expected FAbs + FMin intrinsics for RDNA fmulz, got {:?}",
+            legacy_rdna.op_names
+        );
+        assert!(
+            !legacy_off.op_names.iter().any(|n| n == "binary.f32"),
+            "off-RDNA one-finite-factor legacy_mul should not emit FMin"
+        );
+    }
+
+    #[test]
+    fn legacy_multiplies_with_nonzero_select_skip_guard_while_zero_arm_keeps_it() {
+        // v_cmp_le_f32_e32 vcc, 0, v1 (VOPC op 0x03: 0x7C06_0280)
+        let cmp = 0x7C00_0000 | (0x03 << 17) | (1 << 9) | 128;
+        // VOP3 v_cndmask_b32_e64 v2, -1.0 (243), 1.0 (242), vcc_lo (106):
+        // both arms are normal finite non-zero floats.
+        let sel_pm1_w0 = 0xD501_0002u32;
+        let sel_pm1_w1 = 243u32 | (242 << 9) | (106 << 18);
+        let plain_pm1 = lowers_valu_off_rdna(&[cmp, sel_pm1_w0, sel_pm1_w1, 0x08 << 25 | 1 << 9 | 258]);
+        let legacy_pm1 = lowers_valu_off_rdna(&[cmp, sel_pm1_w0, sel_pm1_w1, 0x07 << 25 | 1 << 9 | 258]);
+        assert_eq!(legacy_pm1.selects, plain_pm1.selects);
+        assert_eq!(legacy_pm1.cmp_preds.len(), plain_pm1.cmp_preds.len());
+
+        // VOP3 v_cndmask_b32_e64 v2, 0.0 (128), 1.0 (242), vcc_lo (106):
+        // one arm can be 0.0, so the zero guard MUST be kept.
+        let sel_01_w1 = 128u32 | (242 << 9) | (106 << 18);
+        let plain_01 = lowers_valu_off_rdna(&[cmp, sel_pm1_w0, sel_01_w1, 0x08 << 25 | 1 << 9 | 258]);
+        let legacy_01 = lowers_valu_off_rdna(&[cmp, sel_pm1_w0, sel_01_w1, 0x07 << 25 | 1 << 9 | 258]);
+        assert_eq!(legacy_01.selects, plain_01.selects + 1);
+    }
+
+    #[test]
     fn buffer_cache_invalidations_lower_as_no_ops() {
         // MUBUF opcode 0x071/0x072 with no data operand: the title asks the
         // host to invalidate its cached view of a buffer.
