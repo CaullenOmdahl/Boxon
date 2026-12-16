@@ -5,11 +5,12 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub mod census;
 mod guard_forward;
 mod guarded_facts;
+mod lds_bounds;
 pub mod opt;
 pub mod pairs;
 mod reuse;
@@ -235,6 +236,11 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     pub(in crate::emit) tags: HashMap<u32, Tag>,
+    /// Synthetic `index < title_lds_dwords` comparisons emitted by `Lower::ds`
+    /// (`#228`). Populated unconditionally (independent of `census::enabled`)
+    /// so [`lds_bounds::fold`] only ever simplifies translator-emitted LDS
+    /// bounds checks.
+    pub(in crate::emit) lds_bounds: HashSet<u32>,
 }
 
 impl Module {
@@ -392,6 +398,15 @@ impl Module {
             && census::enabled()
         {
             self.tags.insert(i, tag);
+        }
+    }
+
+    /// Registers `v` as a synthetic `index < title_lds_dwords` comparison
+    /// emitted by `Lower::ds` so [`lds_bounds::fold`] can elide it when `index`
+    /// is statically proven in-bounds (`#228`).
+    pub fn mark_lds_bound(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.lds_bounds.insert(i);
         }
     }
 

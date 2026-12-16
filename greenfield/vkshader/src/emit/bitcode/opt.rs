@@ -269,7 +269,20 @@ pub(super) fn effect(f: &Func) -> Effect {
 
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.optimise_for(passes, None, None);
+    }
+
+    /// Runs the clean-up passes named in `passes`, additionally supplying
+    /// compute/mesh workgroup `threads` and `wave_size` so [`super::lds_bounds::fold`]
+    /// can statically elide in-bounds synthetic LDS checks (`#228`).
+    pub(crate) fn optimise_for(
+        &mut self,
+        passes: u32,
+        threads: Option<[u32; 3]>,
+        wave_size: Option<u32>,
+    ) {
         if passes & EXTRA != 0 && passes & FOLD != 0 {
             self.simplify_cfg();
         }
@@ -280,6 +293,12 @@ impl Module {
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
+                // INVARIANT (#228): after `merge`, so constant folding, CSE,
+                // and `FACTS` simplify address expressions first, and before
+                // `prune`, so folded LDS-write guards collapse immediately.
+                if passes & FOLD != 0 {
+                    changed |= super::lds_bounds::fold(self, threads, wave_size);
+                }
                 // INVARIANT (#228): after `merge`, so that one guard is one
                 // value (`REUSE`) when its selects are compared; the next
                 // round's `merge` folds what the forwarding exposed.
@@ -1115,6 +1134,17 @@ impl Module {
         for blk in blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
                 map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        // INVARIANT (#228): preserve synthetic LDS bounds tracking across CSE
+        // (`REUSE`) so deduplicated `index < limit` checks remain eligible for
+        // `lds_bounds::fold`.
+        if !self.lds_bounds.is_empty() {
+            let prev = std::mem::take(&mut self.lds_bounds);
+            for i in prev {
+                if let V::Inst(j) = resolve(&repl, V::Inst(i)) {
+                    self.lds_bounds.insert(j);
+                }
             }
         }
         true

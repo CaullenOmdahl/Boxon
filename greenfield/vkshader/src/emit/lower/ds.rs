@@ -359,18 +359,39 @@ impl<'a> Lower<'a> {
         // over 256 bins in LDS addressed by the thread's number in the whole dispatch;
         // 31 of 32 groups clear and read up to 32 KiB behind their 2.5 KiB.
         let limit = self.s.title_lds_dwords;
-        let dword = |l: &mut Self, bytes: u32| -> (V, V) {
+        // INVARIANT (#228): every synthetic `index < limit` check is registered
+        // via `mark_lds_bound` so `lds_bounds::fold` can prove it in-bounds
+        // without touching any title-authored comparison.
+        let dword_raw = |l: &mut Self, bytes: u32| -> (V, V) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
             let index = l.s.m.bin(c, Bin::LShr, at, two);
-            let lds = l.s.lds();
             let end = l.s.m.i32(limit);
             let inside = l.s.m.cmp(c, pred::IULT, index, end);
+            l.s.m.mark_lds_bound(inside);
+            (index, inside)
+        };
+        let dword = |l: &mut Self, bytes: u32| -> (V, V) {
+            let (index, inside) = dword_raw(l, bytes);
+            let c = l.cur;
+            let lds = l.s.lds();
             let last = l.s.m.i32(limit - 1);
             let index = l.s.m.select(c, inside, index, last);
             (l.s.m.element(c, lds, index), inside)
+        };
+        // Guaranteed power-of-2 byte alignment of the dynamic base address `a`,
+        // used to coalesce aligned multi-dword bounds checks (`w` in {2, 4}):
+        // when `a` and `off` are `4*w`-byte aligned and `limit % w == 0`,
+        // `idx0 = (a + off) >> 2` is a multiple of `w`, so `(a + off + 4*k) >> 2 == idx0 + k`
+        // with no wrap difference and `idx0 + k < limit` iff `idx0 < limit` for all `k in 0..w`.
+        let a_align = known_align_bytes(&self.s.m, a, 8);
+        let can_coalesce_element = |off: u32, w: u32| -> bool {
+            (w == 2 || w == 4)
+                && limit.is_multiple_of(w)
+                && off.is_multiple_of(4 * w)
+                && a_align >= 4 * w
         };
         // (a guard and "inside" together; what a read gives outside)
         let both = |l: &mut Self, guard: Option<V>, inside: V| -> V {
@@ -477,22 +498,54 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Some(rest) = name.strip_prefix("ds_read") {
-            let elements = if rest.starts_with('2') {
+            let mut elements = if rest.starts_with('2') {
                 pair(name)
             } else if matches!(rest, "_b32" | "_b64" | "_b96" | "_b128") {
                 vec![(offset, width(name))]
             } else {
                 return Err("an LDS read of bytes or halves");
             };
+            // Coalesce adjacent aligned `ds_read2_b32` pairs (`off1 == off0 + 4`)
+            // into a single 2-dword aligned check when valid.
+            if elements.len() == 2
+                && elements[0].1 == 1
+                && elements[1].1 == 1
+                && elements[0].0.checked_add(4) == Some(elements[1].0)
+                && can_coalesce_element(elements[0].0, 2)
+            {
+                elements = vec![(elements[0].0, 2)];
+            }
             let reg = dst_reg.ok_or("an LDS read result")?;
             let mut n = 0;
             for (off, w) in elements {
-                for k in 0..w {
-                    let (p, inside) = dword(self, off + 4 * k);
-                    let x = self.s.m.load(self.cur, p);
-                    let x = read(self, x, inside);
-                    self.write(inst, Reg::V(reg + n), x, guard);
-                    n += 1;
+                if can_coalesce_element(off, w) {
+                    let (idx0, inside) = dword_raw(self, off);
+                    let c = self.cur;
+                    let lds = self.s.lds();
+                    let safe_base = self.s.m.i32(limit - w);
+                    let base = self.s.m.select(c, inside, idx0, safe_base);
+                    for k in 0..w {
+                        let c = self.cur;
+                        let idx_k = if k == 0 {
+                            base
+                        } else {
+                            let step = self.s.m.i32(k);
+                            self.s.m.bin(c, Bin::Add, base, step)
+                        };
+                        let p = self.s.m.element(c, lds, idx_k);
+                        let x = self.s.m.load(c, p);
+                        let x = read(self, x, inside);
+                        self.write(inst, Reg::V(reg + n), x, guard);
+                        n += 1;
+                    }
+                } else {
+                    for k in 0..w {
+                        let (p, inside) = dword(self, off + 4 * k);
+                        let x = self.s.m.load(self.cur, p);
+                        let x = read(self, x, inside);
+                        self.write(inst, Reg::V(reg + n), x, guard);
+                        n += 1;
+                    }
                 }
             }
             return Ok(());
@@ -505,19 +558,56 @@ impl<'a> Lower<'a> {
             } else {
                 return Err("an LDS write of bytes or halves");
             };
-            let mut stores = Vec::new();
+            let mut groups: Vec<(u32, Vec<V>)> = Vec::with_capacity(elements.len());
             for (e, (off, w)) in elements.into_iter().enumerate() {
                 let vals = self.vgprs(inst, data.get(e).ok_or("an LDS write")?, w as u8)?;
-                for (k, x) in vals.into_iter().enumerate() {
-                    stores.push((off + 4 * k as u32, x));
-                }
+                groups.push((off, vals));
+            }
+            // Coalesce adjacent aligned `ds_write2_b32` pairs (`off1 == off0 + 4`)
+            // into one 2-dword guarded block so RADV can emit `ds_write_b64`.
+            if groups.len() == 2
+                && groups[0].1.len() == 1
+                && groups[1].1.len() == 1
+                && groups[0].0.checked_add(4) == Some(groups[1].0)
+                && can_coalesce_element(groups[0].0, 2)
+            {
+                let v1 = groups.pop().unwrap().1.pop().unwrap();
+                groups[0].1.push(v1);
             }
             let at = self.begin_guarded(guard);
-            for (off, x) in stores {
-                let (p, inside) = dword(self, off);
-                let here = self.begin_guarded(Some(inside));
-                self.s.m.store(self.cur, p, x);
-                self.end_guarded(here, &[]);
+            for (off, vals) in groups {
+                let w = vals.len() as u32;
+                if can_coalesce_element(off, w) {
+                    // INVARIANT (#228): aligned `w`-dword write shares one
+                    // `begin_guarded(Some(inside))` block with unclamped
+                    // `idx0 + k` indices (strictly `< limit` on every active
+                    // lane inside the branch), letting RADV keep `ds_write_b64/b128`.
+                    let (idx0, inside) = dword_raw(self, off);
+                    let here = self.begin_guarded(Some(inside));
+                    let lds = self.s.lds();
+                    for (k, x) in vals.into_iter().enumerate() {
+                        let c = self.cur;
+                        let idx_k = if k == 0 {
+                            idx0
+                        } else {
+                            let step = self.s.m.i32(k as u32);
+                            self.s.m.bin(c, Bin::Add, idx0, step)
+                        };
+                        let p = self.s.m.element(c, lds, idx_k);
+                        self.s.m.store(c, p, x);
+                    }
+                    self.end_guarded(here, &[]);
+                } else {
+                    for (k, x) in vals.into_iter().enumerate() {
+                        let (index, inside) = dword_raw(self, off + 4 * k as u32);
+                        let here = self.begin_guarded(Some(inside));
+                        let c = self.cur;
+                        let lds = self.s.lds();
+                        let p = self.s.m.element(c, lds, index);
+                        self.s.m.store(c, p, x);
+                        self.end_guarded(here, &[]);
+                    }
+                }
             }
             self.end_guarded(at, &[]);
             return Ok(());
@@ -673,5 +763,80 @@ impl<'a> Lower<'a> {
         let sd = snan(self, data);
         self.s.m.select(c, sd, qd, r)
     }
+}
 
+/// Evaluates a trivially constant `i32` expression in `m` (such as
+/// `valu_int::m31`'s `And(Const(4), Const(31))` before `Module::optimise` runs).
+fn const_u32_shallow(m: &super::bitcode::Module, v: V, depth: u8) -> Option<u32> {
+    use super::bitcode::{Const, Op};
+    match v {
+        V::Const(id) => match m.consts[id as usize].1 {
+            Const::Int(k) => Some(k as u32),
+            _ => None,
+        },
+        V::Inst(i) if depth > 0 => match m.insts[i as usize].op {
+            Op::Bin(Bin::And, a, b) => {
+                Some(const_u32_shallow(m, a, depth - 1)? & const_u32_shallow(m, b, depth - 1)?)
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                Some(const_u32_shallow(m, a, depth - 1)? | const_u32_shallow(m, b, depth - 1)?)
+            }
+            Op::Bin(Bin::Add, a, b) => Some(
+                const_u32_shallow(m, a, depth - 1)?
+                    .wrapping_add(const_u32_shallow(m, b, depth - 1)?),
+            ),
+            Op::Cast(super::bitcode::Cast::Bitcast, x) => const_u32_shallow(m, x, depth - 1),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Returns a guaranteed power-of-2 byte alignment (at least `1`, capped at `1 << 30`)
+/// for a 32-bit integer value `v` in `m` by inspecting known trailing zero bits.
+fn known_align_bytes(m: &super::bitcode::Module, v: V, depth: u8) -> u32 {
+    use super::bitcode::Op;
+    const MAX_ALIGN: u32 = 1 << 30;
+    if let Some(bits) = const_u32_shallow(m, v, 2) {
+        return if bits == 0 {
+            MAX_ALIGN
+        } else {
+            1u32 << bits.trailing_zeros().min(30)
+        };
+    }
+    if depth == 0 {
+        return 1;
+    }
+    let V::Inst(i) = v else {
+        return 1;
+    };
+    match m.insts[i as usize].op {
+        Op::Bin(Bin::Shl, a, b) => {
+            if let Some(k) = const_u32_shallow(m, b, 2)
+                && k < 32
+            {
+                let base = known_align_bytes(m, a, depth - 1);
+                let shift = (base.trailing_zeros() + k).min(30);
+                return 1u32 << shift;
+            }
+            1
+        }
+        Op::Bin(Bin::And, a, b) => {
+            known_align_bytes(m, a, depth - 1).max(known_align_bytes(m, b, depth - 1))
+        }
+        Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b) => {
+            known_align_bytes(m, a, depth - 1).min(known_align_bytes(m, b, depth - 1))
+        }
+        Op::Bin(Bin::Mul, a, b) => {
+            let shift = (known_align_bytes(m, a, depth - 1).trailing_zeros()
+                + known_align_bytes(m, b, depth - 1).trailing_zeros())
+            .min(30);
+            1u32 << shift
+        }
+        Op::Select(_, a, b) => {
+            known_align_bytes(m, a, depth - 1).min(known_align_bytes(m, b, depth - 1))
+        }
+        Op::Cast(super::bitcode::Cast::Bitcast, x) => known_align_bytes(m, x, depth - 1),
+        _ => 1,
+    }
 }

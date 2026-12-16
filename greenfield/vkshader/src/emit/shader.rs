@@ -652,7 +652,7 @@ impl Shader {
         let passes =
             super::shader_opt() & (super::bitcode::opt::MODULE | super::bitcode::opt::FORWARD);
         if passes != 0 {
-            self.m.optimise(passes);
+            self.m.optimise_for(passes, self.threads, self.wave_size);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
