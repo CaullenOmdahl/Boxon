@@ -1105,6 +1105,7 @@ mod tests {
             (SheetKind::PresetSave, "preset.save.name"),
             (SheetKind::PresetImport, "import.path"),
             (SheetKind::ReportProblem, "report.text"),
+            (SheetKind::ExtraArgs, "dev.extra-args.input"),
         ] {
             state.set_sheet(sheet_kind);
             for _ in 0..3 {

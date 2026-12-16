@@ -337,6 +337,74 @@ pub fn parse_mouse_overlay_conf(
     base.sanitized()
 }
 
+/// Live rumble gain in dB (`[-30.0, +6.0]`, with `<= -30.0` = true mute) shared between
+/// `overlay.conf` reloads, Quick Menu, and `boxon-hle::modules::dualsense_output` (`#540`).
+static HAPTICS_GAIN_INIT: AtomicBool = AtomicBool::new(false);
+static HAPTICS_GAIN_DB_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static HAPTICS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn sanitize_haptics_gain_db(gain_db: f32) -> f32 {
+    if !gain_db.is_finite() {
+        0.0
+    } else {
+        gain_db.clamp(-30.0, 6.0)
+    }
+}
+
+/// Initializes the live rumble gain in dB once at startup.
+pub fn init_haptics_gain_db(gain_db: f32) {
+    if !HAPTICS_GAIN_INIT.swap(true, Ordering::AcqRel) {
+        HAPTICS_GAIN_DB_BITS.store(sanitize_haptics_gain_db(gain_db).to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Applies an updated rumble gain in dB live (e.g. after Quick Menu toggles Vibration or updates
+/// `overlay.conf`) and bumps [`haptics_epoch`] (`#540`).
+pub fn apply_haptics_gain_db(gain_db: f32) {
+    HAPTICS_GAIN_INIT.store(true, Ordering::Release);
+    HAPTICS_GAIN_DB_BITS.store(sanitize_haptics_gain_db(gain_db).to_bits(), Ordering::Relaxed);
+    HAPTICS_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// Reads the current live rumble gain in dB, lazily seeding from `BOXON_HAPTICS_GAIN_DB` if
+/// [`init_haptics_gain_db`] has not run yet (`#540`).
+pub fn haptics_gain_db() -> f32 {
+    if !HAPTICS_GAIN_INIT.load(Ordering::Acquire) {
+        let seeded = crate::env::var("BOXON_HAPTICS_GAIN_DB")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        init_haptics_gain_db(seeded);
+    }
+    sanitize_haptics_gain_db(f32::from_bits(HAPTICS_GAIN_DB_BITS.load(Ordering::Relaxed)))
+}
+
+/// Monotonic counter incremented whenever [`apply_haptics_gain_db`] updates the live gain.
+pub fn haptics_epoch() -> u64 {
+    HAPTICS_EPOCH.load(Ordering::Acquire)
+}
+
+/// Parses `rumble_gain_db` from `overlay.conf` text on top of `base_gain_db` (`#540`).
+pub fn parse_haptics_overlay_conf(text: &str, mut base_gain_db: f32) -> f32 {
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim() == "rumble_gain_db" {
+            let v = v.trim();
+            if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("mute") {
+                base_gain_db = -30.0;
+            } else if let Ok(db) = v.parse::<f32>()
+                && db.is_finite()
+            {
+                base_gain_db = db;
+            }
+        }
+    }
+    sanitize_haptics_gain_db(base_gain_db)
+}
+
 /// Startup defaults parsed from `~/.config/boxon/overlay.conf`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OverlayDefaults {
@@ -1218,5 +1286,25 @@ sprint_mode = toggle
         assert!(mouse_stick_epoch() > before);
         assert_eq!(mouse_stick_config(), parsed);
         apply_mouse_stick(base);
+    }
+
+    #[test]
+    fn haptics_live_config_parses_and_updates_epoch_540() {
+        let prev = haptics_gain_db();
+        let before = haptics_epoch();
+        let muted = parse_haptics_overlay_conf("rumble_gain_db = -30.0\n", 0.0);
+        assert_eq!(muted, -30.0);
+        apply_haptics_gain_db(muted);
+        assert!(haptics_epoch() > before);
+        assert_eq!(haptics_gain_db(), -30.0);
+
+        let boosted = parse_haptics_overlay_conf("rumble_gain_db = 99.0\n", -30.0);
+        assert_eq!(boosted, 6.0);
+        let word_mute = parse_haptics_overlay_conf("rumble_gain_db = off\n", 0.0);
+        assert_eq!(word_mute, -30.0);
+        let preserved = parse_haptics_overlay_conf("present_mode = mailbox\n", -6.0);
+        assert_eq!(preserved, -6.0);
+
+        apply_haptics_gain_db(prev);
     }
 }
