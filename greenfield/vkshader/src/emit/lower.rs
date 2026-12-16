@@ -3199,4 +3199,147 @@ mod tests {
             "epilogue-only image_store after s_barrier must not mark handles coherent"
         );
     }
+
+    #[test]
+    fn split_norm_unorm_and_snorm_bit_exact_for_all_widths_228() {
+        // Exact integer IEEE-754 round-to-nearest-even of `a / d` for `0 <= a <= d <= 65535`.
+        let exact_div_f32_bits = |a: u32, d: u32| -> u32 {
+            if a == 0 {
+                return 0;
+            }
+            let (a64, d64) = (u64::from(a), u64::from(d));
+            let mut k = 0u32;
+            while (a64 << k) < d64 {
+                k += 1;
+            }
+            let mut e = -(k as i32);
+            let num = a64 << (23 + k);
+            let mut m = num / d64;
+            let rem = num % d64;
+            let twice = rem * 2;
+            if twice > d64 || (twice == d64 && (m & 1) != 0) {
+                m += 1;
+            }
+            if m == (1 << 24) {
+                m >>= 1;
+                e += 1;
+            }
+            (((e + 127) as u32) << 23) | ((m as u32) & 0x7F_FFFF)
+        };
+
+        // INVARIANT (#228): `a * 2^-w + a * lo` matches exact IEEE-754 round-to-nearest-even
+        // for every code of every Unorm width 1..=16, unfused or with either multiply FMA-fused,
+        // including exact 0.0 and 1.0 endpoints.
+        for w in 1..=16u32 {
+            let d = (1u32 << w) - 1;
+            let hi = (1.0 / f64::from(1u32 << w)) as f32;
+            let lo = (1.0 / f64::from(d) - 1.0 / f64::from(1u32 << w)) as f32;
+            for a in 0..=d {
+                let want = exact_div_f32_bits(a, d);
+                let af = a as f32;
+                let (unfused, fma1, fma2) = if w == 1 {
+                    (af, af, af)
+                } else {
+                    let x = af * hi;
+                    let y = af * lo;
+                    (x + y, af.mul_add(lo, x), af.mul_add(hi, y))
+                };
+                assert_eq!(unfused.to_bits(), want, "unorm w={w} a={a} unfused");
+                assert_eq!(fma1.to_bits(), want, "unorm w={w} a={a} fma1");
+                assert_eq!(fma2.to_bits(), want, "unorm w={w} a={a} fma2");
+            }
+        }
+
+        // INVARIANT (#228): `IMax(s, -top)` + `SiToFp` + `split_norm_f32` matches exact IEEE-754
+        // Snorm conversion for every code of every Snorm width 2..=17, including `-top - 1 -> -1.0`,
+        // `-top -> -1.0`, `0 -> +0.0`, `+top -> +1.0`.
+        for w in 2..=17u32 {
+            let bw = w - 1;
+            let top = (1i32 << bw) - 1;
+            let hi = (1.0 / f64::from(1u32 << bw)) as f32;
+            let lo = (1.0 / f64::from(top as u32) - 1.0 / f64::from(1u32 << bw)) as f32;
+            for sv in (-top - 1)..=top {
+                let want = if sv <= -top {
+                    (-1.0f32).to_bits()
+                } else if sv >= top {
+                    1.0f32.to_bits()
+                } else if sv < 0 {
+                    exact_div_f32_bits((-sv) as u32, top as u32) | 0x8000_0000
+                } else {
+                    exact_div_f32_bits(sv as u32, top as u32)
+                };
+                let clamped = sv.max(-top);
+                let af = clamped as f32;
+                let (unfused, fma1, fma2) = if w == 2 {
+                    (af, af, af)
+                } else {
+                    let x = af * hi;
+                    let y = af * lo;
+                    (x + y, af.mul_add(lo, x), af.mul_add(hi, y))
+                };
+                assert_eq!(unfused.to_bits(), want, "snorm w={w} sv={sv} unfused");
+                assert_eq!(fma1.to_bits(), want, "snorm w={w} sv={sv} fma1");
+                assert_eq!(fma2.to_bits(), want, "snorm w={w} sv={sv} fma2");
+            }
+        }
+    }
+
+    #[test]
+    fn format_load_split_norm_validates_spirv_and_avoids_integer_division_228() {
+        super::set_vkback_host();
+        // Representative UNORM/SNORM formats including 8, 10, 11, and 16-bit channels
+        // (11-bit formats previously triggered the 59-op `exact_norm` loop).
+        for &(format, count, label) in &[
+            (1u32, 1u32, "norm-8-unorm"),
+            (2, 1, "norm-8-snorm"),
+            (24, 2, "norm-16-16-snorm"),
+            (30, 3, "norm-11-11-10-unorm"),
+            (31, 3, "norm-11-11-10-snorm"),
+            (50, 4, "norm-10-10-10-2-unorm"),
+            (51, 4, "norm-10-10-10-2-snorm"),
+            (56, 4, "norm-8-8-8-8-unorm"),
+            (56, 2, "norm-8-8-8-8-unorm-xy"),
+            (65, 4, "norm-16-16-16-16-unorm"),
+        ] {
+            let mut words = vec![
+                0xBE83_0380,              // s_mov_b32 s3, 0
+                0xF408_0101, 0xFA00_0000, // s_load_dwordx4 s[4:7], s[2:3], 0
+                0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+                // tbuffer_load_format_{x,xy,xyz,xyzw} v[1:count], v0, s[4:7], 0 offen
+                0xE800_1000 | (format << 19) | ((count - 1) << 16),
+                0x8001_0100,
+            ];
+            for reg in 1..=count {
+                // ds_write_b32 v0, v<reg>
+                words.push(0xD834_0000);
+                words.push(reg << 8);
+            }
+            words.push(S_ENDPGM);
+            let uav = UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 2,
+            };
+            let layout = vec![
+                root(RootType::Constants, 0, 0),
+                root(RootType::Constants, 1, 1),
+                root(RootType::Table, 2, 2),
+            ];
+            let out = lower_with(&words, layout, vec![uav])
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            // SNORM uses dx.op.binary.i32 (IMax) for clamping the most-negative code;
+            // no format should emit integer division loops or bloat past 6 KiB.
+            assert!(
+                out.dxil.len() < 6144,
+                "{label}: split_norm DXIL unexpectedly large ({} B)",
+                out.dxil.len()
+            );
+            probe_and_validate_spirv(&out, label);
+        }
+    }
 }
