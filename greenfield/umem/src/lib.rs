@@ -31,6 +31,7 @@ pub mod loud;
 #[cfg_attr(windows, path = "os_win.rs")]
 mod os;
 pub mod timeline;
+pub use device::{DGC_EXT_NAME, RawDgcFeatures, probe_dgc_feature, query_dgc_caps};
 
 /// Environment variable that disables the broken OEM `VK_LAYER_AMD_switchable_graphics`
 /// implicit Vulkan 1.2 layer on Windows hybrid-GPU laptops (`#508`).
@@ -254,6 +255,32 @@ pub struct GpuLocation {
     pub device_address: u64,
     /// Bytes from the address to the end of the mapping it hit.
     pub remaining: u64,
+}
+
+/// Queried `VK_EXT_device_generated_commands` device capabilities (`#468`).
+///
+/// Populated only for `full_features` devices where both `VK_EXT_device_generated_commands`
+/// and `VK_KHR_maintenance5` are enabled and `deviceGeneratedCommands == VK_TRUE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DgcCaps {
+    /// True when `VK_EXT_device_generated_commands` is enabled with `deviceGeneratedCommands`.
+    pub supported: bool,
+    /// `VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT::dynamicGeneratedPipelineLayout`.
+    pub dynamic_pipeline_layout: bool,
+    /// `VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT::deviceGeneratedCommandsMultiDrawIndirectCount`.
+    pub multi_draw_indirect_count: bool,
+    /// `maxIndirectSequenceCount`.
+    pub max_indirect_sequence_count: u32,
+    /// `maxIndirectCommandsTokenCount`.
+    pub max_indirect_commands_token_count: u32,
+    /// `maxIndirectCommandsTokenOffset`.
+    pub max_indirect_commands_token_offset: u32,
+    /// `maxIndirectCommandsIndirectStride`.
+    pub max_indirect_commands_indirect_stride: u32,
+    /// `supportedIndirectCommandsShaderStages` bitmask.
+    pub supported_indirect_commands_shader_stages: u32,
+    /// `supportedIndirectCommandsInputModes` bitmask.
+    pub supported_indirect_commands_input_modes: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -666,6 +693,8 @@ pub struct Memory {
     pipeline_robustness: bool,
     /// `VK_EXT_memory_priority` enabled with `memoryPriority` feature active (#453).
     memory_priority: bool,
+    /// `VK_EXT_device_generated_commands` enabled with `deviceGeneratedCommands` feature active (#468).
+    dgc_caps: DgcCaps,
     compute_derivatives: derivatives::ComputeDerivatives,
     sparse_queue: vk::Queue,
     present_queue: Option<(vk::Queue, u32)>,

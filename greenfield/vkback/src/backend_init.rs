@@ -60,11 +60,33 @@ impl VulkanBackend {
             let samplers: Vec<vk::Sampler> = vec![];
             let mesh = ash::ext::mesh_shader::Device::new(&d.instance, &d.dev);
             let vk = tape::Tape::new(
-                tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone(), debug_utils: d.debug_utils.clone(), fsr: d.fsr.clone() },
+                tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone(), debug_utils: d.debug_utils.clone(), fsr: d.fsr.clone(), dgc: d.dgc.clone() },
                 d.pool,
                 d.family,
                 d.title_compute_tape_target(),
             );
+            // INVARIANT (#468): Initialize opt-in DGC state and publish `PIPE_DGC` before any
+            // graphics pipeline is built. Default-off (`VKB_DGC != "1"`) keeps `PIPE_DGC = false`.
+            let dgc_state = if dgc::enabled() && d.dgc.is_some() {
+                match dgc::DgcState::init(&d, pipe_layout) {
+                    Ok(st) => {
+                        pipejob::PIPE_DGC.store(true, std::sync::atomic::Ordering::Relaxed);
+                        eprintln!(
+                            "vkback: dgc: enabled (VKB_DGC=1, min_run={}, max_seq={}, dyn_pl={})",
+                            st.min_run, st.dev.caps.max_indirect_sequence_count, st.dev.caps.dynamic_pipeline_layout
+                        );
+                        Some(st)
+                    }
+                    Err(e) => {
+                        pipejob::PIPE_DGC.store(false, std::sync::atomic::Ordering::Relaxed);
+                        eprintln!("vkback: dgc: init failed (falling back to normal draws): {e}");
+                        None
+                    }
+                }
+            } else {
+                pipejob::PIPE_DGC.store(false, std::sync::atomic::Ordering::Relaxed);
+                None
+            };
             crate::config_overlay::set_vrs_supported(d.vrs.supported());
             let gpl_on = gpl::enabled(d.gpl_fast);
             let accel_fn = rtas::RtasPool::is_supported(&d).then(|| ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev));
@@ -369,6 +391,7 @@ impl VulkanBackend {
                 object_names: HashMap::default(),
                 rtas,
                 accel_fn,
+                dgc: dgc_state,
             };
             be.mk_pool = be.d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(MK_CAP), None).map_err(|e| format!("timestamp pool: {e}"))?;
             let mp = be.mk_pool;

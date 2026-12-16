@@ -58,6 +58,10 @@ void main() {
         return;
     }
     bool verify = (raw_kind & 16u) != 0u;
+    // INVARIANT (#468): Bit 64 (`CLAMP_DGC_DST_BIT`) targets a DGC token-stream slot at `slot + 256`;
+    // write only the action token's exact word count (mesh 3, draw 4, indexed 5) so the next
+    // sequence's push-constant block at `slot + stride` is never overwritten.
+    bool dgc_dst = (raw_kind & 64u) != 0u;
     uint kind = raw_kind & 15u;
     uint a = src.w[0], b = src.w[1], c = src.w[2], d = src.w[3], e = 0;
     if (kind == 1u) e = src.w[4];
@@ -96,5 +100,11 @@ void main() {
         }
     }
     if (verify) return;
-    dst.w[0] = a; dst.w[1] = b; dst.w[2] = c; dst.w[3] = d; dst.w[4] = e;
+    if (dgc_dst) {
+        dst.w[0] = a; dst.w[1] = b; dst.w[2] = c;
+        if (kind == 0u || kind == 1u) dst.w[3] = d;
+        if (kind == 1u) dst.w[4] = e;
+    } else {
+        dst.w[0] = a; dst.w[1] = b; dst.w[2] = c; dst.w[3] = d; dst.w[4] = e;
+    }
 }

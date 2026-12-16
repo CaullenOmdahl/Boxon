@@ -31,6 +31,12 @@ impl Live {
         if outs.len() < n {
             outs.resize_with(n, ListOut::default);
         }
+        if self.be.dgc.as_ref().is_some_and(|d| d.active_gen.is_none()) {
+            let done = self.be.completed_serial();
+            if let Some(dgc) = self.be.dgc.as_mut() {
+                dgc.try_acquire_free(done);
+            }
+        }
         let want_total = (LIST_THREADS.get() as usize).clamp(1, MAX_LIST_THREADS).min(n);
         let snap = BackendSnap {
             built: &self.be.pipes.built,
@@ -59,6 +65,7 @@ impl Live {
             vrs: self.be.d.vrs,
             slab_tex_copies: &slabs.tex_copies,
             slab_exact_reads: &slabs.exact_reads,
+            dgc: self.be.dgc.as_ref().map(|d| d.snap()),
         };
 
         thread_local! {
@@ -194,6 +201,9 @@ impl Live {
                 self.be.pf_count("execpar: fallback: singleton (count only)");
             }
             for &(l, v) in items {
+                if let Some(dgc) = self.be.dgc.as_ref() {
+                    dgc.stats.serial_fallback.fetch_add(1, Ordering::Relaxed);
+                }
                 self.run_list(l, v, (0..v.len()).map(|i| (i, true)));
                 self.stats.lists_run += 1;
             }
@@ -231,6 +241,9 @@ impl Live {
                 self.be.pf_batch("execpar: stage1 prepare", t_s1, s1_n);
                 s1_n = 0;
                 self.flush_parallel_chunk(&mut specs, &mut slabs);
+                if let Some(dgc) = self.be.dgc.as_ref() {
+                    dgc.stats.serial_fallback.fetch_add(1, Ordering::Relaxed);
+                }
                 self.run_list_inner(l, v, (0..v.len()).map(|i| (i, true)));
                 // INVARIANT (#313): a serial replay applies (and consumes) any demotion this list
                 // deferred while it was being planned; never carry the flag into the next list.

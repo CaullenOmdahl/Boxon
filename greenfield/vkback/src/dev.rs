@@ -77,6 +77,8 @@ pub struct Dev {
     pub host_image_copy: Option<HostImageCopy>,
     /// `VK_EXT_memory_priority` enabled with `memoryPriority` feature active (#453).
     pub memory_priority: bool,
+    /// `VK_EXT_device_generated_commands` dispatch table and caps (#468).
+    pub dgc: Option<std::sync::Arc<crate::dgc::DgcDevice>>,
     /// PCI vendor ID of the physical device (e.g. `0x1002` for AMD).
     pub vendor_id: u32,
     /// What of `VK_KHR_compute_shader_derivatives` the device was made with (#266).
@@ -253,6 +255,12 @@ impl Dev {
             // Kernel/TTM VRAM residency priority hints (#453).
             let has_mprio = has_ext(&instance, phys, ash::ext::memory_priority::NAME);
             let mut mprio_f = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+            // Device-generated commands (#468): enable when offered with maintenance5 so unit/GPU
+            // tests and live runs share the same device capabilities.
+            let want_dgc = has_m5
+                && has_ext(&instance, phys, umem::DGC_EXT_NAME)
+                && umem::probe_dgc_feature(&instance, phys);
+            let mut dgc_f = umem::RawDgcFeatures::empty();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2).push_next(&mut mesh);
             if has_m5 {
                 f2 = f2.push_next(&mut m5f);
@@ -281,6 +289,10 @@ impl Dev {
             let mut derivs = compute_derivatives.features();
             if compute_derivatives.enabled() {
                 f2 = f2.push_next(&mut derivs);
+            }
+            if want_dgc {
+                dgc_f.p_next = f2.p_next;
+                f2.p_next = (&mut dgc_f as *mut umem::RawDgcFeatures).cast();
             }
             instance.get_physical_device_features2(phys, &mut f2);
             // Kept on: robustBufferAccess2 requires it (as umem's full_features device, which notes why).
@@ -313,6 +325,9 @@ impl Dev {
             if compute_derivatives.enabled() {
                 exts.push(umem::derivatives::NAME.as_ptr());
             }
+            if want_dgc {
+                exts.push(umem::DGC_EXT_NAME.as_ptr());
+            }
             let ci = vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_extension_names(&exts).push_next(&mut f2);
             let dev = instance.create_device(phys, &ci, None).map_err(e)?;
             let queue = dev.get_device_queue(family, 0);
@@ -342,8 +357,14 @@ impl Dev {
                 has_hic && hic_f.host_image_copy == vk::TRUE,
             );
             let memory_priority = has_mprio && mprio_f.memory_priority == vk::TRUE;
+            let dgc = if want_dgc && dgc_f.device_generated_commands == vk::TRUE {
+                let caps = umem::query_dgc_caps(&instance, phys, dgc_f.dynamic_generated_pipeline_layout == vk::TRUE);
+                crate::dgc::DgcDevice::load(&instance, &dev, caps)
+            } else {
+                None
+            };
             let (async_timeline, async_pool) = init_async_queue(&dev, None);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, title_compute_queue: None, title_compute_pool: None, title_compute_dedicated: false, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, fsr, gpl_fast: false, present_wait: false, swapchain_colorspace: false, hdr_metadata: None, debug_utils, host_image_copy, memory_priority, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: None })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, title_compute_queue: None, title_compute_pool: None, title_compute_dedicated: false, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, fsr, gpl_fast: false, present_wait: false, swapchain_colorspace: false, hdr_metadata: None, debug_utils, host_image_copy, memory_priority, dgc, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: None })
         }
     }
 
@@ -410,9 +431,10 @@ impl Dev {
                 .then(|| ash::ext::debug_utils::Device::new(&instance, &dev));
             let host_image_copy = probe_host_image_copy(&instance, phys, &dev, &mem, m.has_host_image_copy());
             let memory_priority = m.has_memory_priority();
+            let dgc = crate::dgc::DgcDevice::load(&instance, &dev, m.dgc_caps());
             let (async_timeline, async_pool) = init_async_queue(&dev, compute_queue);
             let compute_derivatives = m.compute_derivatives();
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, title_compute_queue, title_compute_pool, title_compute_dedicated, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, fsr, gpl_fast, present_wait, swapchain_colorspace, hdr_metadata, debug_utils, host_image_copy, memory_priority, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: Some(m) })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, title_compute_queue, title_compute_pool, title_compute_dedicated, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, fsr, gpl_fast, present_wait, swapchain_colorspace, hdr_metadata, debug_utils, host_image_copy, memory_priority, dgc, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: Some(m) })
         }
     }
 

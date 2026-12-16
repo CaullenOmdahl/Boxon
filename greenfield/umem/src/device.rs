@@ -13,10 +13,115 @@ use crate::lockwait;
 use crate::lookup::{Lookup, PAGE};
 use crate::derivatives::{self, ComputeDerivatives};
 use crate::os;
-use crate::{binds, bindlog, gpusel, hostcache::HostCache, memreport, Budget, Config, Error, Kind, Memory, Result, State, Stats};
+use crate::{binds, bindlog, gpusel, hostcache::HostCache, memreport, Budget, Config, DgcCaps, Error, Kind, Memory, Result, State, Stats};
 use ash::vk;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Condvar, Mutex};
+
+/// Raw `VK_EXT_device_generated_commands` extension name (`ash 0.38` predates Vulkan 1.3.296, `#468`).
+pub const DGC_EXT_NAME: &std::ffi::CStr = c"VK_EXT_device_generated_commands";
+const DGC_STYPE_FEATURES: u32 = 1_000_572_000;
+const DGC_STYPE_PROPERTIES: u32 = 1_000_572_001;
+
+#[repr(C)]
+pub struct RawDgcFeatures {
+    pub s_type: u32,
+    pub p_next: *mut std::ffi::c_void,
+    pub device_generated_commands: vk::Bool32,
+    pub dynamic_generated_pipeline_layout: vk::Bool32,
+}
+
+#[repr(C)]
+struct RawDgcProperties {
+    s_type: u32,
+    p_next: *mut std::ffi::c_void,
+    max_indirect_pipeline_count: u32,
+    max_indirect_shader_object_count: u32,
+    max_indirect_sequence_count: u32,
+    max_indirect_commands_token_count: u32,
+    max_indirect_commands_token_offset: u32,
+    max_indirect_commands_indirect_stride: u32,
+    supported_indirect_commands_input_modes: u32,
+    supported_indirect_commands_shader_stages: u32,
+    supported_indirect_commands_shader_stages_pipeline_binding: u32,
+    supported_indirect_commands_shader_stages_shader_binding: u32,
+    device_generated_commands_transform_feedback: vk::Bool32,
+    device_generated_commands_multi_draw_indirect_count: vk::Bool32,
+}
+
+impl RawDgcFeatures {
+    pub fn empty() -> Self {
+        Self {
+            s_type: DGC_STYPE_FEATURES,
+            p_next: std::ptr::null_mut(),
+            device_generated_commands: vk::FALSE,
+            dynamic_generated_pipeline_layout: vk::FALSE,
+        }
+    }
+}
+
+impl RawDgcProperties {
+    fn empty() -> Self {
+        Self {
+            s_type: DGC_STYPE_PROPERTIES,
+            p_next: std::ptr::null_mut(),
+            max_indirect_pipeline_count: 0,
+            max_indirect_shader_object_count: 0,
+            max_indirect_sequence_count: 0,
+            max_indirect_commands_token_count: 0,
+            max_indirect_commands_token_offset: 0,
+            max_indirect_commands_indirect_stride: 0,
+            supported_indirect_commands_input_modes: 0,
+            supported_indirect_commands_shader_stages: 0,
+            supported_indirect_commands_shader_stages_pipeline_binding: 0,
+            supported_indirect_commands_shader_stages_shader_binding: 0,
+            device_generated_commands_transform_feedback: vk::FALSE,
+            device_generated_commands_multi_draw_indirect_count: vk::FALSE,
+        }
+    }
+}
+
+/// Queries `VK_EXT_device_generated_commands` physical-device properties (`#468`).
+///
+/// # Safety
+/// `instance` and `pdev` must be valid Vulkan handles.
+pub unsafe fn query_dgc_caps(
+    instance: &ash::Instance,
+    pdev: vk::PhysicalDevice,
+    dynamic_pipeline_layout: bool,
+) -> DgcCaps {
+    let mut props = RawDgcProperties::empty();
+    let mut p2 = vk::PhysicalDeviceProperties2 {
+        p_next: (&mut props as *mut RawDgcProperties).cast(),
+        ..Default::default()
+    };
+    unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
+    DgcCaps {
+        supported: true,
+        dynamic_pipeline_layout,
+        multi_draw_indirect_count: props.device_generated_commands_multi_draw_indirect_count == vk::TRUE,
+        max_indirect_sequence_count: props.max_indirect_sequence_count,
+        max_indirect_commands_token_count: props.max_indirect_commands_token_count,
+        max_indirect_commands_token_offset: props.max_indirect_commands_token_offset,
+        max_indirect_commands_indirect_stride: props.max_indirect_commands_indirect_stride,
+        supported_indirect_commands_shader_stages: props.supported_indirect_commands_shader_stages,
+        supported_indirect_commands_input_modes: props.supported_indirect_commands_input_modes,
+    }
+}
+
+/// Probes whether `pdev` supports `VK_EXT_device_generated_commands::deviceGeneratedCommands` (`#468`).
+///
+/// # Safety
+/// `instance` and `pdev` must be valid Vulkan handles.
+pub unsafe fn probe_dgc_feature(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> bool {
+    let mut f = RawDgcFeatures::empty();
+    let mut f2 = vk::PhysicalDeviceFeatures2 {
+        p_next: (&mut f as *mut RawDgcFeatures).cast(),
+        ..Default::default()
+    };
+    unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
+    f.device_generated_commands == vk::TRUE
+}
 
 impl Memory {
     /// Initializes a Vulkan device, queues, sparse-bind ordering, and `umem` state for `cfg`.
@@ -144,7 +249,7 @@ impl Memory {
                 && swapchain_colorspace
                 && has(ash::khr::swapchain::NAME)
                 && has(ash::ext::hdr_metadata::NAME);
-            let (device, gpl_ok, present_wait, ray_query, hic_ok, fsr_ok, prob_ok, mprio_ok) = if cfg.full_features {
+            let (device, gpl_ok, present_wait, ray_query, hic_ok, fsr_ok, prob_ok, mprio_ok, dgc_ok, dgc_dyn_pl) = if cfg.full_features {
                 let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
                 let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
                 let mut g13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -254,6 +359,15 @@ impl Memory {
                     exts.push(ash::ext::memory_priority::NAME.as_ptr());
                     g2 = g2.push_next(&mut mprio_feat);
                 }
+                // Device-generated commands (#468): opt-in draw coalescing in vkback (`VKB_DGC=1`).
+                // Requires VK_KHR_maintenance5 (PipelineCreateFlags2 / BufferUsageFlags2).
+                let want_dgc = has(DGC_EXT_NAME)
+                    && has(ash::khr::maintenance5::NAME)
+                    && probe_dgc_feature(&instance, pdev);
+                let mut dgc_feat = RawDgcFeatures::empty();
+                if want_dgc {
+                    exts.push(DGC_EXT_NAME.as_ptr());
+                }
                 // INVARIANT (#266): dxil-probe emits SPV_KHR_compute_shader_derivatives (mesh shaders' quad
                 // operations), so the renderer's device enables the extension wherever it is offered; where it is
                 // not, translation is told so (vkback `shader::derivative_args`) from this same query.
@@ -270,6 +384,13 @@ impl Memory {
                 };
                 let mut report_f = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
                 if report { exts.push(ash::ext::device_memory_report::NAME.as_ptr()); g2 = g2.push_next(&mut report_f); }
+                // INVARIANT (#468): Prepend raw `VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT`
+                // after all ash `.push_next()` calls so `g2` chains it into both
+                // `get_physical_device_features2` and `create_device`.
+                if want_dgc {
+                    dgc_feat.p_next = g2.p_next;
+                    g2.p_next = (&mut dgc_feat as *mut RawDgcFeatures).cast();
+                }
                 instance.get_physical_device_features2(pdev, &mut g2);
                 let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(memreport::callback));
                 let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut g2);
@@ -290,12 +411,14 @@ impl Memory {
                         || fsr_feat.attachment_fragment_shading_rate == vk::TRUE);
                 let prob_ok = want_prob && prob_feat.pipeline_robustness == vk::TRUE;
                 let mprio_ok = want_mprio && mprio_feat.memory_priority == vk::TRUE;
-                (dev, gpl_ok, pwait_ok, rt_ok, hic_ok, fsr_ok, prob_ok, mprio_ok)
+                let dgc_ok = want_dgc && dgc_feat.device_generated_commands == vk::TRUE;
+                let dgc_dyn_pl = dgc_ok && dgc_feat.dynamic_generated_pipeline_layout == vk::TRUE;
+                (dev, gpl_ok, pwait_ok, rt_ok, hic_ok, fsr_ok, prob_ok, mprio_ok, dgc_ok, dgc_dyn_pl)
             } else {
                 let mut dci = vk::DeviceCreateInfo::default()
                     .enabled_features(&feats).queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut f12);
                 if va_report { dci = dci.push_next(&mut vaf); }
-                (instance.create_device(pdev, &dci, None)?, false, false, false, false, false, false, false)
+                (instance.create_device(pdev, &dci, None)?, false, false, false, false, false, false, false, false, false)
             };
             let mut ext = os::create_ext_dev(&instance, &device);
 
@@ -367,11 +490,16 @@ impl Memory {
                     host_props.min_imported_host_pointer_alignment
                 )));
             }
+            let dgc_caps = if dgc_ok {
+                query_dgc_caps(&instance, pdev, dgc_dyn_pl)
+            } else {
+                DgcCaps::default()
+            };
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
             let mut cfg = cfg;
             gpusel::clamp_vram_limit_for_device(&mp, gpu_type, &mut cfg);
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, gpu_type, vendor_id, subgroup_limits, device, ext, queue_family: qf, has_budget, capture_replay, sparse_address_space_size, pinned_va: pinned_va.into(), gpl_fast, present_wait, ray_query, swapchain_colorspace, hdr_metadata, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, memory_priority: mprio_ok, compute_derivatives, sparse_queue, present_queue, compute_queue, title_compute_queue, title_compute_queue_dedicated, transfer_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, gpu_type, vendor_id, subgroup_limits, device, ext, queue_family: qf, has_budget, capture_replay, sparse_address_space_size, pinned_va: pinned_va.into(), gpl_fast, present_wait, ray_query, swapchain_colorspace, hdr_metadata, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, memory_priority: mprio_ok, dgc_caps, compute_derivatives, sparse_queue, present_queue, compute_queue, title_compute_queue, title_compute_queue_dedicated, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
                 map_gen: 1.into(), migrate_dma: Mutex::new(None), migrate_submits: 0.into(),
@@ -445,6 +573,8 @@ impl Memory {
     /// `VK_EXT_memory_priority` enabled with its `memoryPriority` feature (full_features, #453):
     /// only then may `vkAllocateMemory` chain `VkMemoryPriorityAllocateInfoEXT`.
     pub fn has_memory_priority(&self) -> bool { self.memory_priority }
+    /// `VK_EXT_device_generated_commands` device capabilities (`full_features`, `#468`).
+    pub fn dgc_caps(&self) -> DgcCaps { self.dgc_caps }
     /// What of `VK_KHR_compute_shader_derivatives` this device was made with (all off without
     /// `full_features`): translation for it takes this (#266).
     pub fn compute_derivatives(&self) -> ComputeDerivatives { self.compute_derivatives }

@@ -12,6 +12,8 @@ use crate::clampbatch;
 
 #[path = "execworker_copy.rs"]
 mod copy;
+#[path = "execworker/dgc.rs"]
+pub(super) mod dgc;
 #[path = "execworker/draw.rs"]
 mod draw;
 pub(super) use copy::{prepare_resolve_call, resolve_dry_ok};
@@ -59,6 +61,7 @@ struct WorkerCtx<'a, 'b> {
     tex_copy_cursor: usize,
     exact_cursor: usize,
     clear_att: Option<u64>,
+    dgc: dgc::DgcRun,
 }
 
 impl<'a, 'b> WorkerCtx<'a, 'b> {
@@ -97,6 +100,9 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     }
 
     fn end_pass(&mut self) {
+        // INVARIANT (#468): Every `Op::ExecuteDgc` must land inside the open dynamic render pass
+        // before `Op::EndRendering`.
+        self.flush_dgc_run();
         if let Some((_, _, _, _, _, opt_imgs)) = self.pass_open.take() {
             self.cur_tape().push(Op::EndRendering);
             if self.snap.debug_labels {
@@ -112,6 +118,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     }
 
     fn emit_narrow_barrier(&mut self, b: vk::MemoryBarrier2<'_>) {
+        self.flush_dgc_run();
         self.cur_tape().mem_barrier2(b);
         self.out.sync.barriers += 1;
         self.out.sync.narrow_barriers += 1;
@@ -202,6 +209,8 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     /// hazard and list end, never later: the records of a window all read arguments that are final
     /// at the window's first one (D3D12 makes them final at the epoch barrier).
     fn close_clamps(&mut self) {
+        // INVARIANT (#468): Flush any open DGC run before closing/patching the clamp window.
+        self.flush_dgc_run();
         self.ws.pro_root_uavs.clear();
         let Some(pro_idx) = self.clamp_pro_idx.take() else { return };
         let site = self.ws.clamp_site.take();
@@ -244,7 +253,8 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         }
         self.out.sync.clamp_dispatches += plan.as_ref().map_or(0, |p| p.dispatches() as u64);
         self.ws.epoch_clamps.clear();
-        self.out.cbs[pro_idx].mem_barrier2(clampbatch::clamp_barrier());
+        let dgc_on = self.dgc_active();
+        self.out.cbs[pro_idx].mem_barrier2(clampbatch::clamp_barrier_for(dgc_on));
         self.out.sync.barriers += 1;
         if self.snap.debug_labels {
             self.out.cbs[pro_idx].push(Op::EndLabel);
@@ -262,6 +272,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     /// here, so a hazard is split the same way for each.
     fn queue_clamp(&mut self, pc: [u8; 32], overlaps_uav: bool) {
         if self.clamp_pro_idx.is_some() && overlaps_uav {
+            self.flush_dgc_run();
             self.close_clamps();
             self.end_pass();
             let b = vk::MemoryBarrier2::default()
@@ -274,9 +285,11 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         }
         let room = (SCRATCH_SLOTS.saturating_sub(self.clamp_head_cur) as usize).clamp(1, clampbatch::MAX_BATCH);
         if self.clamp_pro_idx.is_some() && self.ws.epoch_clamps.len() >= room {
+            self.flush_dgc_run();
             self.close_clamps();
         }
         if self.clamp_pro_idx.is_none() {
+            self.flush_dgc_run();
             self.end_pass();
             if clampbatch::enabled() {
                 self.open_clamp_site(&pc);
@@ -297,7 +310,8 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     fn open_clamp_site(&mut self, first: &[u8; 32]) {
         let idx = self.cur_cb_idx;
         let (pipe, layout) = self.snap.clamp;
-        let site = clampbatch::open_site(&mut self.out.cbs[idx], idx, pipe, layout, self.snap.debug_labels, first);
+        let dgc_on = self.dgc_active();
+        let site = clampbatch::open_site_for(&mut self.out.cbs[idx], idx, pipe, layout, self.snap.debug_labels, dgc_on, first);
         self.ws.clamp_site = Some(site);
         self.clamp_pro_idx = Some(idx);
         self.bound.0 = vk::CommandBuffer::null();
@@ -357,6 +371,10 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     }
 
     fn pre_op(&mut self, class: &'static str) {
+        // INVARIANT (#468): Never emit a barrier, pass end, or exact copy while a DGC run is open.
+        if self.dgc_is_open() && !self.dgc_pre_op_is_clean(class) {
+            self.flush_dgc_run();
+        }
         let keeps = class == "op: draw" || class == INDIRECT_CLASS;
         if self.pass_open.is_some() && (!keeps || !self.same_pass()) {
             self.end_pass();
@@ -461,6 +479,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     }
 
     fn barrier_all(&mut self) {
+        self.flush_dgc_run();
         let b = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
@@ -646,20 +665,31 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         self.scratch_cur += 1;
         let tag_n = self.scratch_cur;
         self.out.clamp_tags.push((tag_n, self.rec.cur_pipeline));
-        let mut pc = [0u8; 32];
-        pc[..8].copy_from_slice(&loc.device_address.to_le_bytes());
-        pc[8..16].copy_from_slice(&(saddr + off).to_le_bytes());
-        pc[16..20].copy_from_slice(&code.to_le_bytes());
-        pc[20..24].copy_from_slice(&(tag_n as u32).to_le_bytes());
-        pc[24..32].copy_from_slice(&count_address.to_le_bytes());
         let overlaps_uav = !self.ws.pro_root_uavs.is_empty()
             && self.ws.pro_root_uavs.iter().any(|&u| {
                 (u >= base && u < base.saturating_add(arg_size)) || count_range.is_some_and(|(cb, csz)| u >= cb && u < cb.saturating_add(csz))
             });
+        let room = (SCRATCH_SLOTS.saturating_sub(self.clamp_head_cur) as usize).clamp(1, clampbatch::MAX_BATCH);
+        let will_split_clamp = self.clamp_pro_idx.is_none() || overlaps_uav || self.ws.epoch_clamps.len() >= room;
+        let (dst_va, clamp_code, draw_buf, draw_off) = match self.dgc_prepare_indirect_slot(kind, will_split_clamp) {
+            Some((dgc_buf, slot_off, slot_va)) => (
+                slot_va + u64::from(crate::dgc::PUSH_BLOCK_BYTES),
+                code | crate::dgc::CLAMP_DGC_DST_BIT,
+                dgc_buf,
+                slot_off + u64::from(crate::dgc::PUSH_BLOCK_BYTES),
+            ),
+            None => (saddr + off, code, sbuf, off),
+        };
+        let mut pc = [0u8; 32];
+        pc[..8].copy_from_slice(&loc.device_address.to_le_bytes());
+        pc[8..16].copy_from_slice(&dst_va.to_le_bytes());
+        pc[16..20].copy_from_slice(&clamp_code.to_le_bytes());
+        pc[20..24].copy_from_slice(&(tag_n as u32).to_le_bytes());
+        pc[24..32].copy_from_slice(&count_address.to_le_bytes());
         self.queue_clamp(pc, overlaps_uav);
         match kind {
             IndirectKind::Dispatch | IndirectKind::DispatchSingle => self.dispatch_call(None, Some((sbuf, off))),
-            k => self.draw_call(DrawCall::Indirect { kind: k, buffer: sbuf, offset: off }),
+            k => self.draw_call(DrawCall::Indirect { kind: k, buffer: draw_buf, offset: draw_off }),
         }
         self.out.indirects += 1;
     }
@@ -675,16 +705,27 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         self.scratch_cur += 1;
         let tag_n = self.scratch_cur;
         self.out.clamp_tags.push((tag_n, self.rec.cur_pipeline));
+        let overlaps_uav = self.ws.pro_root_uavs.iter().any(|&u| u >= at && u < at.saturating_add(12));
+        let room = (SCRATCH_SLOTS.saturating_sub(self.clamp_head_cur) as usize).clamp(1, clampbatch::MAX_BATCH);
+        let will_split_clamp = self.clamp_pro_idx.is_none() || overlaps_uav || self.ws.epoch_clamps.len() >= room;
+        let (dst_va, clamp_code, draw_buf, draw_off) = match self.dgc_prepare_indirect_slot(IndirectKind::DispatchMesh, will_split_clamp) {
+            Some((dgc_buf, slot_off, slot_va)) => (
+                slot_va + u64::from(crate::dgc::PUSH_BLOCK_BYTES),
+                3u32 | crate::dgc::CLAMP_DGC_DST_BIT,
+                dgc_buf,
+                slot_off + u64::from(crate::dgc::PUSH_BLOCK_BYTES),
+            ),
+            None => (saddr + off, 3u32, sbuf, off),
+        };
         let mut pc = [0u8; 32];
         pc[..8].copy_from_slice(&loc.device_address.to_le_bytes());
-        pc[8..16].copy_from_slice(&(saddr + off).to_le_bytes());
-        pc[16..20].copy_from_slice(&3u32.to_le_bytes());
+        pc[8..16].copy_from_slice(&dst_va.to_le_bytes());
+        pc[16..20].copy_from_slice(&clamp_code.to_le_bytes());
         pc[20..24].copy_from_slice(&(tag_n as u32).to_le_bytes());
-        let overlaps_uav = self.ws.pro_root_uavs.iter().any(|&u| u >= at && u < at.saturating_add(12));
         self.queue_clamp(pc, overlaps_uav);
         self.draw_call(crate::mesh_x_indirect(umem::GpuLocation {
-            buffer: sbuf,
-            offset: off,
+            buffer: draw_buf,
+            offset: draw_off,
             device_address: 0,
             remaining: 12,
         }));
@@ -854,6 +895,7 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
     #[inline]
     fn set_shading_rate(&mut self, rate: u32, comb0: u32, comb1: u32) {
         self.w.rec.shading_rate = (rate, comb0, comb1);
+        self.w.rec.dgc_state_gen = self.w.rec.dgc_state_gen.wrapping_add(1);
         crate::dev::vrs::note_rate(self.w.rec.shading_rate);
     }
     #[inline]
@@ -865,6 +907,7 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
         crate::dev::vrs::bump(&crate::dev::vrs::STATS.image_calls);
         self.w.rec.shading_rate_image = resource;
         self.w.rec.vrs_att = pv.att;
+        self.w.rec.dgc_state_gen = self.w.rec.dgc_state_gen.wrapping_add(1);
     }
     #[inline]
     fn set_quad_sample_mask(&mut self, mask: u64) {
@@ -876,10 +919,16 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
     }
     #[inline]
     fn set_pipeline(&mut self, p: u64) {
-        self.w.rec.cur_pipeline = p;
+        if self.w.rec.cur_pipeline != p {
+            self.w.rec.cur_pipeline = p;
+            self.w.rec.dgc_state_gen = self.w.rec.dgc_state_gen.wrapping_add(1);
+        }
     }
     #[inline]
     fn set_root_table(&mut self, stage: Stage, slot: u32, handle: u64) {
+        // INVARIANT (#468): In Boxon's bindless descriptor-buffer backend, root tables only write
+        // 32-bit offsets / view addresses into the 256-byte push-constant block (`draw::build_push_block`),
+        // never altering bound VkDescriptorBuffers or pipeline state, so they do not bump `dgc_state_gen`.
         self.w.rec.set_root_table(stage, slot, handle);
     }
     #[inline]
@@ -888,28 +937,35 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
     }
     #[inline]
     fn set_root_view(&mut self, stage: Stage, slot: u32, address: u64) {
+        // INVARIANT (#468): Root views only write 64-bit VAs into the 256-byte push-constant block
+        // (`draw::build_push_block`) and `pro_root_uavs` (tracked per absorbed draw in `dgc_try_continue_draw`).
         self.w.rec.set_root_view(stage, slot, address);
     }
     #[inline]
     fn set_topology(&mut self, topology: u32) {
         self.w.rec.topology = topology;
+        self.w.rec.dgc_state_gen = self.w.rec.dgc_state_gen.wrapping_add(1);
     }
     #[inline]
     fn set_stencil_ref(&mut self, value: u32) {
         self.w.rec.list_state.stencil_ref = value;
+        self.w.rec.dgc_state_gen = self.w.rec.dgc_state_gen.wrapping_add(1);
     }
     #[inline]
     fn set_depth_bounds(&mut self, min: f32, max: f32) {
         self.w.out.pstate.set_bounds(min, max);
         self.w.rec.list_state.depth_bounds = [min, max];
+        self.w.rec.dgc_state_gen = self.w.rec.dgc_state_gen.wrapping_add(1);
     }
     #[inline]
     fn set_blend_factor(&mut self, factor: Option<[f32; 4]>) {
         self.w.rec.list_state.blend_constants = factor.unwrap_or([1.0; 4]);
+        self.w.rec.dgc_state_gen = self.w.rec.dgc_state_gen.wrapping_add(1);
     }
     #[inline]
     fn set_index_buffer(&mut self, view: Option<IndexView>) {
         self.w.rec.index_view = view;
+        self.w.rec.dgc_state_gen = self.w.rec.dgc_state_gen.wrapping_add(1);
     }
     #[inline]
     fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
@@ -918,16 +974,19 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
                 *s = Some(v);
             }
         }
+        self.w.rec.dgc_state_gen = self.w.rec.dgc_state_gen.wrapping_add(1);
     }
     #[inline]
     fn set_viewports(&mut self, viewports: &[Viewport]) {
         self.w.rec.viewports.clear();
         self.w.rec.viewports.extend_from_slice(viewports);
+        self.w.rec.dgc_state_gen = self.w.rec.dgc_state_gen.wrapping_add(1);
     }
     #[inline]
     fn set_scissors(&mut self, scissors: &[Rect]) {
         self.w.rec.scissors.clear();
         self.w.rec.scissors.extend_from_slice(scissors);
+        self.w.rec.dgc_state_gen = self.w.rec.dgc_state_gen.wrapping_add(1);
     }
     #[inline]
     fn set_heaps(&mut self, heaps: &[u64]) {
@@ -941,6 +1000,7 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
             .filter_map(|i| self.w.snap.heaps.get(i))
             .find(|x| x.kind == 0)
             .map(|x| x.view_origin());
+        self.w.rec.dgc_state_gen = self.w.rec.dgc_state_gen.wrapping_add(1);
     }
     #[inline]
     fn set_targets(&mut self, _wt: super::super::cmdstream::WireTargets<'_>) {
@@ -958,6 +1018,7 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
         self.w.rec.depth_target = depth;
         self.w.cur_depth_att = pt.depth.map(|(_, att)| att);
         self.w.cur_depth_fmt = pt.depth_fmt;
+        self.w.rec.dgc_state_gen = self.w.rec.dgc_state_gen.wrapping_add(1);
     }
     #[inline]
     fn barrier(&mut self, barriers: &[ResBarrier]) {
@@ -1100,6 +1161,7 @@ pub(super) fn record_one_list(
     ws.clamp_site = None;
     ws.exact_due.clear();
     ws.exact_copied.clear();
+    ws.dgc_seqs.clear();
     let targets = &snap.slab_targets[spec.targets.clone()];
     let clears = &snap.slab_clears[spec.clears.clone()];
     let vrs_imgs = &snap.slab_vrs[spec.vrs_imgs.clone()];
@@ -1148,6 +1210,7 @@ pub(super) fn record_one_list(
         tex_copy_cursor: 0,
         exact_cursor: 0,
         clear_att: None,
+        dgc: dgc::DgcRun::default(),
     };
     let ops_cap = spec.calls.len().min(512);
     let (cb_idx, cb_handle) = w.open_local_cb_cap(ops_cap, ops_cap * 16);
@@ -1182,6 +1245,7 @@ pub(super) fn record_one_list(
 
     // ListClose
     w.out.ev_calls += 1;
+    w.flush_dgc_run();
     w.close_clamps();
     w.end_pass();
     w.out.exit_sync = w.carry;
@@ -1266,6 +1330,7 @@ mod tests {
                 vrs: Default::default(),
                 slab_tex_copies: &[],
                 slab_exact_reads: &[],
+                dgc: None,
             };
             let mut att_set = HashSet::default();
             let mut ws = WorkerScratch::default();
@@ -1307,6 +1372,7 @@ mod tests {
                 tex_copy_cursor: 0,
                 exact_cursor: 0,
                 clear_att: None,
+                dgc: dgc::DgcRun::default(),
             };
             let (idx, cb) = w.open_local_cb();
             w.cur_cb_idx = idx;
@@ -1366,6 +1432,7 @@ mod tests {
             vrs: Default::default(),
             slab_tex_copies: &[],
             slab_exact_reads: &[],
+            dgc: None,
         };
         let mut rec = ListRec::new();
         let mut out = ListOut::default();
@@ -1409,6 +1476,7 @@ mod tests {
             tex_copy_cursor: 0,
             exact_cursor: 0,
             clear_att: None,
+            dgc: dgc::DgcRun::default(),
         };
         let (idx, cb) = w.open_local_cb();
         w.cur_cb_idx = idx;
@@ -1494,6 +1562,7 @@ mod tests {
             vrs: Default::default(),
             slab_tex_copies: &[],
             slab_exact_reads: &[],
+            dgc: None,
         };
         let mut rec = ListRec::new();
         let mut out = ListOut::default();
@@ -1543,6 +1612,7 @@ mod tests {
             tex_copy_cursor: 0,
             exact_cursor: 0,
             clear_att: None,
+            dgc: dgc::DgcRun::default(),
         };
         let (idx, cb) = w.open_local_cb();
         w.cur_cb_idx = idx;
@@ -1622,6 +1692,7 @@ mod tests {
             vrs: Default::default(),
             slab_tex_copies: &[],
             slab_exact_reads: &[],
+            dgc: None,
         };
         let mut rec = ListRec::new();
         let mut out = ListOut::default();
@@ -1665,6 +1736,7 @@ mod tests {
             tex_copy_cursor: 0,
             exact_cursor: 0,
             clear_att: None,
+            dgc: dgc::DgcRun::default(),
         };
         let (idx, cb) = w.open_local_cb();
         w.cur_cb_idx = idx;

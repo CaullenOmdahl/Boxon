@@ -88,6 +88,7 @@ mod watch;
 pub(crate) mod spv_pass;
 mod clampbatch;
 mod clampreport;
+pub(crate) mod dgc;
 use twin::{DepthTwin, PLANE_DEPTH, PLANE_STENCIL, PLANES};
 pub(crate) mod listrec;
 mod sync;
@@ -383,6 +384,8 @@ pub struct VulkanBackend {
     pub(crate) object_names: HashMap<u64, Box<str>>,
     pub(crate) rtas: rtas::RtasPool,
     accel_fn: Option<ash::khr::acceleration_structure::Device>,
+    /// Opt-in `VK_EXT_device_generated_commands` state (`VKB_DGC=1`, `#468`).
+    pub(crate) dgc: Option<dgc::DgcState>,
 }
 
 /// Counters of the precise sync mode.

@@ -285,6 +285,8 @@ struct BackendSnap<'a> {
     vrs: crate::dev::vrs::VrsCaps,
     slab_tex_copies: &'a [PreparedTexCopy],
     slab_exact_reads: &'a [(u32, crate::exact::Key, u64)],
+    /// Opt-in `VK_EXT_device_generated_commands` snapshot (`VKB_DGC=1`, `#468`).
+    dgc: Option<crate::dgc::DgcSnap<'a>>,
 }
 
 pub(super) fn snap_target_sub(
@@ -535,6 +537,19 @@ impl Live {
             if self.be.skip_listed(p) || self.be.pipes.builders.contains(&p) || self.be.build_pipeline(p).is_err() {
                 self.be.pf_count("execpar: fallback: res/pipe (count only)");
                 return None;
+            }
+            if let Some(dgc) = self.be.dgc.as_ref()
+                && !dgc.queried_pipes.contains(&p)
+                && let Some(built) = self.be.pipes.built.get(&p)
+                && let Some(pinfo) = self.be.pipes.pipelines.get(&p)
+                && pinfo.graphics.is_some()
+            {
+                let is_mesh = built.trs.iter().any(|t| t.stage == "mesh");
+                let pipeline = built.pipeline;
+                let dev = &self.be.d;
+                if let Some(dgc) = self.be.dgc.as_mut() {
+                    dgc.ensure_pipeline_reqs(dev, p, pipeline, is_mesh);
+                }
             }
             if flags != 0 {
                 let Some(built) = self.be.pipes.built.get(&p) else {

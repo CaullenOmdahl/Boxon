@@ -88,6 +88,8 @@ VKB_SKIP_FILE          debug  pipelines to skip
 VKB_STATS              debug  pipeline statistics query
 VKB_SYNC               ab     global / title-all instead of precise sync (sync-bug bisect)
 VKB_FLAT_BDA           ab     rewrite memory_flat 2 GiB SSBO slice lookups to PhysicalStorageBuffer BDA (default on; 0 opts out; spv_pass/flatbda.rs, #228)
+VKB_DGC                ab     1 = coalesce same-pipeline push-only draw runs via VK_EXT_device_generated_commands (default off; dgc.rs, live/execworker/dgc.rs, #468)
+VKB_DGC_MIN_RUN        tune   minimum consecutive same-pipeline push-only draws to emit Op::ExecuteDgc when VKB_DGC=1 (default 8; dgc.rs, #468)
 VKB_OPT_LAYOUT         ab     optimal Vulkan image layouts and format-list narrowing for RADV DCC (default 3 = stateless SHADER_READ_ONLY_OPTIMAL <-> GENERAL transitions on D3D12 UAV barriers with no permanent demotion; 0 = GENERAL everywhere opt-out; 1 = non-UAV color RTs only; 2 = optimistic ALLOW_RENDER_TARGET|ALLOW_UNORDERED_ACCESS RTs with one-way UAV demotion; #313, optlayout.rs/optdemote.rs/backend_ops.rs/live/execworker.rs)
 VKB_SYNC_OPS           debug  submit and wait per op: the only way to pin a hang
 VKB_GTT_BUDGET_GB      ab     caps the GTT budget the texture line reads (streaming A/B)

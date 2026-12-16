@@ -108,7 +108,7 @@ impl GplCache {
     }
 }
 
-fn hash_vi_key(gx: &Gfx) -> [u8; 16] {
+fn hash_vi_key(gx: &Gfx, dgc: bool) -> [u8; 16] {
     let mut h = blake3::Hasher::new();
     h.update(&(gx.vbinds.len() as u32).to_le_bytes());
     for b in &gx.vbinds {
@@ -123,10 +123,13 @@ fn hash_vi_key(gx: &Gfx) -> [u8; 16] {
         h.update(&a.format.as_raw().to_le_bytes());
         h.update(&a.offset.to_le_bytes());
     }
+    if dgc {
+        h.update(b"dgc");
+    }
     h.finalize().as_bytes()[..16].try_into().unwrap()
 }
 
-fn hash_pre_rast_key(job: &Job, gx: &Gfx, is_mesh: bool, depth_clip_ext: bool) -> Option<[u8; 16]> {
+fn hash_pre_rast_key(job: &Job, gx: &Gfx, is_mesh: bool, depth_clip_ext: bool, dgc: bool) -> Option<[u8; 16]> {
     let g = &gx.g;
     let mut h = blake3::Hasher::new();
     h.update(&[u8::from(is_mesh), u8::from(depth_clip_ext)]);
@@ -152,10 +155,13 @@ fn hash_pre_rast_key(job: &Job, gx: &Gfx, is_mesh: bool, depth_clip_ext: bool) -
     h.update(&g.slope_scaled_bias.to_bits().to_le_bytes());
     h.update(&g.depth_bias_clamp.to_bits().to_le_bytes());
     h.update(&g.conservative.to_le_bytes());
+    if dgc {
+        h.update(b"dgc");
+    }
     Some(h.finalize().as_bytes()[..16].try_into().unwrap())
 }
 
-fn hash_frag_key(job: &Job, gx: &Gfx, uses: &crate::pipestate::SpirvUses, dual: bool) -> Option<[u8; 16]> {
+fn hash_frag_key(job: &Job, gx: &Gfx, uses: &crate::pipestate::SpirvUses, dual: bool, dgc: bool) -> Option<[u8; 16]> {
     let g = &gx.g;
     let mut h = blake3::Hasher::new();
     h.update(&job.sampler_key);
@@ -191,10 +197,13 @@ fn hash_frag_key(job: &Job, gx: &Gfx, uses: &crate::pipestate::SpirvUses, dual: 
             h.update(&v.to_le_bytes());
         }
     }
+    if dgc {
+        h.update(b"dgc");
+    }
     Some(h.finalize().as_bytes()[..16].try_into().unwrap())
 }
 
-fn hash_frag_out_key(gx: &Gfx, uses: &crate::pipestate::SpirvUses, dual: bool) -> [u8; 16] {
+fn hash_frag_out_key(gx: &Gfx, uses: &crate::pipestate::SpirvUses, dual: bool, dgc: bool) -> [u8; 16] {
     let g = &gx.g;
     let mut h = blake3::Hasher::new();
     h.update(&[
@@ -216,6 +225,9 @@ fn hash_frag_out_key(gx: &Gfx, uses: &crate::pipestate::SpirvUses, dual: bool) -
         h.update(&b.src_alpha.to_le_bytes());
         h.update(&b.dst_alpha.to_le_bytes());
         h.update(&b.op_alpha.to_le_bytes());
+    }
+    if dgc {
+        h.update(b"dgc");
     }
     h.finalize().as_bytes()[..16].try_into().unwrap()
 }
@@ -241,14 +253,18 @@ pub fn try_make_gfx(
     let is_mesh = sci.iter().any(|x| x.stage == vk::ShaderStageFlags::MESH_EXT);
     let dual = crate::spv_pass::dualsrc::is_dual_source(&g.blend[0]);
     let depth_clip_ext = DEPTH_CLIP_EXT.load(Relaxed);
+    // INVARIANT (#468): Include `PIPE_DGC` in all four GPL library keys and chain
+    // `PIPELINE_CREATE_2_INDIRECT_BINDABLE_EXT` on libraries + linked pipeline so DGC and non-DGC
+    // libraries can never mix.
+    let dgc = pipejob::PIPE_DGC.load(Relaxed);
 
-    let pre_key = hash_pre_rast_key(job, gx, is_mesh, depth_clip_ext)?;
-    let frag_key = hash_frag_key(job, gx, uses, dual)?;
-    let out_key = hash_frag_out_key(gx, uses, dual);
+    let pre_key = hash_pre_rast_key(job, gx, is_mesh, depth_clip_ext, dgc)?;
+    let frag_key = hash_frag_key(job, gx, uses, dual, dgc)?;
+    let out_key = hash_frag_out_key(gx, uses, dual, dgc);
     let flags = vk::PipelineCreateFlags::LIBRARY_KHR | vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT;
 
     let vi_lib = if !is_mesh {
-        let vi_key = hash_vi_key(gx);
+        let vi_key = hash_vi_key(gx, dgc);
         match gpl.get_or_make(dev, 0, vi_key, || {
             let mut lib_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
@@ -262,12 +278,16 @@ pub fn try_make_gfx(
                 dyn_states.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
             }
             let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
-            let ci = vk::GraphicsPipelineCreateInfo::default()
+            let mut flags2 = crate::dgc::pipeline_flags2(flags);
+            let mut ci = vk::GraphicsPipelineCreateInfo::default()
                 .flags(flags)
                 .vertex_input_state(&vi)
                 .input_assembly_state(&ia)
                 .dynamic_state(&dy)
                 .push_next(&mut lib_info);
+            if dgc {
+                ci = ci.push_next(&mut flags2);
+            }
             unsafe { dev.create_graphics_pipelines(cache, &[ci], None) }
                 .map(|p| p[0])
                 .map_err(|(_, e)| format!("gpl vi: {e}"))
@@ -315,7 +335,8 @@ pub fn try_make_gfx(
             dyn_states.push(vk::DynamicState::FRAGMENT_SHADING_RATE_KHR);
         }
         let dy =vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
-        let ci = vk::GraphicsPipelineCreateInfo::default()
+        let mut flags2 = crate::dgc::pipeline_flags2(flags);
+        let mut ci = vk::GraphicsPipelineCreateInfo::default()
             .flags(flags)
             .stages(&pre_stages)
             .viewport_state(&vp)
@@ -323,6 +344,9 @@ pub fn try_make_gfx(
             .dynamic_state(&dy)
             .layout(job.layout)
             .push_next(&mut lib_info);
+        if dgc {
+            ci = ci.push_next(&mut flags2);
+        }
         unsafe { dev.create_graphics_pipelines(cache, &[ci], None) }
             .map(|p| p[0])
             .map_err(|(_, e)| format!("gpl pre: {e}"))
@@ -387,7 +411,8 @@ pub fn try_make_gfx(
         let mut ri = vk::PipelineRenderingCreateInfo::default()
             .depth_attachment_format(if fmt::is_depth(dfmt) { dfmt } else { vk::Format::UNDEFINED })
             .stencil_attachment_format(if fmt::has_stencil(dfmt) { dfmt } else { vk::Format::UNDEFINED });
-        let ci = vk::GraphicsPipelineCreateInfo::default()
+        let mut flags2 = crate::dgc::pipeline_flags2(flags);
+        let mut ci = vk::GraphicsPipelineCreateInfo::default()
             .flags(flags)
             .stages(&frag_stages)
             .multisample_state(&ms)
@@ -396,6 +421,9 @@ pub fn try_make_gfx(
             .layout(job.layout)
             .push_next(&mut lib_info)
             .push_next(&mut ri);
+        if dgc {
+            ci = ci.push_next(&mut flags2);
+        }
         unsafe { dev.create_graphics_pipelines(cache, &[ci], None) }
             .map(|p| p[0])
             .map_err(|(_, e)| format!("gpl frag: {e}"))
@@ -441,13 +469,17 @@ pub fn try_make_gfx(
             .color_attachment_formats(&cfmt)
             .depth_attachment_format(if fmt::is_depth(dfmt) { dfmt } else { vk::Format::UNDEFINED })
             .stencil_attachment_format(if fmt::has_stencil(dfmt) { dfmt } else { vk::Format::UNDEFINED });
-        let ci = vk::GraphicsPipelineCreateInfo::default()
+        let mut flags2 = crate::dgc::pipeline_flags2(flags);
+        let mut ci = vk::GraphicsPipelineCreateInfo::default()
             .flags(flags)
             .multisample_state(&ms)
             .color_blend_state(&cb)
             .dynamic_state(&dy)
             .push_next(&mut lib_info)
             .push_next(&mut ri);
+        if dgc {
+            ci = ci.push_next(&mut flags2);
+        }
         unsafe { dev.create_graphics_pipelines(cache, &[ci], None) }
             .map(|p| p[0])
             .map_err(|(_, e)| format!("gpl out: {e}"))
@@ -469,10 +501,15 @@ pub fn try_make_gfx(
 
     let mut link_info = vk::PipelineLibraryCreateInfoKHR::default().libraries(&libs);
     let _dyn_unused = &DYNAMIC;
-    let ci = vk::GraphicsPipelineCreateInfo::default()
-        .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+    let link_flags = vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT;
+    let mut flags2 = crate::dgc::pipeline_flags2(link_flags);
+    let mut ci = vk::GraphicsPipelineCreateInfo::default()
+        .flags(link_flags)
         .layout(job.layout)
         .push_next(&mut link_info);
+    if dgc {
+        ci = ci.push_next(&mut flags2);
+    }
     match unsafe { dev.create_graphics_pipelines(cache, &[ci], None) } {
         Ok(p) => {
             gpl.linked.fetch_add(1, Relaxed);
@@ -546,18 +583,22 @@ mod tests {
         let gx1 = j1.gfx.as_ref().unwrap();
         let uses = SpirvUses::default();
 
-        assert_eq!(hash_vi_key(gx1), hash_vi_key(gx1));
-        assert_eq!(hash_pre_rast_key(&j1, gx1, false, true), hash_pre_rast_key(&j1, gx1, false, true));
-        assert_ne!(hash_pre_rast_key(&j1, gx1, false, true), hash_pre_rast_key(&j2, gx1, false, true));
-        assert_ne!(hash_frag_key(&j1, gx1, &uses, false), hash_frag_key(&j3, gx1, &uses, false));
-        assert_ne!(hash_frag_key(&j1, gx1, &uses, false), hash_frag_key(&j2, gx1, &uses, false));
-        assert_eq!(hash_frag_out_key(gx1, &uses, false), hash_frag_out_key(gx1, &uses, false));
-        assert_ne!(hash_frag_out_key(gx1, &uses, false), hash_frag_out_key(gx1, &uses, true));
+        assert_eq!(hash_vi_key(gx1, false), hash_vi_key(gx1, false));
+        assert_ne!(hash_vi_key(gx1, false), hash_vi_key(gx1, true));
+        assert_eq!(hash_pre_rast_key(&j1, gx1, false, true, false), hash_pre_rast_key(&j1, gx1, false, true, false));
+        assert_ne!(hash_pre_rast_key(&j1, gx1, false, true, false), hash_pre_rast_key(&j1, gx1, false, true, true));
+        assert_ne!(hash_pre_rast_key(&j1, gx1, false, true, false), hash_pre_rast_key(&j2, gx1, false, true, false));
+        assert_ne!(hash_frag_key(&j1, gx1, &uses, false, false), hash_frag_key(&j3, gx1, &uses, false, false));
+        assert_ne!(hash_frag_key(&j1, gx1, &uses, false, false), hash_frag_key(&j1, gx1, &uses, false, true));
+        assert_ne!(hash_frag_key(&j1, gx1, &uses, false, false), hash_frag_key(&j2, gx1, &uses, false, false));
+        assert_eq!(hash_frag_out_key(gx1, &uses, false, false), hash_frag_out_key(gx1, &uses, false, false));
+        assert_ne!(hash_frag_out_key(gx1, &uses, false, false), hash_frag_out_key(gx1, &uses, false, true));
+        assert_ne!(hash_frag_out_key(gx1, &uses, false, false), hash_frag_out_key(gx1, &uses, true, false));
         let mut j_depth = sample_job([1; 16], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         j_depth.gfx.as_mut().unwrap().g.depth_format = 40;
         assert_ne!(
-            hash_frag_out_key(gx1, &uses, false),
-            hash_frag_out_key(j_depth.gfx.as_ref().unwrap(), &uses, false)
+            hash_frag_out_key(gx1, &uses, false, false),
+            hash_frag_out_key(j_depth.gfx.as_ref().unwrap(), &uses, false, false)
         );
     }
 }

@@ -522,6 +522,9 @@ impl Drop for VulkanBackend {
                 sh.shutdown(&self.d);
             }
             self.vk.shutdown();
+            if let Some(mut dgc) = self.dgc.take() {
+                dgc.destroy(&self.d);
+            }
             for (_, p) in self.pipes.built.drain() {
                 self.d.dev.destroy_pipeline(p.pipeline, None);
             }

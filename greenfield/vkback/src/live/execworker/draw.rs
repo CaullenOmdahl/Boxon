@@ -90,7 +90,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     }
 
     #[inline]
-    fn lookup_pipe(&mut self, id: u64) -> (Option<&'a crate::Pipe>, Option<&'a frame::gfx::GraphicsState>) {
+    pub(super) fn lookup_pipe(&mut self, id: u64) -> (Option<&'a crate::Pipe>, Option<&'a frame::gfx::GraphicsState>) {
         if self.cached_pipe.0 != id {
             let b = self.snap.built.get(&id);
             let g = self.snap.pipelines.get(&id).and_then(|p| p.graphics.as_deref());
@@ -149,14 +149,20 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         let id = self.rec.cur_pipeline;
         let (built_opt, g) = self.lookup_pipe(id);
         let Some(built) = built_opt else {
+            self.flush_dgc_run();
             self.fail("graphics pipeline unavailable", format!("{id:#x}"));
             return;
         };
         self.census_draw(id, g);
-        let (trs, pipeline, layout, vb_slots, has_root_uav) = (&built.trs, built.pipeline, built.layout, &built.vb_slots, built.has_root_uav);
+        let (trs, pipeline, layout, vb_slots, has_root_uav, rect_gs) = (&built.trs, built.pipeline, built.layout, &built.vb_slots, built.has_root_uav, built.rect_gs);
+        // INVARIANT (#468): Fast-path continuation absorbs push-only same-pipeline draws into the
+        // open DGC run without repeating pass/bind/dynamic/VB/IB setup. Any disqualifier flushes
+        // the open run before any new op is pushed onto the tape.
+        if self.dgc_try_continue_draw(id, trs, has_root_uav, &call) {
+            return;
+        }
         self.pre_op("op: draw");
         let (words_buf, words_len) = self.push_block(Stage::Graphics, trs);
-        let words = &words_buf[..words_len];
         let can_reuse = self.same_pass();
         let mut ext = vk::Extent2D { width: 0, height: 0 };
         // The pass's shading-rate attachment (#214): kept with an open pass, decided at the start of a new one.
@@ -241,32 +247,6 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         let (vp, sc) = (&vp_buf[..n_vp], &sc_buf[..n_vp]);
         let topo = pipestate::topology(self.rec.topology);
         self.bind_cached(vk::PipelineBindPoint::GRAPHICS, pipeline, layout);
-        let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4) };
-        self.cur_tape().push_bytes(bytes, |at, len| Op::Push {
-            layout,
-            stages: vk::ShaderStageFlags::ALL,
-            offset: 0,
-            at,
-            len,
-        });
-        if bytes.len() > crate::spv_pass::quadmask::PUSH_OFFSET as usize {
-            self.last_quad = None;
-        }
-        // INVARIANT (#215): as `draw.rs`: cached per command buffer (all title pipeline layouts
-        // share the identical `[0..256, ALL]` push range; reset on CB/foreign-layout change).
-        let quad_on = crate::config_overlay::quad_sample_fades();
-        let quad_val = crate::spv_pass::quadmask::push_value(self.rec.quad_sample_mask, quad_on);
-        let quad = crate::spv_pass::quadmask::push_bytes(self.rec.quad_sample_mask, quad_on);
-        if self.last_quad != Some(quad_val) {
-            self.cur_tape().push_bytes(&quad, |at, len| Op::Push {
-                layout,
-                stages: vk::ShaderStageFlags::ALL,
-                offset: crate::spv_pass::quadmask::PUSH_OFFSET,
-                at,
-                len,
-            });
-            self.last_quad = Some(quad_val);
-        }
         self.out.pstate.pipeline = id;
         let cb = self.local_cb;
         let vrs = crate::dev::vrs::draw_rate(self.rec.shading_rate, self.rec.shading_rate_image, &self.snap.vrs, crate::config_overlay::vrs_mode(), pass_vrs);
@@ -348,19 +328,51 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                 }
             }
         }
-        let op = match call {
-            DrawCall::Indexed { index_count, instance_count, start_index, base_vertex, start_instance } => {
-                Op::DrawIndexed(index_count, instance_count, start_index, base_vertex, start_instance)
+        let quad_on = crate::config_overlay::quad_sample_fades();
+        let quad_val = crate::spv_pass::quadmask::push_value(self.rec.quad_sample_mask, quad_on);
+        let quad = crate::spv_pass::quadmask::push_bytes(self.rec.quad_sample_mask, quad_on);
+        // INVARIANT (#468): All pass/pipeline/descriptor/dynamic/VB/IB setup is already taped above.
+        // Either open a new DGC run holding this first draw (deferring push+draw until flush), or
+        // emit the normal `Op::Push` + quad mask + `Op::Draw*` immediately.
+        if !self.dgc_try_open_draw(id, pipeline, layout, rect_gs, words_buf, words_len, quad, quad_val, &call) {
+            let words = &words_buf[..words_len];
+            let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4) };
+            self.cur_tape().push_bytes(bytes, |at, len| Op::Push {
+                layout,
+                stages: vk::ShaderStageFlags::ALL,
+                offset: 0,
+                at,
+                len,
+            });
+            if bytes.len() > crate::spv_pass::quadmask::PUSH_OFFSET as usize {
+                self.last_quad = None;
             }
-            DrawCall::Draw { vertex_count, instance_count, start_vertex, start_instance } => {
-                Op::Draw(vertex_count, instance_count, start_vertex, start_instance)
+            // INVARIANT (#215): as `draw.rs`: cached per command buffer (all title pipeline layouts
+            // share the identical `[0..256, ALL]` push range; reset on CB/foreign-layout change).
+            if self.last_quad != Some(quad_val) {
+                self.cur_tape().push_bytes(&quad, |at, len| Op::Push {
+                    layout,
+                    stages: vk::ShaderStageFlags::ALL,
+                    offset: crate::spv_pass::quadmask::PUSH_OFFSET,
+                    at,
+                    len,
+                });
+                self.last_quad = Some(quad_val);
             }
-            DrawCall::Mesh { x, y, z } => Op::DrawMesh(x, y, z),
-            DrawCall::Indirect { kind: IndirectKind::Draw, buffer, offset } => Op::DrawIndirect(buffer, offset, 1, 16),
-            DrawCall::Indirect { kind: IndirectKind::DrawIndexed, buffer, offset } => Op::DrawIndexedIndirect(buffer, offset, 1, 20),
-            DrawCall::Indirect { buffer, offset, .. } => Op::DrawMeshIndirect(buffer, offset, 1, 12),
-        };
-        self.cur_tape().push(op);
+            let op = match call {
+                DrawCall::Indexed { index_count, instance_count, start_index, base_vertex, start_instance } => {
+                    Op::DrawIndexed(index_count, instance_count, start_index, base_vertex, start_instance)
+                }
+                DrawCall::Draw { vertex_count, instance_count, start_vertex, start_instance } => {
+                    Op::Draw(vertex_count, instance_count, start_vertex, start_instance)
+                }
+                DrawCall::Mesh { x, y, z } => Op::DrawMesh(x, y, z),
+                DrawCall::Indirect { kind: IndirectKind::Draw, buffer, offset } => Op::DrawIndirect(buffer, offset, 1, 16),
+                DrawCall::Indirect { kind: IndirectKind::DrawIndexed, buffer, offset } => Op::DrawIndexedIndirect(buffer, offset, 1, 20),
+                DrawCall::Indirect { buffer, offset, .. } => Op::DrawMeshIndirect(buffer, offset, 1, 12),
+            };
+            self.cur_tape().push(op);
+        }
         self.out.dirty = true;
         if has_root_uav {
             self.record_pro_root_uavs(Stage::Graphics, trs);
@@ -370,6 +382,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     }
 
     pub(super) fn dispatch_call(&mut self, direct: Option<(u32, u32, u32)>, indirect: Option<(vk::Buffer, u64)>) {
+        self.flush_dgc_run();
         let id = self.rec.cur_pipeline;
         let Some(built) = self.lookup_pipe(id).0 else {
             self.fail("compute pipeline unavailable", format!("{id:#x}"));
@@ -416,7 +429,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         self.out.prev_pipe = id;
     }
 
-    fn record_pro_root_uavs(&mut self, stage: Stage, trs: &[crate::shader::Translated]) {
+    pub(super) fn record_pro_root_uavs(&mut self, stage: Stage, trs: &[crate::shader::Translated]) {
         if self.clamp_pro_idx.is_none() {
             return;
         }

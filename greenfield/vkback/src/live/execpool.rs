@@ -78,6 +78,10 @@ pub(super) struct WorkerScratch {
     pub(super) clamp_site: Option<crate::clampbatch::Site>,
     pub(super) exact_due: Vec<(crate::exact::Key, u64)>,
     pub(super) exact_copied: Vec<(crate::exact::Key, u64)>,
+    /// Per-worker contiguous DGC token-stream sub-chunk (`#468`).
+    pub(super) dgc_chunk: super::dgc::WorkerStreamChunk,
+    /// Reusable buffered sequence list for open DGC runs (`#468`, zero steady-state allocs).
+    pub(super) dgc_seqs: Vec<super::dgc::PendingSeq>,
 }
 
 #[derive(Default)]

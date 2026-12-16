@@ -443,6 +443,16 @@ pub fn strides_dynamic(bindings: usize) -> bool {
 /// clip" (state.c:3742), which also leaves depth unclamped where the title clips.
 pub static DEPTH_CLIP_EXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Opt-in `VK_EXT_device_generated_commands` graphics-pipeline bindability (`#468`).
+///
+/// INVARIANT (#468): Set before any graphics pipeline is compiled in `VulkanBackend::with_dev`
+/// when `VKB_DGC=1` and the device supports DGC; chains `PIPELINE_CREATE_2_INDIRECT_BINDABLE_EXT`
+/// on monolithic and GPL graphics pipelines (compute pipelines untouched). Always `false` when
+/// `VKB_DGC` is off so default pipeline creation and cache keys stay byte-identical.
+pub static PIPE_DGC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Count of graphics pipeline creations where `INDIRECT_BINDABLE` failed and fell back.
+pub static PIPE_DGC_FAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The rasterizer's depth clamp and, with the extension, its depth clip info for DepthClipEnable `clip`.
 pub(crate) fn depth_clip(clip: bool, ext: bool) -> (bool, Option<vk::PipelineRasterizationDepthClipStateCreateInfoEXT<'static>>) {
     if ext {
@@ -579,11 +589,23 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
     let dyn_states = dynamic_states(is_mesh, strides_dynamic(gx.vbinds.len()), VRS_DYNAMIC.load(std::sync::atomic::Ordering::Relaxed));
     let dy =vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
     let mut ri = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&cfmt).depth_attachment_format(if fmt::is_depth(dfmt) { dfmt } else { vk::Format::UNDEFINED }).stencil_attachment_format(if fmt::has_stencil(dfmt) { dfmt } else { vk::Format::UNDEFINED });
-    let mut ci = vk::GraphicsPipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT | extra).stages(sci);
+    let base_flags = vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT | extra;
+    let mut ci = vk::GraphicsPipelineCreateInfo::default().flags(base_flags).stages(sci);
     if !is_mesh {
         ci = ci.vertex_input_state(&vi).input_assembly_state(&ia);
     }
     let ci = ci.viewport_state(&vp).rasterization_state(&rs).multisample_state(&ms).depth_stencil_state(&ds).color_blend_state(&cb).dynamic_state(&dy).layout(layout).push_next(&mut ri);
+    if PIPE_DGC.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut flags2 = crate::dgc::pipeline_flags2(base_flags);
+        let ci_dgc = ci.push_next(&mut flags2);
+        match unsafe { dev.create_graphics_pipelines(cache, &[ci_dgc], None) } {
+            Ok(p) => return Ok(p[0]),
+            Err(_) => {
+                PIPE_DGC_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                PIPE_DGC.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
     unsafe { dev.create_graphics_pipelines(cache, &[ci], None) }.map(|p| p[0]).map_err(|(_, e)| format!("graphics pipeline: {e}"))
 }
 

@@ -18,6 +18,14 @@ impl Live {
             self.be.unread_named(self.present_hint.as_slice());
         }
         self.be.res.pins.advance_frame();
+        if self.be.dgc.is_some() {
+            let cur_serial = self.be.sync.serial;
+            let has_unsubmitted = !self.be.sync.ended.is_empty() || !self.be.sync.held.borrow().0.is_empty();
+            let done = self.be.completed_serial();
+            if let Some(dgc) = self.be.dgc.as_mut() {
+                dgc.advance_frame(cur_serial, has_unsubmitted, done);
+            }
+        }
         if let Some(sh) = &self.be.srvshadow {
             sh.begin_present();
         }
@@ -162,6 +170,9 @@ impl Live {
             }
             if let Some(line) = self.be.rtas.telemetry_summary() {
                 (self.log)(&format!("  {line}"));
+            }
+            if let Some(dgc) = self.be.dgc.as_ref() {
+                (self.log)(&format!("  {}", dgc.stats.take_line()));
             }
             if let Some(line) = self.governor.take_window_line() {
                 (self.log)(&format!("  {line}"));

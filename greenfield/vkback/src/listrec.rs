@@ -70,6 +70,9 @@ pub struct ListRec {
     /// reset: every sample of every pixel, which the draw reads through
     /// [`crate::spv_pass::quadmask::push_words`].
     pub quad_sample_mask: u64,
+    /// Monotonic state-generation counter bumped on every graphics state change except
+    /// `set_root_constants` and `set_quad_sample_mask` (`#468` DGC continuation invariant).
+    pub dgc_state_gen: u64,
 }
 
 impl ListRec {
@@ -100,6 +103,7 @@ impl ListRec {
             shading_rate_image: 0,
             vrs_att: None,
             quad_sample_mask: u64::MAX,
+            dgc_state_gen: 0,
         }
     }
 
@@ -280,6 +284,7 @@ impl ListRec {
         // INVARIANT (#215): a Reset returns the quad sample mask to all ones, as the guest's
         // `State::reset` does (it records only changes from the list's current mask).
         self.quad_sample_mask = u64::MAX;
+        self.dgc_state_gen = 0;
         self.cur_pipeline = pipeline;
     }
 }

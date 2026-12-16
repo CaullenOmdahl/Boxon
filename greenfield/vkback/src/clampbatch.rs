@@ -132,20 +132,41 @@ pub(crate) struct Site {
 }
 
 /// The compute-to-indirect barrier that makes a clamp's writes visible to the indirect reads of the
-/// ops after it.
-pub(crate) fn clamp_barrier() -> vk::MemoryBarrier2<'static> {
+/// ops after it. When `dgc` is true (`#468`), also orders `clamp.comp` writes into DGC token-stream
+/// slots against `COMMAND_PREPROCESS_BIT_EXT / COMMAND_PREPROCESS_READ_BIT_EXT` outside the render pass.
+pub(crate) fn clamp_barrier_for(dgc: bool) -> vk::MemoryBarrier2<'static> {
+    let mut dst_stage = vk::PipelineStageFlags2::DRAW_INDIRECT;
+    let mut dst_access = vk::AccessFlags2::INDIRECT_COMMAND_READ;
+    if dgc {
+        dst_stage |= vk::PipelineStageFlags2::from_raw(crate::dgc::STAGE_2_COMMAND_PREPROCESS_EXT);
+        dst_access |= vk::AccessFlags2::from_raw(crate::dgc::ACCESS_2_COMMAND_PREPROCESS_READ_EXT);
+    }
     vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
         .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-        .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
-        .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
+}
+
+/// Default compute-to-indirect barrier (`dgc = false`).
+#[allow(dead_code)]
+pub(crate) fn clamp_barrier() -> vk::MemoryBarrier2<'static> {
+    clamp_barrier_for(false)
 }
 
 /// Records a clamp site at the end of `t` holding `first`: bind the clamp pipeline, push the
 /// record, `Dispatch(1, 1, 1)`, the clamp barrier (inside a label when `labels`). The caller has
 /// ended the open render pass and forgets the bound pipeline and descriptors (the site rebinds a
 /// compute pipeline of another layout).
-pub(crate) fn open_site(t: &mut TapeData, cb: usize, pipe: vk::Pipeline, layout: vk::PipelineLayout, labels: bool, first: &[u8; REC]) -> Site {
+pub(crate) fn open_site_for(
+    t: &mut TapeData,
+    cb: usize,
+    pipe: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    labels: bool,
+    dgc: bool,
+    first: &[u8; REC],
+) -> Site {
     if labels {
         t.push_bytes(c"sync: clamp_prologue".to_bytes_with_nul(), |at, len| Op::BeginLabel { at, len, color: [0.95, 0.55, 0.15, 1.0] });
     }
@@ -155,11 +176,17 @@ pub(crate) fn open_site(t: &mut TapeData, cb: usize, pipe: vk::Pipeline, layout:
     t.push_bytes(first, |at, len| Op::Push { layout, stages: vk::ShaderStageFlags::COMPUTE, offset: 0, at, len });
     let dispatch_op = t.ops.len();
     t.push(Op::Dispatch(1, 1, 1));
-    t.mem_barrier2(clamp_barrier());
+    t.mem_barrier2(clamp_barrier_for(dgc));
     if labels {
         t.push(Op::EndLabel);
     }
     Site { cb, push_op, push_at, dispatch_op }
+}
+
+/// Convenience wrapper for [`open_site_for`] with `dgc = false`.
+#[cfg(test)]
+pub(crate) fn open_site(t: &mut TapeData, cb: usize, pipe: vk::Pipeline, layout: vk::PipelineLayout, labels: bool, first: &[u8; REC]) -> Site {
+    open_site_for(t, cb, pipe, layout, labels, false, first)
 }
 
 /// Closes a window: a table plan turns the site into the table dispatch (the group count and the

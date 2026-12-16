@@ -111,6 +111,7 @@ pub fn is_compute_safe_op(op: &Op) -> bool {
         | Op::DrawIndexedIndirect(..)
         | Op::DrawMesh(..)
         | Op::DrawMeshIndirect(..)
+        | Op::ExecuteDgc(..)
         | Op::Viewport(..)
         | Op::Viewports(..)
         | Op::Scissor(..)
@@ -193,6 +194,8 @@ pub struct Fns {
     pub debug_utils: Option<ash::ext::debug_utils::Device>,
     /// `vkCmdSetFragmentShadingRateKHR` when the device has `VK_KHR_fragment_shading_rate` (#214).
     pub fsr: Option<ash::khr::fragment_shading_rate::Device>,
+    /// `vkCmdExecuteGeneratedCommandsEXT` dispatch when `VK_EXT_device_generated_commands` is enabled (#468).
+    pub dgc: Option<Arc<crate::dgc::DgcDevice>>,
 }
 
 pub use crate::dev::vrs::VrsPass;
@@ -277,6 +280,8 @@ pub enum Op {
     DrawIndexedIndirect(vk::Buffer, u64, u32, u32),
     DrawMesh(u32, u32, u32),
     DrawMeshIndirect(vk::Buffer, u64, u32, u32),
+    /// `vkCmdExecuteGeneratedCommandsEXT` (`#468`, implicit preprocess, boxed so `size_of::<Op>() <= 64`).
+    ExecuteDgc(Box<crate::dgc::DgcOp>),
     Dispatch(u32, u32, u32),
     DispatchIndirect(vk::Buffer, u64),
     FillBuffer(vk::Buffer, u64, u64, u32),
@@ -1099,6 +1104,11 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
             Op::DrawIndexedIndirect(b, o, n, s) => d.cmd_draw_indexed_indirect(cb, *b, *o, *n, *s),
             Op::DrawMesh(x, y, z) => f.mesh.cmd_draw_mesh_tasks(cb, *x, *y, *z),
             Op::DrawMeshIndirect(b, o, n, s) => f.mesh.cmd_draw_mesh_tasks_indirect(cb, *b, *o, *n, *s),
+            Op::ExecuteDgc(op) => {
+                if let Some(dgc) = &f.dgc {
+                    dgc.cmd_execute(cb, op);
+                }
+            }
             Op::Dispatch(x, y, z) => d.cmd_dispatch(cb, *x, *y, *z),
             Op::DispatchIndirect(b, o) => d.cmd_dispatch_indirect(cb, *b, *o),
             Op::FillBuffer(b, o, s, v) => d.cmd_fill_buffer(cb, *b, *o, *s, *v),
