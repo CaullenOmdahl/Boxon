@@ -4,16 +4,22 @@
 //! `select(guard, new, old)` (`Tag::Guard`) and every guarded memory/image/LDS
 //! access opens its own `begin_guarded`/`end_guarded` diamond. Default-on via
 //! [`super::bitcode::opt::REGIONS`] (`2048`, in `DEFAULT = 2367`; `319` opts
-//! out), this module scans compute shader IR blocks for maximal contiguous
-//! stretches of guarded vector instructions sharing an outer guard `G`
-//! (including nested sub-guards `g2` with `implies_ro(g2, G)`) and lowers each
-//! qualifying stretch as one `head -> then -> join` diamond:
+//! out), this module scans compute and graphics (`CS`/`MS`/`PS`/`VS`) IR blocks
+//! for maximal contiguous stretches of guarded vector instructions sharing an
+//! outer guard `G` (including nested sub-guards `g2` with `implies_ro(g2, G)`)
+//! and lowers each qualifying stretch as one `head -> then -> join` diamond:
 //!
-//! - **I1 (Hard splitters):** `s_barrier`, `Exp`, `Ds` under `split_lds`,
-//!   whole-wave sections (`self.sections`, inclusive `s..=sec.end`), waterfall
-//!   compares, `Atom::Opaque` guard/selector/descriptor consumers, DPP, and
-//!   cross-lane/wave ops (`ds_swizzle*`, `ds_*permute*`, `v_mbcnt*`,
-//!   `v_readlane*`, `v_readfirstlane*`, `v_writelane*`, `v_permlane*`) split.
+//! - **I1 (Hard splitters):** `s_barrier`, `Exp`, `Vintrp`/`v_interp_*`
+//!   (unguarded `io::interp` pixel attribute writes), `s_quadmask*`/`s_wqm*`,
+//!   PS implicit-derivative `Image` ops (`image_sample*`, `image_sample_b*`,
+//!   `image_sample_c*`, `image_get_lod`, `image_gather4`), PS `ordered` ROV
+//!   sites, `Ds` under `split_lds`, whole-wave sections (`self.sections`,
+//!   inclusive `s..=sec.end`), waterfall compares, `Atom::Opaque`
+//!   guard/selector/descriptor consumers, DPP, and cross-lane/wave ops
+//!   (`ds_swizzle*`, `ds_*permute*`, `v_mbcnt*`, `v_readlane*`,
+//!   `v_readfirstlane*`, `v_writelane*`, `v_permlane*`) split. Pure-`Atom::Quad`
+//!   outer guards in `PS` are skipped so narrower lane sub-guards inside start
+//!   their own region without a dead `CondBr(true)` wrapper.
 //! - **I2 (Mask-as-data / ballot splitters):** Any op reading a lane mask or
 //!   `scc_some` as data (including untracked `v_cndmask_b32`/`_co_ci_` `src[2]`
 //!   low/high dwords), or writing a mask/`scc_some` read as data elsewhere,
@@ -395,16 +401,36 @@ pub(in super::super) fn scalar_inst_reads(
     out
 }
 
+/// Returns true if an `Image` instruction uses implicit 2x2 pixel-quad derivatives
+/// (`sample`, `sampleBias`, `sampleCmp`, `calculateLOD`, or implicit-LOD `gather4`)
+/// and therefore must execute at full quad participation outside any divergent
+/// [`GuardRegion`] in pixel shaders.
+pub(in super::super) fn is_implicit_deriv_image(name: &str) -> bool {
+    matches!(
+        name,
+        "image_sample"
+            | "image_sample_o"
+            | "image_sample_cl"
+            | "image_sample_b"
+            | "image_sample_b_cl"
+            | "image_sample_c"
+            | "image_sample_c_cl"
+            | "image_get_lod"
+            | "image_gather4"
+    )
+}
+
 impl<'a> Lower<'a> {
-    /// Pre-scans compute IR blocks for qualifying [`GuardRegion`]s when
-    /// [`super::bitcode::opt::REGIONS`] is enabled (default-on; `319` opts out).
+    /// Pre-scans compute and graphics (`CS`/`MS`/`PS`/`VS`) IR blocks for qualifying
+    /// [`GuardRegion`]s when [`super::bitcode::opt::REGIONS`] is enabled (default-on;
+    /// `319` opts out).
     ///
     /// Preconditions: `self.find_sections()` has already run (`I1`).
     pub(super) fn find_guard_regions(&mut self, lifted_loops: &HashMap<usize, rayquery::LiftedLoop>) {
         let opt = super::shader_opt();
         if opt & super::bitcode::opt::REGIONS == 0
-            || self.x.native.stage != HwStage::Cs
-            || self.s.threads.is_none()
+            || !matches!(self.x.native.stage, HwStage::Cs | HwStage::Ms | HwStage::Ps | HwStage::Vs)
+            || (self.x.native.stage == HwStage::Cs && self.s.threads.is_none())
             || self.pairs.is_some()
         {
             return;
@@ -426,14 +452,21 @@ impl<'a> Lower<'a> {
         if in_section[k]
             || self.x.res.waterfall.compares.contains(&(b, k))
             || uses.opaque_sites.contains(&(b, k))
+            || self.ordered.contains(&(b, k))
         {
             return true;
         }
         let inst = &self.x.p.blocks[b].insts[k];
         let (name, st) = (inst.name(), self.x.st);
-        // INVARIANT (#228, I1): barriers, exports, split-LDS, DPP, and cross-lane ops split.
+        // INVARIANT (#228, I1): barriers, exports, interpolation (unguarded `io::interp`
+        // writes), split-LDS, PS implicit-derivative samples, WQM/quadmask ops, DPP,
+        // and cross-lane ops split so helper-lane/quad/wave semantics stay exact.
         let cross_lane = name == "s_barrier"
-            || matches!(inst.fields, Fields::Exp { .. })
+            || matches!(inst.fields, Fields::Exp { .. } | Fields::Vintrp { .. })
+            || name.starts_with("v_interp_")
+            || name.starts_with("s_quadmask")
+            || name.starts_with("s_wqm")
+            || (self.s.pixel && matches!(inst.fields, Fields::Image { .. }) && is_implicit_deriv_image(name))
             || (self.split_lds && matches!(inst.fields, Fields::Ds { .. }))
             || name.starts_with("ds_swizzle")
             || name.contains("permute")
@@ -476,7 +509,17 @@ impl<'a> Lower<'a> {
                 i += 1;
                 continue;
             };
+            // INVARIANT (#228): `Atom::Quad(_)` lowers to constant `true` (`wave_ops.rs`),
+            // so in pixel shaders a guard built solely from `Quad`/`Constant` atoms opens
+            // a dead branch; skip it as an outer region guard so any narrower lane
+            // sub-guard inside starts the region while leaving CS byte-identical.
             if matches!(outer_g, Bool::TRUE | Bool::FALSE)
+                || (self.s.pixel
+                    && st
+                        .bools
+                        .support(outer_g)
+                        .into_iter()
+                        .all(|a| matches!(a, Atom::Quad(_) | Atom::Constant(_))))
                 || self.is_hard_splitter(b, i, &in_section, uses)
                 || !guarded_vector_writes_ok(st, &insts[i], &uses.masks_read_as_data)
             {

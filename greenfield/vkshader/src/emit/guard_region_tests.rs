@@ -16,7 +16,8 @@ use super::bitcode::{Bin, Cast, Const, Module, Op, Term, TypeDef, V, pred};
 use super::lower::{self, Lowered};
 use super::with_shader_opt;
 use crate::native::{
-    ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    ComputeIo, HwStage, MeshIo, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+    UsedResource,
 };
 use crate::{gfx10, io, resource, spill, structure};
 
@@ -1603,5 +1604,180 @@ fn untracked_cndmask_src2_flags_tracked_mask_lo_and_wave64_hi() {
     assert!(
         !lower::guard_region::reads_mask_operand_as_data(true, &st, cndmasks[2]),
         "normal src[2] in st.masks must NOT flag mask-as-data"
+    );
+}
+
+/// 17. Graphics stages (`PS`, `VS`, `MS`) coalesce qualifying guarded stretches
+///     under `REGIONS` (`DEFAULT = 2367`) vs `BASELINE_NO_REGIONS (319)` with
+///     valid SSA dominance and zero guard selects remaining (`#228`).
+#[test]
+fn graphics_stages_ps_vs_ms_coalesce_guarded_stretches_228() {
+    let stages: [(HwStage, StageIo, u8); 3] = [
+        (
+            HwStage::Ps,
+            StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0x0002_0000, // POS_X in v0
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            0,
+        ),
+        (
+            HwStage::Vs,
+            StageIo::Vs {
+                inputs: vec![],
+                outputs: vec![],
+            },
+            0,
+        ),
+        (
+            HwStage::Ms,
+            StageIo::Ms(MeshIo {
+                outputs: vec![],
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 32,
+                max_primitives: 32,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            8, // NGG merged stage: user SGPRs start at s8
+        ),
+    ];
+
+    for (stage, io_cfg, ubase) in stages {
+        let mut w = vec![
+            s_mov_b32(ubase + 5, 0x80), // high address dword = 0
+        ];
+        w.extend(s_load_dwordx4(20, ubase + 4, 0x20));
+        w.extend([
+            v_lshlrev_b32_iv(20, 0x82, 0),    // v20 = v0 << 2
+            v_mov_imm(1, 1)[0],
+            v_mov_imm(1, 1)[1],
+            v_lshlrev_b32_vv(2, 0, 1),        // v2 = 1 << v0
+            v_and_b32_sv(3, ubase, 2),        // v3 = root_const0 & (1 << v0)
+            v_cmp_ne_u32_iv(0x80, 3),         // vcc = (v3 != 0)
+            v_add_nc_u32_iv(5, 0x8A, 0),      // v5 = v0 + 10
+            s_and_saveexec_b32(16, 0x6A),     // narrow EXEC with vcc
+            v_add_nc_u32_iv(5, 0x81, 5),      // 1
+            v_add_nc_u32_iv(5, 0x82, 5),      // 2
+            v_add_nc_u32_iv(5, 0x83, 5),      // 3
+            v_add_nc_u32_iv(5, 0x84, 5),      // 4
+            v_add_nc_u32_iv(5, 0x85, 5),      // 5
+            v_add_nc_u32_iv(5, 0x86, 5),      // 6
+            s_restore_exec_b32(16),           // restore EXEC
+        ]);
+        w.extend(buffer_store_dword(5, 20, 20, 0));
+        w.push(S_ENDPGM);
+
+        let mut native = standard_native(&w, 32, 0);
+        native.stage = stage;
+        native.io = io_cfg;
+
+        let base = lower_arm(&native, BASELINE_NO_REGIONS);
+        let reg = lower_arm(&native, DEFAULT);
+        verify_ssa_dominance(&base.module);
+        verify_ssa_dominance(&reg.module);
+
+        let sel_base = live_select_count(&base.module);
+        let sel_reg = live_select_count(&reg.module);
+        let br_base = cond_br_count(&base.module);
+        let br_reg = cond_br_count(&reg.module);
+        assert!(
+            sel_base > 0 && sel_reg == 0,
+            "{stage:?}: REGIONS must eliminate guard selects (base={sel_base}, reg={sel_reg})"
+        );
+        assert!(
+            br_reg > br_base,
+            "{stage:?}: REGIONS must coalesce into a structured CondBr diamond (base={br_base}, reg={br_reg})"
+        );
+    }
+}
+
+/// 18. Pixel-shader implicit-derivative `Image` classifier covers every
+///     implicit-LOD sample/LOD/gather op and leaves explicit-LOD ops eligible
+///     for guarded-region coalescing (`#228`).
+#[test]
+fn ps_implicit_deriv_image_classifier_covers_all_implicit_lod_ops_228() {
+    for op in [
+        "image_sample",
+        "image_sample_o",
+        "image_sample_cl",
+        "image_sample_b",
+        "image_sample_b_cl",
+        "image_sample_c",
+        "image_sample_c_cl",
+        "image_get_lod",
+        "image_gather4",
+    ] {
+        assert!(
+            lower::guard_region::is_implicit_deriv_image(op),
+            "{op} uses implicit 2x2 quad derivatives and must split PS guard regions"
+        );
+    }
+    for op in [
+        "image_sample_l",
+        "image_sample_lz",
+        "image_sample_lz_o",
+        "image_sample_d",
+        "image_sample_d_cl",
+        "image_sample_c_lz",
+        "image_gather4_l",
+        "image_gather4_lz",
+        "image_load",
+        "image_load_mip",
+        "image_store",
+        "image_get_resinfo",
+    ] {
+        assert!(
+            !lower::guard_region::is_implicit_deriv_image(op),
+            "{op} does not use implicit quad derivatives"
+        );
+    }
+}
+
+/// 19. In a pixel shader, `s_wqm_b32` (`Atom::Quad`) splits guard regions and
+///     pure-`Quad` outer guards do not wrap an inner lane-guarded stretch in a
+///     dead `CondBr(true)` diamond (`#228`).
+#[test]
+fn ps_pure_quad_outer_guard_skips_dead_wrapper_and_coalesces_inner_228() {
+    // `s_wqm_b32 exec_lo, exec_lo` (SOP1 op 0x09) = 0xBEFE_097E.
+    let mut w = prologue_lane_bit_test();
+    w.extend([
+        0xBEFE_097E,                   // s_wqm_b32 exec_lo, exec_lo (pure Atom::Quad guard)
+        v_add_nc_u32_iv(5, 0x8A, 0),   // v5 = v0 + 10 (under pure Atom::Quad)
+        s_and_saveexec_b32(6, 0x6A),   // narrow EXEC with vcc (real per-lane guard)
+        v_add_nc_u32_iv(5, 0x81, 5),   // 1
+        v_add_nc_u32_iv(5, 0x82, 5),   // 2
+        v_add_nc_u32_iv(5, 0x83, 5),   // 3
+        v_add_nc_u32_iv(5, 0x84, 5),   // 4
+        v_add_nc_u32_iv(5, 0x85, 5),   // 5
+        v_add_nc_u32_iv(5, 0x86, 5),   // 6
+        s_restore_exec_b32(6),
+    ]);
+    w.extend(buffer_store_dword(5, 20, 12, 0));
+    w.push(S_ENDPGM);
+
+    let mut native = standard_native(&w, 32, 0);
+    native.stage = HwStage::Ps;
+    native.io = StageIo::Ps {
+        inputs: vec![],
+        input_addr: 0x0002_0000,
+        db_shader_control: 0,
+        patches: vec![],
+    };
+
+    let reg = lower_arm(&native, DEFAULT);
+    verify_ssa_dominance(&reg.module);
+    assert_eq!(
+        live_select_count(&reg.module),
+        0,
+        "inner lane-guarded stretch under pure-Quad WQM must coalesce to 0 selects"
+    );
+    assert_eq!(
+        cond_br_count(&reg.module),
+        1,
+        "must emit exactly 1 CondBr for the inner lane guard (no dead CondBr for pure-Quad)"
     );
 }
