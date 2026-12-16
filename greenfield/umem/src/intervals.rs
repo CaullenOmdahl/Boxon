@@ -185,3 +185,210 @@ pub(crate) fn intersect_intervals(base: &[(usize, u64)], target: (usize, usize))
     }
     out
 }
+
+/// One contiguous Win32 `MEM_RESERVE` placeholder region reported by `VirtualQuery`.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlaceholderSpan {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) alloc_base: usize,
+}
+
+/// Exact sequence of Win32 placeholder split/coalesce operations needed to carve `[dst, end)`
+/// into a single replaceable placeholder (`#546`).
+///
+/// Order of execution:
+/// 1. Run each `(addr, len)` in `&splits[..split_count]` with
+///    `VirtualFree(addr, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)`.
+/// 2. If `coalesce`, run `VirtualFree(dst, end - dst, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)`.
+/// 3. Replace any tracked placeholders overlapping `[cover_start, cover_end)` with `prefix` and
+///    `suffix` (when present).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlaceholderTakePlan {
+    pub(crate) alloc_base: usize,
+    pub(crate) cover_start: usize,
+    pub(crate) cover_end: usize,
+    pub(crate) splits: [(usize, usize); 2],
+    pub(crate) split_count: usize,
+    pub(crate) coalesce: bool,
+    pub(crate) prefix: Option<(usize, usize)>,
+    pub(crate) suffix: Option<(usize, usize)>,
+}
+
+/// Plans how to isolate `[dst, end)` as a single Win32 placeholder from the contiguous
+/// `VirtualQuery` placeholder regions `spans` covering `[dst, end)`.
+///
+/// INVARIANT (#546): All spans must be contiguous (`spans[i].end == spans[i + 1].start`) and
+/// cover `[dst, end)` completely (`spans[0].start <= dst < spans[0].end` and
+/// `spans.last().start < end <= spans.last().end`). Note that Windows
+/// `VirtualFree(..., MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)` assigns each split placeholder its
+/// own `AllocationBase == BaseAddress`, while `MEM_COALESCE_PLACEHOLDERS` merges any contiguous
+/// placeholders back into one; callers therefore must NOT reject differing `mbi.AllocationBase`
+/// values across split spans.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn plan_placeholder_take(
+    dst: usize,
+    end: usize,
+    spans: &[PlaceholderSpan],
+) -> Option<PlaceholderTakePlan> {
+    if dst >= end || spans.is_empty() {
+        return None;
+    }
+    let first = spans[0];
+    let last = *spans.last()?;
+    if first.start >= first.end
+        || last.start >= last.end
+        || first.start > dst
+        || first.end <= dst
+        || last.start >= end
+        || last.end < end
+    {
+        return None;
+    }
+    let alloc_base = first.alloc_base;
+    for w in spans.windows(2) {
+        if w[0].start >= w[0].end || w[1].start >= w[1].end || w[0].end != w[1].start {
+            return None;
+        }
+    }
+
+    let mut splits = [(0usize, 0usize); 2];
+    let mut split_count = 0usize;
+    let coalesce = spans.len() > 1;
+
+    if spans.len() == 1 {
+        if first.start < dst || end < first.end {
+            splits[0] = (dst, end - dst);
+            split_count = 1;
+        }
+    } else {
+        if first.start < dst {
+            splits[split_count] = (dst, first.end - dst);
+            split_count += 1;
+        }
+        if end < last.end {
+            splits[split_count] = (last.start, end - last.start);
+            split_count += 1;
+        }
+    }
+
+    Some(PlaceholderTakePlan {
+        alloc_base,
+        cover_start: first.start,
+        cover_end: last.end,
+        splits,
+        split_count,
+        coalesce,
+        prefix: (first.start < dst).then_some((first.start, dst)),
+        suffix: (end < last.end).then_some((end, last.end)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PlaceholderSpan, PlaceholderTakePlan, plan_placeholder_take};
+
+    #[test]
+    fn placeholder_plan_handles_single_and_multi_span_coalesce_546() {
+        let base = 0x1_0000_0000usize;
+        let g = 0x1_0000usize;
+
+        // Exact single placeholder: no split, no coalesce.
+        let exact = plan_placeholder_take(
+            base,
+            base + g,
+            &[PlaceholderSpan { start: base, end: base + g, alloc_base: base }],
+        )
+        .expect("exact single placeholder");
+        assert_eq!(
+            exact,
+            PlaceholderTakePlan {
+                alloc_base: base,
+                cover_start: base,
+                cover_end: base + g,
+                splits: [(0, 0), (0, 0)],
+                split_count: 0,
+                coalesce: false,
+                prefix: None,
+                suffix: None,
+            }
+        );
+
+        // Interior slice of one large placeholder: one split, prefix + suffix kept.
+        let inner = plan_placeholder_take(
+            base + g,
+            base + 3 * g,
+            &[PlaceholderSpan { start: base, end: base + 4 * g, alloc_base: base }],
+        )
+        .expect("interior slice of single placeholder");
+        assert_eq!(inner.split_count, 1);
+        assert_eq!(inner.splits[0], (base + g, 2 * g));
+        assert!(!inner.coalesce);
+        assert_eq!(inner.prefix, Some((base, base + g)));
+        assert_eq!(inner.suffix, Some((base + 3 * g, base + 4 * g)));
+
+        // Shattered 64 KiB fragments covering the exact target run (the #546 boot crash shape):
+        // note Windows assigns each split fragment `AllocationBase == BaseAddress`; zero splits,
+        // one MEM_COALESCE_PLACEHOLDERS call.
+        let shattered: Vec<PlaceholderSpan> = (0..4)
+            .map(|i| PlaceholderSpan {
+                start: base + i * g,
+                end: base + (i + 1) * g,
+                alloc_base: base + i * g,
+            })
+            .collect();
+        let coal = plan_placeholder_take(base, base + 4 * g, &shattered)
+            .expect("exact shattered multi-placeholder span");
+        assert_eq!(coal.split_count, 0);
+        assert!(coal.coalesce);
+        assert_eq!(coal.prefix, None);
+        assert_eq!(coal.suffix, None);
+
+        // Partial overlap across two wider adjacent placeholders: split both edges, then coalesce.
+        let partial = plan_placeholder_take(
+            base + g,
+            base + 3 * g,
+            &[
+                PlaceholderSpan { start: base, end: base + 2 * g, alloc_base: base },
+                PlaceholderSpan { start: base + 2 * g, end: base + 4 * g, alloc_base: base + 2 * g },
+            ],
+        )
+        .expect("partial overlap across two placeholders");
+        assert_eq!(partial.split_count, 2);
+        assert_eq!(partial.splits, [(base + g, g), (base + 2 * g, g)]);
+        assert!(partial.coalesce);
+        assert_eq!(partial.prefix, Some((base, base + g)));
+        assert_eq!(partial.suffix, Some((base + 3 * g, base + 4 * g)));
+    }
+
+    #[test]
+    fn placeholder_plan_rejects_gaps_and_short_coverage_546() {
+        let base = 0x1_0000_0000usize;
+        let g = 0x1_0000usize;
+
+        // Non-contiguous gap between spans.
+        assert!(plan_placeholder_take(
+            base,
+            base + 3 * g,
+            &[
+                PlaceholderSpan { start: base, end: base + g, alloc_base: base },
+                PlaceholderSpan { start: base + 2 * g, end: base + 3 * g, alloc_base: base + 2 * g },
+            ],
+        )
+        .is_none());
+
+        // Incomplete coverage (short end).
+        assert!(plan_placeholder_take(
+            base,
+            base + 2 * g,
+            &[PlaceholderSpan { start: base, end: base + g, alloc_base: base }],
+        )
+        .is_none());
+
+        // Empty range or empty spans.
+        assert!(plan_placeholder_take(base, base, &[PlaceholderSpan { start: base, end: base + g, alloc_base: base }]).is_none());
+        assert!(plan_placeholder_take(base, base + g, &[]).is_none());
+    }
+}
