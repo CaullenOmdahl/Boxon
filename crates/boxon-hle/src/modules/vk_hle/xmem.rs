@@ -2165,6 +2165,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     // INVARIANT (#231): collect single-page unmappings and flush `shown_mut()` +
     // `title_memory_unmapping_batch` once per `change()` batch (before any OS unmap) rather than
     // acquiring `GUARDS`, `VIEWS`, and `SHOWN` per 64 KiB page while holding `PHYSICAL`.
+    let in_proc = boxon_gpu_vk::unixgate::use_in_process();
     let mut unmapping_ranges: Vec<(usize, usize)> = Vec::new();
     let mut to_forget: Vec<(usize, usize, Slice)> = Vec::new();
     for op in &mut ops {
@@ -2194,9 +2195,16 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             continue;
         }
         op.own = physical.holes.remove(&op.at) == Some(PAGE) && lean();
-        // A GPU-only pool view makes no Wine call ([`show_pool`]): nothing to cut out of the placeholder.
-        let gpu_only = op.slice.as_ref().is_some_and(|s| s.section.pool.is_some()) && gpu_only_space(op.at, PAGE);
-        if op.slice.is_some() && !op.own && !gpu_only {
+        let is_pool = op.slice.as_ref().is_some_and(|s| s.section.pool.is_some());
+        let gpu_only = is_pool && gpu_only_space(op.at, PAGE);
+        // INVARIANT (#546): Do not pre-split 64 KiB pages for GPU-only pool views or in-process
+        // native Windows `umem` pool views: `cpu_pool_maps` coalesces contiguous runs before
+        // `pool_cpu_batch`, and `umem::os_win::VmTracker::take_placeholder` splits/coalesces the
+        // target placeholder directly before `MapViewOfFile3`.
+        if op.slice.is_some()
+            && !op.own
+            && needs_page_placeholder_split(is_pool, gpu_only, in_proc)
+        {
             // Cut out of a larger placeholder here, not side by side: a
             // thread that maps a piece while others cut the same one can
             // fail.
@@ -2317,7 +2325,6 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             pending_cpu_unmaps.push(run);
         }
     }
-    let in_proc = boxon_gpu_vk::unixgate::use_in_process();
     if !cpu_pool_maps.is_empty() {
         cpu_pool_maps.sort_by_key(|op| op.at);
         let cpu_had_ranges: Vec<(usize, usize)> =
@@ -2648,9 +2655,10 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
             for (at, len, slice) in runs {
                 physical.holes.remove(&at);
                 if in_proc {
-                    // In-process Windows `umem` replaces the placeholder via `MapViewOfFile3`.
-                    // SAFETY: splits an enclosing placeholder if needed.
-                    unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+                    // INVARIANT (#546): In-process native Windows `umem` splits/coalesces and
+                    // replaces the placeholder directly inside `VmTracker::take_placeholder` +
+                    // `MapViewOfFile3`; do not call `VirtualFree(..., MEM_PRESERVE_PLACEHOLDER)`
+                    // here behind `VmTracker`'s back.
                 } else {
                     // SAFETY: splits and replaces a placeholder as in `show_pool`.
                     let mapped_at = unsafe {
@@ -2765,6 +2773,18 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     true
 }
 
+/// Whether [`change`] must pre-split each 64 KiB page out of its enclosing placeholder before
+/// mapping (`#546`).
+///
+/// INVARIANT (#546): Returns `false` for `umem` pool views that are GPU-only (no CPU view) or run
+/// through in-process native Windows `umem` (`in_process == true`), where
+/// `umem::os_win::VmTracker::take_placeholder` splits/coalesces the coalesced multi-page run
+/// directly before `MapViewOfFile3`.
+#[inline]
+const fn needs_page_placeholder_split(is_pool: bool, gpu_only: bool, in_process: bool) -> bool {
+    !(is_pool && (gpu_only || in_process))
+}
+
 /// Cuts `[base, base + len)` out of the placeholder it is in (which fails
 /// harmlessly when the range is the whole placeholder).
 fn split(base: usize, len: usize) {
@@ -2844,10 +2864,9 @@ fn show_pool(base: usize, len: usize, offset: u64) -> bool {
         return true;
     }
     if boxon_gpu_vk::unixgate::use_in_process() {
-        // Native Windows `umem` (`MapViewOfFile3(..., MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE)`)
-        // requires the target region to remain a `MEM_RESERVE_PLACEHOLDER`, not private commit.
-        // SAFETY: splits an enclosing placeholder if needed; harmless when already exact.
-        unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+        // INVARIANT (#546): Native Windows `umem` (`VmTracker::take_placeholder` +
+        // `MapViewOfFile3(..., MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE)`) owns placeholder
+        // split/coalesce for pool views; do not pre-split behind `VmTracker`'s back.
         super::viewspace::shown(base, len, offset);
         if !super::umem::pool_show(offset, len, base) {
             tracing::warn!(address = format_args!("{base:#x}"), len, "pool pages not shown");
@@ -4593,5 +4612,19 @@ mod tests {
         let (moved, line) = physlock::take_costs();
         assert!(moved);
         assert_eq!(line.split('\t').count(), 22, "{line}");
+    }
+
+    #[test]
+    fn native_windows_pool_views_skip_per_page_placeholder_split_546() {
+        // Non-pool views always split per page (both Wine and native Windows).
+        assert!(needs_page_placeholder_split(false, false, false));
+        assert!(needs_page_placeholder_split(false, false, true));
+        // Wine CPU-mapped pool views still split per page before `VirtualAlloc2(MEM_REPLACE_PLACEHOLDER)`.
+        assert!(needs_page_placeholder_split(true, false, false));
+        // GPU-only pool views never touch Win32 placeholders.
+        assert!(!needs_page_placeholder_split(true, true, false));
+        assert!(!needs_page_placeholder_split(true, true, true));
+        // In-process native Windows pool views delegate split/coalesce to `umem::os_win::take_placeholder`.
+        assert!(!needs_page_placeholder_split(true, false, true));
     }
 }

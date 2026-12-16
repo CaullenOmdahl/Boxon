@@ -5,10 +5,16 @@
 //! - A process-global `Mutex<VmTracker>` serializes placeholder split/coalesce and section view
 //!   map/unmap mutations so `VirtualAlloc2`, `MapViewOfFile3`, `UnmapViewOfFile2`, and
 //!   `VirtualFree` never race on overlapping placeholder ranges.
+//! - `VmTracker::take_placeholder` walks the live Win32 VAD via `VirtualQuery` across `[dst, end)`
+//!   and executes [`crate::intervals::plan_placeholder_take`] (`MEM_PRESERVE_PLACEHOLDER` edge
+//!   splits + `MEM_COALESCE_PLACEHOLDERS` when spanning multiple fragments in one `AllocationBase`),
+//!   so externally reserved or split placeholders never fail with `target range is not a placeholder`
+//!   (`#546`).
 //! - Section views are always mapped with `PAGE_READWRITE` in `MapViewOfFile3` and then narrowed
 //!   via `VirtualProtect` when `Prot::None` or `Prot::Read` is requested (`#493`), ensuring
 //!   subsequent `protect_range` upgrades to `PAGE_READWRITE` remain valid under Windows VAD rules.
 
+use crate::intervals::{PlaceholderSpan, plan_placeholder_take};
 use crate::{memreport, os_err, Error, Kind, Memory, Prot, RawChunk, Result};
 use ash::vk;
 use std::collections::BTreeMap;
@@ -397,60 +403,104 @@ impl VmTracker {
         ph_hit || vw_hit || pv_hit
     }
 
-    /// Ensures `[dst, dst + len)` is an exact unreplaced placeholder, splitting an enclosing
-    /// placeholder with `VirtualFree(..., MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)` if necessary,
-    /// and removes `[dst, dst + len)` from `placeholders` so `MapViewOfFile3` can replace it.
-    /// Returns the `alloc_base` of the placeholder on success.
+    /// Removes any tracked placeholders overlapping `[lo, hi)` while preserving portions strictly
+    /// outside `[lo, hi)` when an earlier cached entry was wider than the live Win32 VAD.
+    fn clear_placeholders_in(&mut self, lo: usize, hi: usize) {
+        let overlapping: Vec<(usize, Placeholder)> = self
+            .placeholders
+            .range(..hi)
+            .rev()
+            .take_while(|(_, p)| p.end > lo)
+            .map(|(&s, &p)| (s, p))
+            .collect();
+        for (s, p) in overlapping {
+            self.placeholders.remove(&s);
+            if s < lo {
+                self.placeholders.insert(s, Placeholder { end: lo, alloc_base: p.alloc_base });
+            }
+            if p.end > hi {
+                self.placeholders.insert(hi, Placeholder { end: p.end, alloc_base: p.alloc_base });
+            }
+        }
+    }
+
+    /// Ensures `[dst, dst + len)` is an exact unreplaced placeholder, walking the live Win32 VAD
+    /// via `VirtualQuery` across `[dst, dst + len)` so externally reserved or split adjacent
+    /// placeholders sharing one `AllocationBase` are split (`MEM_PRESERVE_PLACEHOLDER`) and/or
+    /// coalesced (`MEM_COALESCE_PLACEHOLDERS`) into `[dst, dst + len)` (`#546`).
+    ///
+    /// Removes `[dst, dst + len)` from `placeholders` so `MapViewOfFile3` / `VirtualAlloc2` can
+    /// replace it, and returns the `alloc_base` of the placeholder on success.
     unsafe fn take_placeholder(&mut self, dst: usize, len: usize) -> Result<usize> {
         check_64k_aligned(dst, len as u64, 0)?;
         let end = dst.checked_add(len).ok_or(Error::Invalid("address overflow"))?;
 
-        let found = self
+        // INVARIANT (#546): Walk the live Win32 VAD across `[dst, end)` rather than relying on a
+        // single `VirtualQuery` or a potentially stale `self.placeholders` cache. External callers
+        // (`xmem`) reserve title spaces directly and can leave adjacent split placeholders (e.g.
+        // after unmapping a non-pool view). Windows assigns each split placeholder its own
+        // `mbi.AllocationBase == BaseAddress`, so we preserve our tracked reservation `alloc_base`
+        // when known and let `MEM_COALESCE_PLACEHOLDERS` merge contiguous placeholders cleanly.
+        let tracked_base = self
             .placeholders
             .range(..=dst)
             .next_back()
-            .filter(|(_, p)| p.end >= end)
-            .map(|(&s, &p)| (s, p));
-
-        let (ps, p) = match found {
-            Some(pair) => pair,
-            None => {
-                // Check if the caller reserved a Win32 placeholder directly via VirtualAlloc2
-                // without going through `umem::reserve`.
-                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                if VirtualQuery(dst as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
-                    return Err(os_err());
-                }
-                let reg_s = mbi.BaseAddress as usize;
-                let reg_e = reg_s.saturating_add(mbi.RegionSize);
-                if mbi.State != MEM_RESERVE || mbi.Type != MEM_PRIVATE || reg_s > dst || reg_e < end {
-                    return Err(Error::Invalid("target range is not a placeholder"));
-                }
-                let ph = Placeholder {
-                    end: reg_e,
-                    alloc_base: mbi.AllocationBase as usize,
-                };
-                self.placeholders.insert(reg_s, ph);
-                (reg_s, ph)
+            .filter(|(_, p)| p.end > dst)
+            .map(|(_, p)| p.alloc_base);
+        let mut spans = Vec::new();
+        let mut cur = dst;
+        while cur < end {
+            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            if VirtualQuery(cur as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
+                return Err(os_err());
             }
-        };
+            let base_addr = mbi.BaseAddress as usize;
+            let reg_e = base_addr.saturating_add(mbi.RegionSize);
+            // INVARIANT (#546): `VirtualQuery(cur)` returns `BaseAddress == align_down(cur, 4K)`
+            // and `RegionSize == reg_e - BaseAddress`, NOT the start of the enclosing placeholder.
+            // `AllocationBase` is the true start of each Win32 placeholder VAD (Windows assigns
+            // every split placeholder `AllocationBase == placeholder_start`), so using `AllocationBase`
+            // ensures `plan_placeholder_take` detects `first.start < dst` and emits the leading split
+            // before `MEM_COALESCE_PLACEHOLDERS`.
+            let reg_s = mbi.AllocationBase as usize;
+            if mbi.State != MEM_RESERVE || mbi.Type != MEM_PRIVATE || reg_s > cur || reg_e <= cur {
+                return Err(Error::Invalid("target range is not a placeholder"));
+            }
+            spans.push(PlaceholderSpan {
+                start: reg_s,
+                end: reg_e,
+                alloc_base: reg_s,
+            });
+            cur = reg_e;
+        }
 
-        if (ps < dst || end < p.end)
-            && VirtualFree(dst as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0
+        let plan = plan_placeholder_take(dst, end, &spans)
+            .ok_or(Error::Invalid("target range is not a placeholder"))?;
+        let alloc_base = tracked_base.unwrap_or(plan.alloc_base);
+
+        for &(s_addr, s_len) in &plan.splits[..plan.split_count] {
+            if VirtualFree(s_addr as *mut c_void, s_len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0 {
+                return Err(os_err());
+            }
+        }
+        if plan.coalesce
+            && VirtualFree(dst as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) == 0
         {
             return Err(os_err());
         }
-        self.placeholders.remove(&ps);
-        if ps < dst {
-            self.placeholders.insert(ps, Placeholder { end: dst, alloc_base: p.alloc_base });
+
+        self.clear_placeholders_in(plan.cover_start, plan.cover_end);
+        if let Some((ps, pe)) = plan.prefix {
+            self.placeholders.insert(ps, Placeholder { end: pe, alloc_base });
         }
-        if end < p.end {
-            self.placeholders.insert(end, Placeholder { end: p.end, alloc_base: p.alloc_base });
+        if let Some((ss, se)) = plan.suffix {
+            self.placeholders.insert(ss, Placeholder { end: se, alloc_base });
         }
-        Ok(p.alloc_base)
+        Ok(alloc_base)
     }
 
     unsafe fn insert_placeholder_and_coalesce(&mut self, start: usize, end: usize, alloc_base: usize) {
+        self.clear_placeholders_in(start, end);
         self.placeholders.insert(start, Placeholder { end, alloc_base });
 
         // Find contiguous placeholders sharing `alloc_base` around `[start, end)`.
@@ -1450,6 +1500,78 @@ mod tests {
             map_none(base, 2 * WIN_GRAN);
             let mut tr = tracker().lock().unwrap();
             tr.placeholders.remove(&base);
+            assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn external_shattered_placeholders_coalesce_for_multi_page_map_view_546() {
+        let total = 4 * WIN_GRAN;
+        let section = unsafe { create_section(total) }.expect("create_section");
+        let handle = OsHandle::Section {
+            section: Arc::clone(&section),
+            host_ptr: null_mut(),
+            len: total,
+        };
+
+        unsafe {
+            // Reserve externally via VirtualAlloc2 (like `xmem`) without registering in `VmTracker`,
+            // then shatter into four 64 KiB placeholders to reproduce the #546 crash topology.
+            let raw = VirtualAlloc2(
+                GetCurrentProcess(),
+                null(),
+                total as usize,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                null_mut(),
+                0,
+            );
+            assert!(!raw.is_null(), "external VirtualAlloc2 placeholder reserve failed");
+            let base = raw as usize;
+            for i in 0..3usize {
+                let page = base + i * WIN_GRAN as usize;
+                assert_ne!(
+                    VirtualFree(
+                        page as *mut c_void,
+                        WIN_GRAN as usize,
+                        MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                    ),
+                    0,
+                    "external placeholder split {i} failed"
+                );
+            }
+
+            // Map a single 256 KiB view across all four shattered 64 KiB placeholders.
+            map_view(&handle, 0, total, base, Prot::ReadWrite)
+                .expect("map_view must coalesce shattered external placeholders (#546)");
+            std::ptr::write_volatile(base as *mut u32, 0xDEAD_BEEF);
+            std::ptr::write_volatile((base + 3 * WIN_GRAN as usize) as *mut u32, 0xCAFE_0546);
+            assert_eq!(std::ptr::read_volatile(base as *const u32), 0xDEAD_BEEF);
+            assert_eq!(
+                std::ptr::read_volatile((base + 3 * WIN_GRAN as usize) as *const u32),
+                0xCAFE_0546
+            );
+
+            map_none(base, total);
+
+            // Split into two 128 KiB placeholders and map a 128 KiB view straddling the boundary
+            // (`[base + 64 KiB, base + 192 KiB)`), exercising prefix+suffix edge splits + coalesce.
+            assert_ne!(
+                VirtualFree(
+                    base as *mut c_void,
+                    (2 * WIN_GRAN) as usize,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                ),
+                0
+            );
+            let mid = base + WIN_GRAN as usize;
+            map_view(&handle, WIN_GRAN, 2 * WIN_GRAN, mid, Prot::ReadWrite)
+                .expect("map_view must split edges and coalesce across boundary (#546)");
+            assert_eq!(std::ptr::read_volatile((mid + 2 * WIN_GRAN as usize - 4) as *const u32), 0);
+
+            map_none(mid, 2 * WIN_GRAN);
+            let mut tr = tracker().lock().unwrap();
+            tr.clear_placeholders_in(base, base + total as usize);
             assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
         }
     }
