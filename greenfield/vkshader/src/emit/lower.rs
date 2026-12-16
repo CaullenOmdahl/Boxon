@@ -3092,4 +3092,111 @@ mod tests {
             "specialized constant masks (isinf={isinf_len}B, isnan={isnan_len}B, isfinite={isfinite_len}B) must emit smaller DXIL than general 10-class ladder ({general_len}B)"
         );
     }
+
+    #[test]
+    fn cfg_exact_coherency_skips_epilogue_only_stores_and_preserves_loop_raw_228() {
+        super::set_vkback_host();
+        // INVARIANT (#207, #228):
+        // 1. Epilogue-only buffer UAV store (`buffer_load_format_d16_x -> s_barrier -> buffer_store_format_d16_xyzw`)
+        //    has no CFG path `write -> s_barrier -> read`: must NOT mark UAVs coherent (0x4000)
+        //    and must keep the fast cached `bufferLoad.i32` RAW_TWIN path (no `rawBufferLoad.f32`).
+        let mubuf_store_d16_xyzw = (0x38 << 26) | (1 << 25) | (7 << 18) | (1 << 13);
+        let mubuf_store_w1 = (128 << 24) | (1 << 16) | (2 << 8); // v[2:3], v0, s[4:7], 0 idxen
+        let mubuf_load_d16_x = (0x38 << 26) | (1 << 25) | (1 << 13);
+        let mubuf_load_w1 = (128 << 24) | (2 << 16) | (1 << 8); // v1, v0, s[8:11], 0 idxen
+        let fma_w0 = (0x33 << 26) | (0x20 << 16) | 2; // v2 = fma_mix(sel_lo(v1), 0.5, 0.0)
+        let fma_w1 = (128 << 18) | (240 << 9) | 257 | (1 << 27);
+        let epilogue_buf_words = [
+            0xBE81_0380,              // s_mov_b32 s1, 0
+            0xF408_0100, 0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0
+            0xF408_0200, 0xFA00_0010, // s_load_dwordx4 s[8:11], s[0:1], 16
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            mubuf_load_d16_x,
+            mubuf_load_w1,
+            fma_w0,
+            fma_w1,
+            0x7E06_0280,              // v_mov_b32 v3, 0
+            0xBF8A_0000,              // s_barrier (LDS-only; store is strictly in epilogue)
+            mubuf_store_d16_xyzw,
+            mubuf_store_w1,
+            S_ENDPGM,
+        ];
+        let uav = |off, slot| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: off,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot,
+        };
+        let epilogue_buf = lower_with(
+            &epilogue_buf_words,
+            vec![root(RootType::Table, 0, 0)],
+            vec![uav(0, 1), uav(4, 2)],
+        )
+        .expect("epilogue-only half_view buffer UAV must lower");
+        assert_eq!(
+            epilogue_buf.coherent_handles, 0,
+            "epilogue-only buffer store after s_barrier must not mark UAV handles coherent"
+        );
+        assert!(
+            epilogue_buf.bounded_handles >= 1,
+            "non-coherent half_view RAW_TWIN load must take cached companion-slot bufferLoad.i32"
+        );
+        probe_and_validate_spirv(&epilogue_buf, "epilogue-only-buf-uav-228");
+
+        // 2. Loop-carried `load -> s_barrier -> store -> back-edge -> load` DOES have a CFG path
+        //    `store -> back-edge -> load -> s_barrier -> ... -> load`, so it MUST stay coherent.
+        let loop_buf_words = [
+            0xBE81_0380,              // s_mov_b32 s1, 0
+            0xBE8C_0384,              // s_mov_b32 s12, 4 (loop counter)
+            0xF408_0100, 0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0 (ResourceHeap)
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            // loop header (word 6):
+            0xE030_0000, 0x8001_0100, // buffer_load_dword v1, off, s[4:7], 0
+            0xBF8A_0000,              // s_barrier
+            0xE070_0000, 0x8001_0100, // buffer_store_dword v1, off, s[4:7], 0
+            0x808C_810C,              // s_sub_u32 s12, s12, 1
+            0xBF01_800C,              // s_cmp_lg_i32 s12, 0
+            0xBF85_FFF8,              // s_cbranch_scc1 -8 (back to word 6)
+            S_ENDPGM,
+        ];
+        let loop_buf = lower_with(
+            &loop_buf_words,
+            vec![root(RootType::ResourceHeap, 0, 0)],
+            vec![],
+        )
+        .expect("loop-carried s_barrier buffer UAV must lower");
+        assert!(
+            loop_buf.coherent_handles >= 1,
+            "loop-carried store -> back-edge -> s_barrier -> load must remain coherent"
+        );
+
+        // 3. Epilogue-only `image_load -> s_barrier -> image_store` has no write->s_barrier->read
+        //    path and must NOT mark image UAV handles coherent.
+        let mimg_store_w0 = (0x3C << 26) | (0x008 << 18) | (0xF << 8) | (1 << 3);
+        let mimg_load_w0 = (0x3C << 26) | (0x000 << 18) | (0xF << 8) | (1 << 3);
+        let mimg_w1 = (2 << 16) | (4 << 8) | 0; // rsrc=s[8:15], data=v4, addr=v[0:1]
+        let epilogue_img_words = [
+            0xBE81_0380,              // s_mov_b32 s1, 0
+            0xF40C_0200, 0xFA00_0000, // s_load_dwordx8 s[8:15], s[0:1], 0 (ResourceHeap)
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            mimg_load_w0, mimg_w1,
+            0xBF8A_0000,              // s_barrier
+            mimg_store_w0, mimg_w1,
+            S_ENDPGM,
+        ];
+        let epilogue_img = lower_with(
+            &epilogue_img_words,
+            vec![root(RootType::ResourceHeap, 0, 0)],
+            vec![],
+        )
+        .expect("epilogue-only image UAV must lower");
+        assert_eq!(
+            epilogue_img.coherent_handles, 0,
+            "epilogue-only image_store after s_barrier must not mark handles coherent"
+        );
+    }
 }

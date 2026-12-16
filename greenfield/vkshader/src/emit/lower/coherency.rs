@@ -1,6 +1,166 @@
-//! Coherent UAV detection (`find_coherent`, `entry`, `is_counter`, and `image_load_is_integer`).
+//! Coherent UAV detection (`find_coherent`, `barrier_raw_sites`, `entry`, `is_counter`, and
+//! `image_load_is_integer`).
+//!
+//! # Ownership & Dataflow
+//! Stateless per-shader analysis executed once per lowered program inside [`Lower::find_coherent`]
+//! before instruction lowering emits resource handles. Populates [`Lower::coherent`] (static
+//! root-table `(param, byte_offset)` slots) and [`Lower::coherent_loads`] (dynamic/`ResourceHeap`
+//! descriptor loads `(site, first_dword)`):
+//! - Explicit console `glc` `buffer_load_dword` UAVs are always marked coherent.
+//! - Intra-workgroup cross-barrier UAV read-after-write hazards (`#154`, `#166`, `#207`, `#228`)
+//!   are identified via two-pass CFG reachability ([`barrier_raw_sites`]: `write -> s_barrier ->
+//!   read`, handling same-block ordering and loop back-edges) so genuine cross-barrier UAVs stay
+//!   globally coherent while epilogue-only stores keep read-only loop loads on L0/L1 caches.
 
 use super::*;
+
+/// Computes exact CFG instruction sites participating in an intra-workgroup
+/// `write -> ... -> s_barrier -> ... -> read` chain across `blocks` (including same-block
+/// ordering and loop back-edges).
+///
+/// Returns `(pre_barrier_writes, post_barrier_reads)`:
+/// - `post_barrier_reads`: every `Site` matching `is_read` reachable from some `is_write` site
+///   along a CFG path passing through at least one `s_barrier`.
+/// - `pre_barrier_writes`: every `Site` matching `is_write` that can reach an `s_barrier`
+///   followed by a site in `post_barrier_reads`.
+///
+/// INVARIANT (#207, #228): Genuine cross-barrier RAW paths (including aliased table UAVs and
+/// loop-carried `store -> back-edge -> s_barrier -> load`) retain both write and read sites;
+/// epilogue-only stores (`load -> s_barrier -> store`) return empty sets so read-only loop
+/// inputs avoid false-positive `glc`/`dlc` L0+L1 cache bypasses.
+fn barrier_raw_sites(
+    blocks: &[crate::ir::Block],
+    is_write: impl Fn(&str) -> bool,
+    is_read: impl Fn(&str) -> bool,
+) -> (HashSet<Site>, HashSet<Site>) {
+    let n = blocks.len();
+    if n == 0 {
+        return (HashSet::new(), HashSet::new());
+    }
+
+    // Forward fixpoint: track whether a write (w) or write-then-s_barrier (ab) reaches block entry.
+    let mut has_write_in = vec![false; n];
+    let mut after_bar_in = vec![false; n];
+    loop {
+        let mut changed = false;
+        for (b, blk) in blocks.iter().enumerate() {
+            let mut w = has_write_in[b];
+            let mut ab = after_bar_in[b];
+            for inst in &blk.insts {
+                let name = inst.name();
+                if is_write(name) {
+                    w = true;
+                }
+                if name == "s_barrier" && w {
+                    ab = true;
+                }
+            }
+            if w || ab {
+                for succ in blk.exit.successors() {
+                    if succ < n {
+                        if w && !has_write_in[succ] {
+                            has_write_in[succ] = true;
+                            changed = true;
+                        }
+                        if ab && !after_bar_in[succ] {
+                            after_bar_in[succ] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut post_barrier_reads = HashSet::new();
+    for (b, blk) in blocks.iter().enumerate() {
+        let mut w = has_write_in[b];
+        let mut ab = after_bar_in[b];
+        for (i, inst) in blk.insts.iter().enumerate() {
+            let name = inst.name();
+            if ab && is_read(name) {
+                post_barrier_reads.insert((b, i));
+            }
+            if is_write(name) {
+                w = true;
+            }
+            if name == "s_barrier" && w {
+                ab = true;
+            }
+        }
+    }
+    if post_barrier_reads.is_empty() {
+        return (HashSet::new(), HashSet::new());
+    }
+
+    // Build reverse CFG adjacency directly from `exit.successors()`.
+    let mut preds = vec![Vec::new(); n];
+    for (b, blk) in blocks.iter().enumerate() {
+        for succ in blk.exit.successors() {
+            if succ < n {
+                preds[succ].push(b);
+            }
+        }
+    }
+
+    // Backward fixpoint: track whether a post-barrier read (r) or s_barrier-before-read (bb)
+    // is reachable from block exit.
+    let mut has_read_out = vec![false; n];
+    let mut before_bar_out = vec![false; n];
+    loop {
+        let mut changed = false;
+        for (b, blk) in blocks.iter().enumerate() {
+            let mut r = has_read_out[b];
+            let mut bb = before_bar_out[b];
+            for (i, inst) in blk.insts.iter().enumerate().rev() {
+                let name = inst.name();
+                if post_barrier_reads.contains(&(b, i)) {
+                    r = true;
+                }
+                if name == "s_barrier" && r {
+                    bb = true;
+                }
+            }
+            if r || bb {
+                for &p in &preds[b] {
+                    if r && !has_read_out[p] {
+                        has_read_out[p] = true;
+                        changed = true;
+                    }
+                    if bb && !before_bar_out[p] {
+                        before_bar_out[p] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut pre_barrier_writes = HashSet::new();
+    for (b, blk) in blocks.iter().enumerate() {
+        let mut r = has_read_out[b];
+        let mut bb = before_bar_out[b];
+        for (i, inst) in blk.insts.iter().enumerate().rev() {
+            let name = inst.name();
+            if bb && is_write(name) {
+                pre_barrier_writes.insert((b, i));
+            }
+            if post_barrier_reads.contains(&(b, i)) {
+                r = true;
+            }
+            if name == "s_barrier" && r {
+                bb = true;
+            }
+        }
+    }
+    (pre_barrier_writes, post_barrier_reads)
+}
 
 impl<'a> Lower<'a> {
     /// Whether some instruction reads `v` as a number (or may, through a
@@ -169,6 +329,69 @@ impl<'a> Lower<'a> {
             .is_some_and(|p| p.root == RootType::ResourceHeap)
     }
 
+    /// Marks static table UAVs and `ResourceHeap` / dynamic descriptor loads participating in
+    /// CFG-reachable `write -> s_barrier -> read` instruction sites (`writes`, `reads`) as
+    /// globally coherent (`0x4000`).
+    ///
+    /// INVARIANT (#207): Aliased table UAV slots (e.g. an `R16G16B16A16_UINT` store alias paired
+    /// with an `R16_UINT` load alias over the same GPUVA) have distinct table entries, so
+    /// intersection by entry alone misses cross-alias `s_barrier` hazards. Both `written` and
+    /// `read` are filtered to `ResourceType::Uav` and restricted to CFG-reachable
+    /// `write -> s_barrier -> read` sites, so marking `written ∪ read` preserves aliased UAV
+    /// coherency while excluding epilogue-only stores and pre-barrier read-only inputs.
+    fn mark_cross_barrier_uavs(&mut self, writes: &HashSet<Site>, reads: &HashSet<Site>) {
+        if writes.is_empty() || reads.is_empty() {
+            return;
+        }
+        let mut written = HashSet::new();
+        let mut read = HashSet::new();
+        let mut heap_written = HashSet::new();
+        let mut heap_read = HashSet::new();
+        for d in &self.x.res.descriptors {
+            if d.role != Role::Resource {
+                continue;
+            }
+            let is_write = writes.contains(&d.site);
+            let is_read = reads.contains(&d.site);
+            if !is_write && !is_read {
+                continue;
+            }
+            if self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav) {
+                if let Some(e) = self.entry(&d.source) {
+                    if is_write {
+                        written.insert(e);
+                    } else {
+                        read.insert(e);
+                    }
+                } else if let Source::Loaded { load, first } = d.source {
+                    if is_write {
+                        heap_written.insert((load, first));
+                    } else {
+                        heap_read.insert((load, first));
+                    }
+                }
+            } else if self.has_resource_heap_load(&d.source)
+                && let Source::Loaded { load, first } = d.source
+            {
+                if is_write {
+                    heap_written.insert((load, first));
+                } else {
+                    heap_read.insert((load, first));
+                }
+            }
+        }
+        if (!written.is_empty() || !heap_written.is_empty())
+            && (!read.is_empty() || !heap_read.is_empty())
+        {
+            for e in written.iter().chain(read.iter()) {
+                self.coherent.insert(*e);
+            }
+            for key in heap_written.iter().chain(heap_written.intersection(&heap_read)) {
+                self.coherent_loads.insert(*key);
+            }
+        }
+    }
+
     /// See [`Lower::coherent`] and [`Lower::coherent_loads`].
     pub(super) fn find_coherent(&mut self) {
         let found: Vec<_> = self
@@ -186,125 +409,86 @@ impl<'a> Lower<'a> {
             .collect();
         self.coherent.extend(found);
 
-        // INVARIANT (#154, #166, #207): On PC RDNA WGPs (2 CUs with separate L0 caches), compute
-        // shaders that read-after-write a UAV across `s_barrier` omit console GLC/DLC bits.
-        // Mark image UAVs coherent on image read+write+s_barrier, and surgically mark any specific
-        // buffer UAV (static table entry OR `ResourceHeap` load `(load, first)`) that is BOTH
-        // written and read in the same `s_barrier` compute shader.
+        // INVARIANT (#154, #166, #207, #228): On PC RDNA WGPs (2 CUs with separate L0 caches),
+        // compute shaders that read-after-write a UAV across `s_barrier` omit console GLC/DLC
+        // bits. Use exact CFG reachability (`write -> s_barrier -> read`, including loop
+        // back-edges) so genuine cross-barrier RAW UAVs (including aliased table slots like #207)
+        // stay globally coherent, while epilogue-only stores (`load -> s_barrier -> store`) avoid
+        // false-positive `glc`/`dlc` L0+L1 cache bypasses on read-only loop inputs.
         let cv_mode = crate::env_var("BOXON_COHERENT_VIEWS").unwrap_or_default();
         let cv_off = cv_mode.trim() == "0";
         let cv_all = cv_mode.trim().eq_ignore_ascii_case("all");
         if !cv_off && self.s.threads.is_some() {
-            let mut has_barrier = false;
-            let mut has_uav_write = false;
-            let mut has_uav_read = false;
-            for blk in &self.x.p.blocks {
-                for inst in &blk.insts {
-                    let n = inst.name();
-                    if n == "s_barrier" {
-                        has_barrier = true;
-                    } else if n.starts_with("image_store")
-                        || n.starts_with("image_atomic_")
-                        || (cv_all && (n.starts_with("buffer_store_") || n.starts_with("buffer_atomic_")))
-                    {
-                        has_uav_write = true;
-                    } else if n.starts_with("image_load")
-                        || (cv_all && n.starts_with("buffer_load_"))
-                    {
-                        has_uav_read = true;
-                    }
-                }
-            }
-            if has_barrier && has_uav_write && has_uav_read {
-                let mut img_heap_written = HashSet::new();
-                let mut img_heap_read = HashSet::new();
-                for d in &self.x.res.descriptors {
-                    if d.role != Role::Resource {
-                        continue;
-                    }
-                    let n = self.x.p.blocks[d.site.0].insts[d.site.1].name();
-                    if self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav) {
-                        if let Some(e) = self.entry(&d.source) {
-                            self.coherent.insert(e);
-                        } else if let Source::Loaded { load, first } = d.source {
-                            self.coherent_loads.insert((load, first));
-                        }
-                    } else if self.has_resource_heap_load(&d.source)
-                        && let Source::Loaded { load, first } = d.source
-                    {
-                        if n.starts_with("image_store") || n.starts_with("image_atomic_") {
-                            self.coherent_loads.insert((load, first));
-                            img_heap_written.insert((load, first));
-                        } else if n.starts_with("image_load") {
-                            img_heap_read.insert((load, first));
-                        } else if cv_all
-                            && (n.starts_with("buffer_store_")
-                                || n.starts_with("buffer_atomic_")
-                                || n.starts_with("buffer_load_"))
+            if cv_all {
+                let mut has_barrier = false;
+                let mut has_uav_write = false;
+                let mut has_uav_read = false;
+                for blk in &self.x.p.blocks {
+                    for inst in &blk.insts {
+                        let n = inst.name();
+                        if n == "s_barrier" {
+                            has_barrier = true;
+                        } else if n.starts_with("image_store")
+                            || n.starts_with("image_atomic_")
+                            || n.starts_with("buffer_store_")
+                            || n.starts_with("buffer_atomic_")
                         {
-                            self.coherent_loads.insert((load, first));
+                            has_uav_write = true;
+                        } else if n.starts_with("image_load") || n.starts_with("buffer_load_") {
+                            has_uav_read = true;
                         }
                     }
                 }
-                for key in img_heap_written.intersection(&img_heap_read) {
-                    self.coherent_loads.insert(*key);
-                }
-            }
-            if has_barrier && !cv_all {
-                let mut buf_written = HashSet::new();
-                let mut buf_read = HashSet::new();
-                let mut heap_written = HashSet::new();
-                let mut heap_read = HashSet::new();
-                for d in &self.x.res.descriptors {
-                    if d.role != Role::Resource {
-                        continue;
-                    }
-                    let n = self.x.p.blocks[d.site.0].insts[d.site.1].name();
-                    let is_write = n.starts_with("buffer_store_") || n.starts_with("buffer_atomic_");
-                    let is_read = n.starts_with("buffer_load_");
-                    if !is_write && !is_read {
-                        continue;
-                    }
-                    if self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav) {
-                        if let Some(e) = self.entry(&d.source) {
-                            if is_write {
-                                buf_written.insert(e);
-                            } else {
-                                buf_read.insert(e);
+                if has_barrier && has_uav_write && has_uav_read {
+                    let mut img_heap_written = HashSet::new();
+                    let mut img_heap_read = HashSet::new();
+                    for d in &self.x.res.descriptors {
+                        if d.role != Role::Resource {
+                            continue;
+                        }
+                        let n = self.x.p.blocks[d.site.0].insts[d.site.1].name();
+                        if self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav) {
+                            if let Some(e) = self.entry(&d.source) {
+                                self.coherent.insert(e);
+                            } else if let Source::Loaded { load, first } = d.source {
+                                self.coherent_loads.insert((load, first));
                             }
-                        } else if let Source::Loaded { load, first } = d.source {
-                            if is_write {
-                                heap_written.insert((load, first));
-                            } else {
-                                heap_read.insert((load, first));
+                        } else if self.has_resource_heap_load(&d.source)
+                            && let Source::Loaded { load, first } = d.source
+                        {
+                            if n.starts_with("image_store") || n.starts_with("image_atomic_") {
+                                self.coherent_loads.insert((load, first));
+                                img_heap_written.insert((load, first));
+                            } else if n.starts_with("image_load") {
+                                img_heap_read.insert((load, first));
+                            } else if n.starts_with("buffer_store_")
+                                || n.starts_with("buffer_atomic_")
+                                || n.starts_with("buffer_load_")
+                            {
+                                self.coherent_loads.insert((load, first));
                             }
                         }
-                    } else if self.has_resource_heap_load(&d.source)
-                        && let Source::Loaded { load, first } = d.source
-                    {
-                        if is_write {
-                            heap_written.insert((load, first));
-                        } else {
-                            heap_read.insert((load, first));
-                        }
                     }
-                }
-                // INVARIANT (#207): Aliased table buffer UAV slots (e.g. an R16G16B16A16_UINT
-                // store alias paired with an R16_UINT load alias over the same GPUVA) have
-                // distinct table entries, so intersection by entry alone misses cross-alias
-                // s_barrier hazards. Both buf_written and buf_read are already filtered to
-                // ResourceType::Uav above; mark every buffer UAV in both sets plus every
-                // written ResourceHeap load (and intersection reads) coherent.
-                if (!buf_written.is_empty() || !heap_written.is_empty())
-                    && (!buf_read.is_empty() || !heap_read.is_empty())
-                {
-                    for e in buf_written.iter().chain(buf_read.iter()) {
-                        self.coherent.insert(*e);
-                    }
-                    for key in heap_written.iter().chain(heap_written.intersection(&heap_read)) {
+                    for key in img_heap_written.intersection(&img_heap_read) {
                         self.coherent_loads.insert(*key);
                     }
                 }
+            } else {
+                // 1. Image UAV cross-barrier RAW paths (`image_store/atomic -> s_barrier -> image_load`).
+                let (img_writes, img_reads) = barrier_raw_sites(
+                    &self.x.p.blocks,
+                    |n| n.starts_with("image_store") || n.starts_with("image_atomic_"),
+                    |n| n.starts_with("image_load"),
+                );
+                self.mark_cross_barrier_uavs(&img_writes, &img_reads);
+
+                // 2. Buffer UAV cross-barrier RAW paths (`buffer_store/atomic -> s_barrier -> buffer_load`).
+                let (buf_writes, buf_reads) = barrier_raw_sites(
+                    &self.x.p.blocks,
+                    |n| n.starts_with("buffer_store_") || n.starts_with("buffer_atomic_"),
+                    |n| n.starts_with("buffer_load_"),
+                );
+                self.mark_cross_barrier_uavs(&buf_writes, &buf_reads);
             }
         }
     }
