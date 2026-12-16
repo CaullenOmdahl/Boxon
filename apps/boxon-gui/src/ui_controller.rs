@@ -250,9 +250,12 @@ struct PreflightBannerData {
 ///
 /// Priority order:
 /// 1. Unsupported GPU / missing Vulkan 1.3 driver (`id == "graphics"` and `!ok`).
-/// 2. Missing Linux X11/XWayland display (`id == "x11_display"` and `!ok`, skipped when Gamescope
-///    is enabled since `runner::plan_needs_host_x11` allows Wayland/Gamescope without `DISPLAY`).
-/// 3. Low Linux `vm.max_map_count` (`id == "vm_max_map_count"` and `!ok`) with a one-click
+/// 2. Missing Windows VC++ 2015–2022 Redistributable (`id == "vc_redist"` and `!ok`, `#527`, `#538`)
+///    with a one-click copyable `winget` fix command.
+/// 3. Missing Linux X11/XWayland display (`id == "x11_display"` and `!ok`, skipped only when
+///    Gamescope is enabled AND `gamescope` is available on `PATH`, since `runner::plan_needs_host_x11`
+///    still requires `DISPLAY` without `gamescope`).
+/// 4. Low Linux `vm.max_map_count` (`id == "vm_max_map_count"` and `!ok`) with a one-click
 ///    copyable `sysctl` fix command.
 ///
 /// INVARIANT (#443): Dismissed warning IDs are tracked in a set so dismissing a higher-priority
@@ -273,6 +276,19 @@ fn select_preflight_banner(
             detail: c.why.clone(),
             copy_label: None,
             copy_cmd: None,
+        });
+    }
+    if !dismissed_ids.contains("vc_redist")
+        && let Some(c) = hw.checks.iter().find(|c| c.id == "vc_redist" && !c.ok)
+    {
+        return Some(PreflightBannerData {
+            id: c.id.clone(),
+            tone: StatusTone::Fault,
+            tag: "VC++ RUNTIME",
+            title: "Visual C++ Redistributable missing",
+            detail: c.why.clone(),
+            copy_label: Some("Copy winget command"),
+            copy_cmd: Some(gpu::VC_REDIST_FIX_CMD),
         });
     }
     if !use_gamescope
@@ -924,6 +940,9 @@ impl ControllerState {
             self.binding.invalidate();
         }
 
+        // INVARIANT (#538): Gate gamepad navigation while interactive key/mouse rebind capture
+        // is active so controller buttons never move focus or close sheets behind the capture scrim.
+        let capturing_bind = app.global::<AppState>().get_capture_bind_active();
         let nintendo_swap = self.nintendo_confirm_swap();
         let confirm_btn = if nintendo_swap {
             PadButton::B
@@ -932,13 +951,15 @@ impl ControllerState {
         };
         let a_held_now = self.gamepad.is_button_held(confirm_btn);
         let mut inputs = Vec::with_capacity(events.len() + 1);
-        for btn in events {
-            if let Some(nav_in) = map_pad_button(btn, nintendo_swap) {
-                inputs.push(nav_in);
+        if !capturing_bind {
+            for btn in events {
+                if let Some(nav_in) = map_pad_button(btn, nintendo_swap) {
+                    inputs.push(nav_in);
+                }
             }
-        }
-        if self.was_a_held && !a_held_now {
-            inputs.push(NavInput::ReleaseHold);
+            if self.was_a_held && !a_held_now {
+                inputs.push(NavInput::ReleaseHold);
+            }
         }
         self.was_a_held = a_held_now;
 
@@ -1497,6 +1518,15 @@ impl ControllerState {
         self.sync_updates_banner(app);
         self.sync_tune(app);
         self.sync_system(app);
+        // INVARIANT (#538): Keep any open modal sheet synchronized with Quick Menu edits or
+        // post-session changes instead of leaving stale sheet rows on screen.
+        match app.global::<AppState>().get_sheet() {
+            SheetKind::Keyboard => self.sync_keyboard_sheet(app),
+            SheetKind::Saves => self.sync_saves(app),
+            SheetKind::Controllers => self.sync_controllers_sheet(app),
+            SheetKind::TitleOverrides => self.sync_title_overrides_sheet(app),
+            _ => {}
+        }
     }
 
     fn sync_mode(&self, app: &BoxonApp) {
@@ -1746,7 +1776,10 @@ impl ControllerState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let use_gamescope = self.core.config().use_gamescope;
+        // INVARIANT (#538): Only suppress the X11/XWayland preflight fault when `use_gamescope`
+        // is enabled AND `gamescope` is actually installed (`runner::plan_needs_host_x11` still
+        // blocks launch when `gamescope` is missing from `PATH`).
+        let use_gamescope = self.core.config().use_gamescope && crate::runner::gamescope_available();
         let s = app.global::<AppState>();
         if let Some(banner) =
             select_preflight_banner(&hw, use_gamescope, &self.preflight_dismissed_ids)
@@ -2200,7 +2233,18 @@ impl ControllerState {
                         let idx = ui_nits_index(cfg.ui_nits);
                         set_sel(item, &UI_NITS_LABELS, idx);
                     }
-                    "system.gamescope" => item.checked = cfg.use_gamescope,
+                    "system.gamescope" => {
+                        let available = crate::runner::gamescope_available();
+                        item.checked = cfg.use_gamescope && available;
+                        if !available {
+                            item.disabled = true;
+                            item.disabled_reason = SharedString::from(if cfg!(target_os = "linux") {
+                                "Install Gamescope to enable stream capture."
+                            } else {
+                                "Gamescope stream capture is available on Linux only."
+                            });
+                        }
+                    }
                     "system.controllers" => {
                         item.value_label = SharedString::from(self.controllers_button_summary());
                     }
@@ -2590,10 +2634,18 @@ impl ControllerState {
                 s.set_report_text(SharedString::default());
             }
         }
+        if kind != SheetKind::Keyboard {
+            // INVARIANT (#538): Leaving the Keyboard sheet always cancels any pending capture.
+            self.capturing_bind_action = None;
+            s.set_capture_bind_active(false);
+        }
         if kind != SheetKind::PresetImport && kind != SheetKind::SaveImport {
             self.pending_import_preset = None;
             self.pending_import_save = None;
         }
+        // INVARIANT (#538): Clear shared `AppState.input-text` on every sheet transition so a
+        // preset name ("My preset") never leaks into PresetImport/SaveImport path fields (and vice versa).
+        s.set_input_text(SharedString::default());
         match kind {
             SheetKind::None => {
                 s.set_sheet_title(SharedString::default());
@@ -3532,7 +3584,12 @@ impl ControllerState {
                 let next = wrap_step(cur, UI_NITS_LABELS.len(), delta);
                 apply_ui_nits_index(&mut cfg, next);
             }
-            "system.gamescope" => cfg.use_gamescope = !cfg.use_gamescope,
+            "system.gamescope" => {
+                if !crate::runner::gamescope_available() {
+                    return true;
+                }
+                cfg.use_gamescope = !cfg.use_gamescope;
+            }
             "system.trigger-resistance" => {
                 let norm = config::normalize_trigger_haptics(&cfg.trigger_haptics);
                 let cur = TRIGGER_VALUES.iter().position(|v| *v == norm).unwrap_or(2);
@@ -3549,6 +3606,11 @@ impl ControllerState {
                 let cur = nearest_f32_idx(&RUMBLE_GAIN_VALUES, cfg.rumble_gain_db);
                 let next = wrap_step(cur, RUMBLE_GAIN_VALUES.len(), delta);
                 cfg.rumble_gain_db = RUMBLE_GAIN_VALUES[next];
+                // INVARIANT (#538): Stepping rumble strength back into the active range re-enables
+                // `ui_haptics` so `system.vibration` / `overlay.vibration` never desync from gain.
+                if cfg.rumble_gain_db > -29.0 {
+                    cfg.ui_haptics = true;
+                }
             }
             "system.audio-reverb" => {
                 cfg.xdsp_reverb = !cfg.xdsp_reverb;
@@ -3619,6 +3681,7 @@ impl ControllerState {
             self.spawn_hardware_refresh();
         }
         self.sync_mode(app);
+        self.sync_preflight_banner(app);
         self.sync_system(app);
         self.sync_tune(app);
         if invalidate_nav {
@@ -5091,7 +5154,7 @@ impl ControllerState {
                 if !self.headless_test_mode && leanback {
                     self.show_toast(
                         app,
-                        "Folder picker is unavailable in Leanback mode — switch to Desktop shell to change paths.",
+                        "File picker is unavailable in Leanback mode — switch to Desktop shell to change paths.",
                         None,
                     );
                     return;
@@ -5112,8 +5175,12 @@ impl ControllerState {
                 let _ = std::thread::Builder::new()
                     .name("boxon-picker".to_owned())
                     .spawn(move || {
-                        let picked =
-                            desktop::pick_folder("Choose custom runtime directory", None);
+                        // INVARIANT (#538): Pick the runtime executable file (`boxon-release.exe`)
+                        // rather than a folder so `RuntimeProbe::find_runtime_for_mode` succeeds.
+                        let picked = desktop::pick_file(
+                            "Choose custom Boxon runtime (boxon-release.exe)",
+                            None,
+                        );
                         let _ = tx.send(UiMsg::PathPicked {
                             kind: PathPickKind::Runtime,
                             path: picked,
@@ -5651,8 +5718,11 @@ mod tests {
                         let before = core.config();
                         app_state.invoke_step(SharedString::from(id), 1);
                         let after = core.config();
-                        // graphics-card with empty detected GPU list is legitimately a no-op.
-                        if id != "system.graphics-card" {
+                        // graphics-card with empty detected GPU list is legitimately a no-op;
+                        // system.gamescope is disabled when gamescope is not installed (#538).
+                        let expect_noop = id == "system.graphics-card"
+                            || (id == "system.gamescope" && !crate::runner::gamescope_available());
+                        if !expect_noop {
                             assert_ne!(
                                 before, after,
                                 "interactive selector/toggle {id} did not persist any GlobalConfig change"
@@ -7433,5 +7503,78 @@ mod tests {
         );
         let a_row = view.actions.iter().find(|a| a.id == "a").unwrap();
         assert_eq!(a_row.keys.first().map(|k| k.label.as_str()), Some("MMB"));
+    }
+
+    #[test]
+    fn preflight_vc_redist_input_isolation_capture_clear_and_rumble_sync_538() {
+        boxon_ui::overlay_host::install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().unwrap();
+        let ctrl = GuiController::attach_headless_for_test(
+            &app,
+            Arc::clone(&core),
+            Some(Shell::Desktop),
+        );
+        let s = app.global::<AppState>();
+
+        // 1. select_preflight_banner surfaces missing vc_redist with copyable winget command.
+        let hw = crate::gpu::HardwareReport {
+            gpus: Vec::new(),
+            selected_gpu: None,
+            checks: vec![crate::gpu::vc_redist_check_from_missing(&["vcruntime140.dll"])],
+            hdr10: None,
+        };
+        let banner = select_preflight_banner(&hw, false, &std::collections::HashSet::new())
+            .expect("vc_redist fault must surface in preflight banner (#538)");
+        assert_eq!(banner.id, "vc_redist");
+        assert_eq!(banner.copy_cmd, Some(crate::gpu::VC_REDIST_FIX_CMD));
+
+        // 2. Shared AppState.input-text clears on sheet transitions (PresetSave -> PresetImport).
+        s.invoke_open_sheet(SheetKind::PresetSave);
+        assert_eq!(s.get_input_text().as_str(), "My preset");
+        s.invoke_open_sheet(SheetKind::PresetImport);
+        assert_eq!(
+            s.get_input_text().as_str(),
+            "",
+            "PresetSave default name must never leak into PresetImport (#538)"
+        );
+
+        // 3. Closing Keyboard sheet clears capture-bind-active.
+        s.invoke_open_sheet(SheetKind::Keyboard);
+        s.invoke_activate(SharedString::from("keys.action.a"));
+        assert!(s.get_capture_bind_active());
+        s.invoke_close_sheet();
+        assert!(
+            !s.get_capture_bind_active(),
+            "closing Keyboard sheet must cancel active key capture (#538)"
+        );
+
+        // 4. Stepping system.rumble-gain re-enables ui_haptics after system.vibration turned off.
+        s.invoke_step(SharedString::from("system.vibration"), 1);
+        assert!(!core.config().ui_haptics);
+        s.invoke_step(SharedString::from("system.rumble-gain"), 1);
+        let cfg = core.config();
+        assert!(
+            cfg.ui_haptics && cfg.rumble_gain_db > -29.0,
+            "stepping rumble-gain must resync ui_haptics (#538): {cfg:?}"
+        );
+
+        // 5. sync_all refreshes an open Keyboard sheet after external Quick Menu config edits.
+        s.invoke_open_sheet(SheetKind::Keyboard);
+        let mut cfg = core.config();
+        cfg.mouse_invert_y = true;
+        core.save_and_sync_overlay(cfg).unwrap();
+        ctrl.inner.borrow().sync_all(&app);
+        let kb_secs: Vec<_> = s.get_sheet_sections().iter().collect();
+        let inv = kb_secs
+            .iter()
+            .flat_map(|sec| sec.items.iter().collect::<Vec<_>>())
+            .find(|item| item.id.as_str() == "keys.mouse-invert-y")
+            .expect("keys.mouse-invert-y row");
+        assert!(
+            inv.checked,
+            "sync_all must refresh open Keyboard sheet after Quick Menu edits (#538)"
+        );
     }
 }

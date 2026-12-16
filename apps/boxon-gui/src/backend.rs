@@ -101,7 +101,7 @@ pub fn block_on_http<F: Future>(fut: F) -> Result<F::Output, String> {
     Ok(rt.block_on(fut))
 }
 
-/// Cache key for [`AppCore::is_title_shader_ready`] preserving Rule 10 `WarmStamp` parity (#377, #433).
+/// Cache key for [`AppCore::is_title_shader_ready`] preserving Rule 10 `WarmStamp` parity (#377, #433, #538).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ShaderReadyCacheKey {
     root_dir: PathBuf,
@@ -112,12 +112,17 @@ struct ShaderReadyCacheKey {
     aniso: String,
     rt_enabled: bool,
     hw_rt: bool,
+    hw_rt_lift: String,
     gpu_selector: String,
     cache_dir: String,
     shader_store: String,
+    live_cache: String,
     pipeline_cache: String,
     translate_dir_override: String,
     dxil_probe_override: String,
+    vk_store_mtime_secs: u64,
+    translate_dir_mtime_secs: u64,
+    dxil_probe_mtime_secs: u64,
     stamp_mtime_secs: Option<u64>,
     stamp_len: Option<u64>,
 }
@@ -468,9 +473,25 @@ impl AppCore {
         let overlay_cfg = effective_overlay_config(&cfg, &eff);
         let stamp_path = warm_stamp_path(&self.config_dir, &title.title_id, overlay_cfg.rt_enabled);
         let stamp_meta = std::fs::metadata(&stamp_path).ok();
-        // INVARIANT (#433, Rule 10): derive `hw_rt` and `VKB_*` overrides identically to
-        // `LaunchPlan::build_warm_and_run_commands` so Library readiness matches warm/launch.
+        // INVARIANT (#433, #538, Rule 10): derive `hw_rt`, `VKB_*`/`BOXON_HW_RT_LIFT` overrides,
+        // and translator binary mtimes identically to `LaunchPlan::build_warm_and_run_commands` so
+        // Library readiness matches warm/launch even after rebuilding tools while the GUI stays open.
         let (hw_rt, plan_env) = crate::runner::warm_stamp_env_overrides();
+        let rt_override =
+            (!cfg.runtime_path.is_empty()).then(|| Path::new(cfg.runtime_path.as_str()));
+        let wine_override = (!cfg.wine_path.is_empty()).then(|| Path::new(cfg.wine_path.as_str()));
+        let vk_store = RuntimeProbe::find_runtime_for_mode(
+            rt_override,
+            wine_override,
+            eff.launch_mode.eq_ignore_ascii_case("diagnostic"),
+        )
+        .ok()
+        .and_then(|r| r.vk_store_bin);
+        let vk_store_mtime_secs = vk_store.as_deref().map_or(0, file_mtime_secs);
+        let translate_dir_mtime_secs =
+            tool_mtime_secs(vk_store.as_deref(), "translate-dir", "VKB_TRANSLATE_DIR", &plan_env);
+        let dxil_probe_mtime_secs =
+            tool_mtime_secs(vk_store.as_deref(), "dxil-probe", "VKB_DXIL_PROBE", &plan_env);
         let key = ShaderReadyCacheKey {
             root_dir: title.root_dir.clone(),
             runtime_path: cfg.runtime_path.clone(),
@@ -480,12 +501,17 @@ impl AppCore {
             aniso: overlay_cfg.aniso.clone(),
             rt_enabled: overlay_cfg.rt_enabled,
             hw_rt,
+            hw_rt_lift: env_override_value(&plan_env, "BOXON_HW_RT_LIFT"),
             gpu_selector: cfg.gpu_selector.clone(),
             cache_dir: eff.cache_dir.clone(),
             shader_store: env_override_value(&plan_env, "VKB_SHADER_STORE"),
+            live_cache: env_override_value(&plan_env, "VKB_LIVE_CACHE"),
             pipeline_cache: env_override_value(&plan_env, "VKB_PIPELINE_CACHE"),
             translate_dir_override: env_override_value(&plan_env, "VKB_TRANSLATE_DIR"),
             dxil_probe_override: env_override_value(&plan_env, "VKB_DXIL_PROBE"),
+            vk_store_mtime_secs,
+            translate_dir_mtime_secs,
+            dxil_probe_mtime_secs,
             stamp_mtime_secs: stamp_meta
                 .as_ref()
                 .and_then(|m| m.modified().ok())
@@ -504,16 +530,6 @@ impl AppCore {
         {
             return *ready;
         }
-        let rt_override =
-            (!cfg.runtime_path.is_empty()).then(|| Path::new(cfg.runtime_path.as_str()));
-        let wine_override = (!cfg.wine_path.is_empty()).then(|| Path::new(cfg.wine_path.as_str()));
-        let vk_store = RuntimeProbe::find_runtime_for_mode(
-            rt_override,
-            wine_override,
-            eff.launch_mode.eq_ignore_ascii_case("diagnostic"),
-        )
-        .ok()
-        .and_then(|r| r.vk_store_bin);
         let scan_dir = resolve_shader_scan_dir(&title.root_dir);
         let stamp = compute_warm_stamp(
             &scan_dir,
@@ -1007,12 +1023,32 @@ impl AppCore {
         let entry = self
             .find_title(&title_id)
             .ok_or_else(|| "Select a game in Library first.".to_owned())?;
+        if !entry.root_dir.is_dir() {
+            return Err(format!(
+                "Game folder for {} is no longer available ({}). Reconnect the drive or rescan Library.",
+                entry.display_name,
+                entry.root_dir.display()
+            ));
+        }
         let exe = entry
             .executable
             .clone()
             .unwrap_or_else(|| entry.root_dir.join("game.exe"));
 
         let cfg = self.config();
+        #[cfg(windows)]
+        crate::gpu::check_windows_vc_redist()?;
+        // INVARIANT (#532, #538): Enforce the unsupported selected-GPU guard in `warm_title_async`
+        // too so standalone shader preparation fails fast before spawning `vk-store`.
+        if !cfg.gpu_selector.trim().is_empty() {
+            let hw_gpus = self
+                .hardware
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .gpus
+                .clone();
+            crate::gpu::validate_selected_gpu(&hw_gpus, Some(cfg.gpu_selector.as_str()))?;
+        }
         let scan_dir = resolve_shader_scan_dir(&entry.root_dir);
         let rt_override =
             (!cfg.runtime_path.is_empty()).then(|| Path::new(cfg.runtime_path.as_str()));
@@ -1026,7 +1062,8 @@ impl AppCore {
         )
         .map_err(|e| e.to_string())?;
         let overlay_cfg = effective_overlay_config(&cfg, &eff);
-        let _ = write_overlay_conf(&self.config_dir, &overlay_cfg);
+        write_overlay_conf(&self.config_dir, &overlay_cfg)
+            .map_err(|e| format!("Could not write overlay.conf: {e}"))?;
         let mut plan = LaunchPlan::build_warm_and_run_commands(&runtime, &exe, Some(&scan_dir), &eff);
         let expected_stamp = compute_warm_stamp(
             &scan_dir,
@@ -1137,10 +1174,24 @@ impl AppCore {
         let entry = self
             .find_title(&title_id)
             .ok_or_else(|| "Select a valid title before launching.".to_owned())?;
+        if !entry.root_dir.is_dir() {
+            return Err(format!(
+                "Game folder for {} is no longer available ({}). Reconnect the drive or rescan Library.",
+                entry.display_name,
+                entry.root_dir.display()
+            ));
+        }
         let exe = entry
             .executable
             .clone()
             .ok_or_else(|| format!("No executable was found for {}.", entry.display_name))?;
+        if !exe.is_file() {
+            return Err(format!(
+                "Executable for {} is no longer available ({}). Reconnect the drive or rescan Library.",
+                entry.display_name,
+                exe.display()
+            ));
+        }
 
         let cfg = self.config();
         let rt_override =
@@ -1159,7 +1210,8 @@ impl AppCore {
         .map_err(|e| e.to_string())?;
         eff.monitor_size = monitor_size;
         let overlay_cfg = effective_overlay_config(&cfg, &eff);
-        let _ = write_overlay_conf(&self.config_dir, &overlay_cfg);
+        write_overlay_conf(&self.config_dir, &overlay_cfg)
+            .map_err(|e| format!("Could not write overlay.conf: {e}"))?;
         // INVARIANT (#379): clear any leftover shot.req / shot.trace before every launch so
         // stale report requests never trigger an unwanted capture or draw trace in a normal session.
         if let Ok(dir) = ensure_live_log_dir() {
@@ -1522,15 +1574,36 @@ fn finish_telemetry(
 }
 
 fn update_post_session_metrics(core: &Arc<AppCore>) {
-    let dir = live_log_dir();
-    let vk_raw = read_tail_opt(&dir.join("vk.log"), MAX_VK_LOG_BYTES);
-    let csv_raw = read_tail_opt(&dir.join("portwatch-frametimes.csv"), MAX_VK_LOG_BYTES);
-    let Some(vk_text) = vk_raw else {
+    update_post_session_metrics_in(core, &live_log_dir());
+}
+
+/// Refreshes [`AppCore::last_metrics`] and [`AppCore::session_suggestion`] after a game session
+/// using the same `#516`/`#517`/`#538` log-source rules as `telemetry.rs`: read `vk.log` only when
+/// `VKB_LIVE_LOG` was enabled (`diagnostic_log || launch_mode == "diagnostic"`), read
+/// `portwatch-frametimes.csv` only in PortWatch launch modes, and fall back to `session_logs` in
+/// normal mode so stale diagnostic artifacts never contaminate post-session metrics.
+fn update_post_session_metrics_in(core: &Arc<AppCore>, dir: &Path) {
+    let cfg = core.config();
+    let eff = EffectiveConfig::resolve(&cfg, None);
+    let vk_raw = if telemetry::vk_log_expected_for(&eff) {
+        telemetry::read_tail_text(&dir.join("vk.log"), MAX_VK_LOG_BYTES)
+    } else {
+        None
+    };
+    let csv_raw = if crate::overlay_worker::is_portwatch_launch_mode(&eff.launch_mode) {
+        telemetry::read_tail_text(&dir.join("portwatch-frametimes.csv"), MAX_VK_LOG_BYTES)
+    } else {
+        None
+    };
+    let session_joined = {
+        let logs = core.session_logs.lock().unwrap_or_else(|e| e.into_inner());
+        (!logs.is_empty()).then(|| logs.join("\n"))
+    };
+    let Some(metrics_text) = vk_raw.as_deref().or(session_joined.as_deref()) else {
         return;
     };
-    let metrics = parse_vk_log_metrics(&vk_text, csv_raw.as_deref());
+    let metrics = parse_vk_log_metrics(metrics_text, csv_raw.as_deref());
     *core.last_metrics.lock().unwrap_or_else(|e| e.into_inner()) = Some(metrics.clone());
-    let cfg = core.config();
     let goal = if !cfg.fps_title_native && cfg.fps_limit == 30 {
         TuneGoal::Visuals30
     } else {
@@ -1540,16 +1613,6 @@ fn update_post_session_metrics(core: &Arc<AppCore>) {
         .session_suggestion
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = suggest_from_session(&cfg, goal, &metrics);
-}
-
-fn read_tail_opt(path: &Path, max_bytes: usize) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let slice = if bytes.len() > max_bytes {
-        &bytes[bytes.len() - max_bytes..]
-    } else {
-        &bytes[..]
-    };
-    Some(String::from_utf8_lossy(slice).into_owned())
 }
 
 fn push_session_log(
@@ -1934,11 +1997,15 @@ struct WarmStamp {
     rt_enabled: bool,
     hw_rt: bool,
     #[serde(default)]
+    hw_rt_lift: String,
+    #[serde(default)]
     gpu_selector: String,
     #[serde(default)]
     cache_dir: String,
     #[serde(default)]
     shader_store: String,
+    #[serde(default)]
+    live_cache: String,
     #[serde(default)]
     pipeline_cache: String,
 }
@@ -2057,9 +2124,11 @@ fn compute_warm_stamp(
         aniso: aniso.to_owned(),
         rt_enabled,
         hw_rt,
+        hw_rt_lift: env_override_value(plan_env, "BOXON_HW_RT_LIFT"),
         gpu_selector: gpu_selector.to_owned(),
         cache_dir: cache_dir.trim().to_owned(),
         shader_store: env_override_value(plan_env, "VKB_SHADER_STORE"),
+        live_cache: env_override_value(plan_env, "VKB_LIVE_CACHE"),
         pipeline_cache: env_override_value(plan_env, "VKB_PIPELINE_CACHE"),
     }
 }
@@ -2663,5 +2732,135 @@ mod tests {
             "expected launch_title_async handoff error, not Stopped preparation (#445)"
         );
         assert!(notices[0].1.contains("Select a valid title before launching"));
+    }
+
+    #[test]
+    fn warm_title_guards_post_session_fallback_and_warm_stamp_keys_538() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let title_dir = dir.path().join("title_a");
+        std::fs::create_dir_all(&title_dir).unwrap();
+        let exe_path = title_dir.join("game.exe");
+        std::fs::write(&exe_path, b"MZ").unwrap();
+
+        {
+            let mut rep = core.report.lock().unwrap();
+            rep.entries.push(TitleEntry {
+                title_id: "53800001".to_owned(),
+                display_name: "Test Title".to_owned(),
+                version: String::new(),
+                root_dir: title_dir.clone(),
+                executable: Some(exe_path.clone()),
+                manifest_path: title_dir.join("MicrosoftGame.config"),
+                splash_image: None,
+                cover_image: None,
+                warnings: Vec::new(),
+            });
+        }
+        {
+            let mut hw = core.hardware.lock().unwrap();
+            hw.gpus.push(crate::gpu::DetectedGpu {
+                name: "Bad iGPU".to_owned(),
+                kind: "Integrated".to_owned(),
+                selector: "name:Bad iGPU".to_owned(),
+                usable: false,
+                detail: "lacks: mesh shaders".to_owned(),
+                vrs: None,
+                vram_mb: Some(512),
+                local_heap_bytes: None,
+                effective_budget_bytes: None,
+            });
+        }
+        let mut cfg = core.config();
+        cfg.gpu_selector = "name:Bad iGPU".to_owned();
+        core.save_and_sync_overlay(cfg).unwrap();
+
+        // 1. warm_title_async must fail fast on a verified unusable GPU (#532, #538).
+        let sink: EventSink = Arc::new(|_| {});
+        let err = core
+            .warm_title_async("53800001".to_owned(), Arc::clone(&sink))
+            .unwrap_err();
+        assert!(
+            err.contains("Bad iGPU"),
+            "warm_title_async must enforce validate_selected_gpu: {err}"
+        );
+
+        // 2. Removing the title folder must fail cleanly in both warm and launch.
+        let mut cfg = core.config();
+        cfg.gpu_selector.clear();
+        core.save_and_sync_overlay(cfg).unwrap();
+        std::fs::remove_dir_all(&title_dir).unwrap();
+        let warm_missing = core
+            .warm_title_async("53800001".to_owned(), Arc::clone(&sink))
+            .unwrap_err();
+        assert!(warm_missing.contains("no longer available"), "{warm_missing}");
+        let launch_missing = core
+            .launch_title_async("53800001".to_owned(), false, None, sink)
+            .unwrap_err();
+        assert!(launch_missing.contains("no longer available"), "{launch_missing}");
+
+        // 3. update_post_session_metrics_in ignores stale vk.log in normal mode & falls back to session_logs.
+        let logs_dir = dir.path().join("live_logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(
+            logs_dir.join("vk.log"),
+            "vkback live: 10.0 fps, 100.0 ms/frame median | lists run 100 dropped 0 | presents 60 shown 60 | targets unresolved 0\n",
+        )
+        .unwrap();
+        {
+            let mut sl = core.session_logs.lock().unwrap();
+            sl.push(
+                "vkback live: 60.0 fps, 16.7 ms/frame median | lists run 100 dropped 0 | presents 361 shown 360 | targets unresolved 0"
+                    .to_owned(),
+            );
+        }
+        update_post_session_metrics_in(&core, &logs_dir);
+        let m = core.last_metrics.lock().unwrap().clone().expect("metrics from session_logs");
+        assert!(
+            m.fps_mean.is_some_and(|fps| fps > 50.0),
+            "normal mode must use session_logs rather than stale vk.log: {m:?}"
+        );
+
+        // 4. WarmStamp tracks BOXON_HW_RT_LIFT and VKB_LIVE_CACHE.
+        let scan = dir.path().join("scan");
+        std::fs::create_dir_all(&scan).unwrap();
+        let st_a = compute_warm_stamp(
+            &scan,
+            None,
+            "vulkan",
+            "off",
+            true,
+            true,
+            "",
+            "",
+            &[("BOXON_HW_RT_LIFT".to_owned(), "1".to_owned())],
+        );
+        let st_b = compute_warm_stamp(
+            &scan,
+            None,
+            "vulkan",
+            "off",
+            true,
+            true,
+            "",
+            "",
+            &[("BOXON_HW_RT_LIFT".to_owned(), "0".to_owned())],
+        );
+        let st_c = compute_warm_stamp(
+            &scan,
+            None,
+            "vulkan",
+            "off",
+            true,
+            true,
+            "",
+            "",
+            &[
+                ("BOXON_HW_RT_LIFT".to_owned(), "1".to_owned()),
+                ("VKB_LIVE_CACHE".to_owned(), "/tmp/alt-cache".to_owned()),
+            ],
+        );
+        assert_ne!(st_a, st_b, "WarmStamp must track BOXON_HW_RT_LIFT (#538)");
+        assert_ne!(st_a, st_c, "WarmStamp must track VKB_LIVE_CACHE (#538)");
     }
 }

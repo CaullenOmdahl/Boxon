@@ -200,10 +200,19 @@ pub(crate) fn find_selected_gpu<'a>(
     None
 }
 
-/// Display label for an adapter in the GPU selector dropdown (`#532`).
+/// Returns `true` for unverified Linux DRM sysfs fallback adapters (`kind == "Detected"`,
+/// `usable == false`) discovered before the runtime Vulkan enumerator (`--gpu-json`) can run
+/// (e.g., before first-time Proton prefix bootstrap) (`#538`).
+pub(crate) fn is_unverified_sysfs_gpu(g: &DetectedGpu) -> bool {
+    !g.usable && g.kind.eq_ignore_ascii_case("Detected")
+}
+
+/// Display label for an adapter in the GPU selector dropdown (`#532`, `#538`).
 pub(crate) fn gpu_choice_label(g: &DetectedGpu) -> String {
     if g.usable {
         g.name.clone()
+    } else if is_unverified_sysfs_gpu(g) {
+        format!("{} (unverified)", g.name)
     } else {
         format!("{} (unsupported)", g.name)
     }
@@ -211,9 +220,11 @@ pub(crate) fn gpu_choice_label(g: &DetectedGpu) -> String {
 
 /// Validates that an explicitly selected GPU adapter can run Boxon before spawning `vk-store` (`#532`).
 ///
-/// INVARIANT (#532): Selecting an adapter reported as `usable == false` by `boxon config --gpu-json`
-/// must fail `graphics_check` and fail fast before `vk-store` launch, naming the missing extensions
-/// and any available usable GPU.
+/// INVARIANT (#532, #538): Selecting an adapter reported as `usable == false` by
+/// `boxon config --gpu-json` must fail `graphics_check` and fail fast before `vk-store` launch,
+/// naming the missing extensions and any available usable GPU. Unverified Linux DRM sysfs
+/// fallback entries (`kind == "Detected"`) are allowed through so first-time Proton prefix
+/// bootstrap is never deadlocked before `--gpu-json` can run.
 pub(crate) fn validate_selected_gpu(
     gpus: &[DetectedGpu],
     selected: Option<&str>,
@@ -221,7 +232,7 @@ pub(crate) fn validate_selected_gpu(
     let Some(g) = find_selected_gpu(gpus, selected) else {
         return Ok(());
     };
-    if g.usable {
+    if g.usable || is_unverified_sysfs_gpu(g) {
         return Ok(());
     }
     let detail = if g.detail.starts_with(LACKS_MARK) {
@@ -247,10 +258,12 @@ pub(crate) fn validate_selected_gpu(
 /// otherwise reports the selected/first usable adapter (with its non-fatal warnings), else why no
 /// adapter can run Boxon.
 fn graphics_check(gpus: &[DetectedGpu], selected_gpu: Option<&str>) -> SetupHealthCheck {
-    // INVARIANT (#532): An explicitly selected `usable == false` adapter must fail the health check
-    // even when another usable GPU exists on a dual-GPU system.
+    // INVARIANT (#532, #538): An explicitly selected verified-unusable adapter must fail the health
+    // check even when another usable GPU exists on a dual-GPU system. Unverified sysfs placeholders
+    // fall through to the standard "could not confirm Vulkan 1.3" diagnostic below.
     if let Some(g) = find_selected_gpu(gpus, selected_gpu)
         && !g.usable
+        && !is_unverified_sysfs_gpu(g)
     {
         let usable = gpus.iter().find(|u| u.usable);
         let why = match validate_selected_gpu(gpus, selected_gpu) {
@@ -501,6 +514,9 @@ pub fn detect_hardware(
         hdr10,
     }
 }
+
+/// Copyable command to install Microsoft Visual C++ 2015–2022 Redistributable (x64) on Windows (`#527`, `#538`).
+pub(crate) const VC_REDIST_FIX_CMD: &str = "winget install Microsoft.VCRedist.2015+.x64";
 
 /// Required x64 Microsoft Visual C++ 2015–2022 Redistributable runtime DLLs for Windows titles (`#527`).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -2549,5 +2565,48 @@ mod tests {
         assert_eq!(big.config.mip_drop, 0);
         assert_eq!(big.config.max_tex_dim, 0);
         assert_eq!(big.config.output_resolution, "3840x2160");
+    }
+
+    #[test]
+    fn unverified_sysfs_gpu_does_not_block_launch_and_labels_unverified_538() {
+        let sysfs_gpu = DetectedGpu {
+            name: "AMD Radeon Graphics (0x1002:0x73bf)".to_owned(),
+            kind: "Detected".to_owned(),
+            selector: "0000:03:00.0".to_owned(),
+            usable: false,
+            detail: "PCI slot 0000:03:00.0; Vulkan 1.3 support not verified".to_owned(),
+            vrs: None,
+            vram_mb: None,
+            local_heap_bytes: None,
+            effective_budget_bytes: None,
+        };
+        let verified_bad = DetectedGpu {
+            name: "Legacy iGPU".to_owned(),
+            kind: "Integrated".to_owned(),
+            selector: "name:Legacy iGPU".to_owned(),
+            usable: false,
+            detail: "lacks: mesh shaders".to_owned(),
+            vrs: None,
+            vram_mb: Some(512),
+            local_heap_bytes: None,
+            effective_budget_bytes: None,
+        };
+        assert!(is_unverified_sysfs_gpu(&sysfs_gpu));
+        assert!(!is_unverified_sysfs_gpu(&verified_bad));
+        assert_eq!(
+            gpu_choice_label(&sysfs_gpu),
+            "AMD Radeon Graphics (0x1002:0x73bf) (unverified)"
+        );
+        assert_eq!(gpu_choice_label(&verified_bad), "Legacy iGPU (unsupported)");
+
+        let gpus = vec![sysfs_gpu, verified_bad];
+        assert!(
+            validate_selected_gpu(&gpus, Some("0000:03:00.0")).is_ok(),
+            "unverified Linux DRM sysfs fallback must not deadlock first-time prefix bootstrap (#538)"
+        );
+        assert!(
+            validate_selected_gpu(&gpus, Some("name:Legacy iGPU")).is_err(),
+            "verified unusable adapter must still fail fast (#532)"
+        );
     }
 }

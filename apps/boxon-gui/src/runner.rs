@@ -77,7 +77,31 @@ impl RuntimeProbe {
         let boxon_bin = if let Some(explicit) = override_boxon.filter(|p| !p.as_os_str().is_empty())
         {
             searched_boxon.push(explicit.to_path_buf());
-            if explicit.is_file() {
+            if explicit.is_dir() {
+                // INVARIANT (#538): If a user saved a runtime directory path (e.g. from an older
+                // folder picker), resolve the preferred Windows runtime executable inside it
+                // instead of failing unconditionally.
+                let win_names = preferred_win_names(diagnostic);
+                let search_dirs = vec![
+                    explicit.to_path_buf(),
+                    explicit.join("lib/boxon"),
+                    explicit.join("lib64/boxon"),
+                ];
+                if let Some(resolved) =
+                    find_boxon_in_dirs(&search_dirs, win_names, &mut searched_boxon)
+                {
+                    resolved
+                } else {
+                    return Err(RuntimeError::MissingRuntime {
+                        component: "boxon.exe".to_owned(),
+                        searched: searched_boxon,
+                        hint: format!(
+                            "No `boxon-release.exe` / `boxon.exe` found inside `{}`. Select `boxon-release.exe` directly in Settings -> Developer options, or clear the path to auto-detect.",
+                            explicit.display()
+                        ),
+                    });
+                }
+            } else if explicit.is_file() {
                 #[cfg(unix)]
                 {
                     let is_exe = explicit
@@ -370,24 +394,43 @@ fn find_baseline_flags_file() -> Option<PathBuf> {
 }
 
 /// Pure helper for [`warm_stamp_env_overrides`] so unit tests can verify `BOXON_HW_RT` and
-/// `BOXON_FLAGS_FILE` resolution without mutating process-global environment variables (`#433`).
+/// `BOXON_FLAGS_FILE` resolution without mutating process-global environment variables (`#433`, `#538`).
+///
+/// INVARIANT (#538, Rule 10): Parse `BOXON_FLAGS_FILE` *before* defaulting `BOXON_HW_RT=0` so an
+/// explicit `BOXON_HW_RT=1` or `VKB_HW_RT=1` in a user-provided flags file takes effect (while
+/// explicit process environment variables still win over the flags file).
 pub(crate) fn warm_stamp_env_overrides_from(
     vkb_hw_rt: Option<&str>,
     boxon_hw_rt: Option<&str>,
     flags_file: Option<&Path>,
 ) -> (bool, Vec<(String, String)>) {
-    let hw_rt = hw_rt_env_value(vkb_hw_rt, boxon_hw_rt) == "1";
-    let mut env = vec![(
-        "BOXON_HW_RT".to_owned(),
-        if hw_rt { "1" } else { "0" }.to_owned(),
-    )];
+    let mut flag_entries: Vec<(String, String)> = Vec::new();
     if let Some(flags_path) = flags_file
         && let Ok(text) = std::fs::read_to_string(flags_path)
     {
         for (k, v) in parse_env_defaults(&text) {
-            if !env.iter().any(|(ek, _)| ek == &k) && std::env::var_os(&k).is_none() {
-                env.push((k, v));
+            if std::env::var_os(&k).is_none() {
+                flag_entries.push((k, v));
             }
+        }
+    }
+    let flag_val = |key: &str| {
+        flag_entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let eff_vkb = vkb_hw_rt.or_else(|| flag_val("VKB_HW_RT"));
+    let eff_boxon = boxon_hw_rt.or_else(|| flag_val("BOXON_HW_RT"));
+    let hw_rt = hw_rt_env_value(eff_vkb, eff_boxon) == "1";
+    let mut env = vec![(
+        "BOXON_HW_RT".to_owned(),
+        if hw_rt { "1" } else { "0" }.to_owned(),
+    )];
+    for (k, v) in flag_entries {
+        if !env.iter().any(|(ek, _)| ek == &k) {
+            env.push((k, v));
         }
     }
     (hw_rt, env)
@@ -1205,6 +1248,18 @@ pub(crate) fn find_proton_under_roots(
     candidates.pop().map(|(_, _, bin)| bin)
 }
 
+/// Returns `true` when `gamescope` is supported on this OS (Linux) and found on `PATH` (`#538`).
+pub(crate) fn gamescope_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        find_in_path(&["gamescope"], &mut Vec::new()).is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 fn find_in_path(names: &[&str], searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -1709,6 +1764,27 @@ impl LaunchPlan {
             ("BOXON_CONSOLE".to_owned(), console.to_owned()),
             ("BOXON_FPS_LIMIT".to_owned(), fps_limit_env),
         ];
+        // Load explicit `BOXON_FLAGS_FILE` before resolving `BOXON_HW_RT` so flags-file overrides
+        // for `BOXON_HW_RT` / `VKB_HW_RT` take effect consistently with `warm_stamp_env_overrides`
+        // (#538, Rule 10). Process environment variables still win over the flags file.
+        let flags_defaults: Vec<(String, String)> = find_baseline_flags_file()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|text| {
+                parse_env_defaults(&text)
+                    .into_iter()
+                    .filter(|(k, _)| std::env::var_os(k).is_none())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let proc_vkb_hw_rt = std::env::var("VKB_HW_RT").ok();
+        let proc_boxon_hw_rt = std::env::var("BOXON_HW_RT").ok();
+        let flag_val = |key: &str| {
+            flags_defaults
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
         // INVARIANT (v0.9.0 `BOXON_HW_RT` default): always push an explicit `BOXON_HW_RT` (default
         // `"0"`, software BVH traversal; the launcher's own `BOXON_HW_RT=1` opts back in) in both the
         // run and warm env, so the shader-cache key (`translate-dir` fingerprint, `WarmStamp.hw_rt`)
@@ -1717,17 +1793,23 @@ impl LaunchPlan {
         base_env.push((
             "BOXON_HW_RT".to_owned(),
             hw_rt_env_value(
-                std::env::var("VKB_HW_RT").ok().as_deref(),
-                std::env::var("BOXON_HW_RT").ok().as_deref(),
+                proc_vkb_hw_rt.as_deref().or_else(|| flag_val("VKB_HW_RT")),
+                proc_boxon_hw_rt.as_deref().or_else(|| flag_val("BOXON_HW_RT")),
             )
             .to_owned(),
         ));
-        // INVARIANT (#443, Rule 10): Always emit `BOXON_PROFILE_MODE` (including `"custom"` when
-        // unlocked) so an inherited parent-shell `BOXON_PROFILE_MODE=series-s|series-x` cannot
-        // override `overlay.conf` and silently lock out the Dynamic Profile governor.
+        // INVARIANT (#443, #538, Rule 10): Always emit `BOXON_PROFILE_MODE` (including `"custom"`
+        // when unlocked or in PortWatch mode, matching `effective_overlay_config`) so an inherited
+        // parent-shell `BOXON_PROFILE_MODE=series-s|series-x` cannot override `overlay.conf` and
+        // silently lock out the Dynamic Profile governor or desync PortWatch.
         base_env.push((
             "BOXON_PROFILE_MODE".to_owned(),
-            cfg.locked_profile().unwrap_or("custom").to_owned(),
+            if is_pw {
+                "custom"
+            } else {
+                cfg.locked_profile().unwrap_or("custom")
+            }
+            .to_owned(),
         ));
         // #215: the title's 2x2 quad sample masks (a locked Series S/X profile and PortWatch
         // always have them on).
@@ -1930,13 +2012,9 @@ impl LaunchPlan {
         }
         env.extend(wine_runtime_env(runtime));
 
-        if let Some(flags_path) = find_baseline_flags_file()
-            && let Ok(text) = std::fs::read_to_string(&flags_path)
-        {
-            for (k, v) in parse_env_defaults(&text) {
-                if !env.iter().any(|(ek, _)| ek == &k) && std::env::var_os(&k).is_none() {
-                    env.push((k, v));
-                }
+        for (k, v) in flags_defaults {
+            if !env.iter().any(|(ek, _)| ek == &k) {
+                env.push((k, v));
             }
         }
 
@@ -2005,15 +2083,18 @@ impl LaunchPlan {
             if !cfg.data_dir.is_empty() {
                 vk_env.push(("BOXON_DATA_DIR".to_owned(), cfg.data_dir.clone()));
             }
-            // INVARIANT (#443, Rule 10): Propagate `VK_DRIVER_FILES` / `VK_ICD_FILENAMES` into
-            // `vk-store` `pipeline_steps` (`bake-compute` / `bake-pipelines`) so dual RADV+AMDVLK
-            // Linux hosts bake pipelines against the same Vulkan ICD used to launch the title.
+            // INVARIANT (#443, #538, Rule 10): Propagate `VK_DRIVER_FILES` / `VK_ICD_FILENAMES`,
+            // `VKB_PIPELINE_CACHE`, and `VKB_LIVE_CACHE` into `vk-store` `pipeline_steps`
+            // (`bake-compute` / `bake-pipelines`) so dual RADV+AMDVLK hosts and custom cache paths
+            // bake pipelines against the exact same ICD and store/cache files as the title launch.
             for (key, val) in &env {
                 let keep = key.starts_with("BOXON_")
                     || matches!(
                         key.as_str(),
                         "VKB_HW_RT"
                             | "VKB_SHADER_STORE"
+                            | "VKB_LIVE_CACHE"
+                            | "VKB_PIPELINE_CACHE"
                             | "VKB_TRANSLATE_DIR"
                             | "VKB_DXIL_PROBE"
                             | "VK_DRIVER_FILES"
@@ -2338,6 +2419,12 @@ where
                 Ok(())
             });
         }
+    }
+    // INVARIANT (#328, #339, #538): Always clear inherited parent-shell `VKB_UPSCALER` unless the
+    // launch plan explicitly sets it, so a stale shell override never overrides `overlay.conf`
+    // (`present_filter = scale`) in PortWatch or Console-default scaling modes (Rule 10).
+    if !env.iter().any(|(k, _)| k == "VKB_UPSCALER") {
+        cmd.env_remove("VKB_UPSCALER");
     }
     for (k, v) in env {
         cmd.env(k, v);
@@ -4592,5 +4679,70 @@ INVALID_LINE
         let plain_tail = "line 1\n\x1b[2mline 2\x1b[0m\n   \n";
         assert_eq!(extract_failure_detail(plain_tail), "line 2");
         assert_eq!(extract_failure_detail("  \n  "), "");
+    }
+
+    #[test]
+    fn flags_file_hw_rt_dir_runtime_path_and_portwatch_profile_mode_538() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. BOXON_FLAGS_FILE with BOXON_HW_RT=1 or VKB_HW_RT=1 enables hw_rt when process env is unset.
+        let flags_boxon = tmp.path().join("flags_boxon.env");
+        std::fs::write(&flags_boxon, "BOXON_HW_RT=1\nVKB_LIVE_CACHE=/tmp/custom-live\n").unwrap();
+        let (hw_rt, env) = warm_stamp_env_overrides_from(None, None, Some(&flags_boxon));
+        assert!(hw_rt, "BOXON_HW_RT=1 in BOXON_FLAGS_FILE must enable hw_rt (#538)");
+        assert_eq!(
+            env.iter().find(|(k, _)| k == "BOXON_HW_RT").map(|(_, v)| v.as_str()),
+            Some("1")
+        );
+        let flags_vkb = tmp.path().join("flags_vkb.env");
+        std::fs::write(&flags_vkb, "VKB_HW_RT=1\n").unwrap();
+        let (hw_rt_vkb, _) = warm_stamp_env_overrides_from(None, None, Some(&flags_vkb));
+        assert!(hw_rt_vkb, "VKB_HW_RT=1 in BOXON_FLAGS_FILE must enable hw_rt (#538)");
+
+        // 2. RuntimeProbe resolves boxon-release.exe when override_boxon is a directory (#538).
+        let rt_dir = tmp.path().join("custom-rt");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let rt_exe = rt_dir.join("boxon-release.exe");
+        std::fs::write(&rt_exe, b"MZ").unwrap();
+        let fake_wine = tmp.path().join("wine64");
+        std::fs::write(&fake_wine, b"#!/bin/sh\n").unwrap();
+        let probed = RuntimeProbe::find_runtime_for_mode(Some(&rt_dir), Some(&fake_wine), false)
+            .expect("directory runtime_path containing boxon-release.exe must resolve (#538)");
+        assert_eq!(probed.boxon_bin, rt_exe);
+
+        // 3. PortWatch emits BOXON_PROFILE_MODE=custom even when cfg had Series X locked,
+        //    and vk-store pipeline_steps carry VKB_PIPELINE_CACHE / VKB_LIVE_CACHE if present.
+        let mut g = crate::config::GlobalConfig::default();
+        g.apply_locked_profile("series-x");
+        g.launch_mode = "portwatch_rt_on".to_owned();
+        let eff = EffectiveConfig::resolve(&g, None);
+        let vk_store = rt_dir.join("vk-store");
+        std::fs::write(&vk_store, b"bin").unwrap();
+        let rt = RuntimePaths {
+            boxon_bin: rt_exe,
+            host_boxon_bin: None,
+            vk_store_bin: Some(vk_store),
+            runner_bin: None,
+            umem_so: None,
+            compat_data_path: None,
+            compat_client_path: None,
+        };
+        let shaders_dir = tmp.path().join("shaders");
+        std::fs::create_dir_all(&shaders_dir).unwrap();
+        let plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            &tmp.path().join("game.exe"),
+            Some(&shaders_dir),
+            &eff,
+        );
+        assert_eq!(
+            plan.env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "BOXON_PROFILE_MODE")
+                .map(|(_, v)| v.as_str()),
+            Some("custom"),
+            "PortWatch must emit BOXON_PROFILE_MODE=custom matching overlay.conf (#538)"
+        );
     }
 }

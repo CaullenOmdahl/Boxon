@@ -354,20 +354,70 @@ fn nearest_f32_index(values: &[f32], cur: f32) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
+fn title_fps_overridden(core: &AppCore) -> bool {
+    let Some(title) = core.selected_title() else {
+        return false;
+    };
+    crate::config::load_title_override(&core.config_dir.join("titles"), &title.title_id)
+        .ok()
+        .is_some_and(|ov| ov.fps_limit.is_some() || ov.fps_title_native.is_some())
+}
+
 fn build_overlay_items(
     core: &AppCore,
     hdr_active: bool,
 ) -> (Vec<SettingItem>, Vec<PortablePreset>, u32) {
     let cfg = core.config();
     let eff = core.effective_config_for_selected(&cfg);
+    let is_pw = is_portwatch_launch_mode(&eff.launch_mode);
+    let fps_overridden = title_fps_overridden(core);
     let preset_list = load_presets_for_overlay(core);
     let matched = presets::find_matching_preset_id(&preset_list, &cfg);
-    let preset_idx = matched
+    // INVARIANT (#538): When current settings do not match any built-in/saved preset (Custom),
+    // display `"Custom"` at index 0 rather than mislabeling Custom tuning as `"Series S"`.
+    let (preset_names, preset_idx): (Vec<&str>, usize) = match matched
         .as_deref()
         .and_then(|id| preset_list.iter().position(|p| p.id == id))
-        .unwrap_or(0);
-    let preset_names: Vec<&str> = preset_list.iter().map(|p| p.name.as_str()).collect();
+    {
+        Some(idx) => (
+            preset_list.iter().map(|p| p.name.as_str()).collect(),
+            idx,
+        ),
+        None => {
+            let mut names = Vec::with_capacity(preset_list.len() + 1);
+            names.push("Custom");
+            names.extend(preset_list.iter().map(|p| p.name.as_str()));
+            (names, 0)
+        }
+    };
     let vib_on = cfg.ui_haptics && cfg.rumble_gain_db > -29.0;
+
+    let mut preset_item = selector(
+        "overlay.preset",
+        "Preset",
+        "Applies live graphics settings now; console profile and RT apply on next launch.",
+        &preset_names,
+        preset_idx,
+    );
+    if is_pw {
+        preset_item.disabled = true;
+        preset_item.disabled_reason = SharedString::from("Locked in PortWatch");
+    }
+
+    let mut fps_item = selector(
+        "overlay.fps-limit",
+        "Frame rate limit",
+        "Applies immediately; lower limits keep frame times steadier.",
+        &FPS_LIMIT_LABELS,
+        fps_index_from_cfg(eff.fps_title_native, eff.fps_limit),
+    );
+    if is_pw {
+        fps_item.disabled = true;
+        fps_item.disabled_reason = SharedString::from("Locked uncapped in PortWatch");
+    } else if fps_overridden {
+        fps_item.disabled = true;
+        fps_item.disabled_reason = SharedString::from("Overridden per-title");
+    }
 
     let gov_locked = governor_locked_by_profile(&eff);
     let mut governor_item = selector(
@@ -408,20 +458,8 @@ fn build_overlay_items(
     }
 
     let items = vec![
-        selector(
-            "overlay.preset",
-            "Preset",
-            "Applies live graphics settings now; console profile and RT apply on next launch.",
-            &preset_names,
-            preset_idx,
-        ),
-        selector(
-            "overlay.fps-limit",
-            "Frame rate limit",
-            "Applies immediately; lower limits keep frame times steadier.",
-            &FPS_LIMIT_LABELS,
-            fps_index_from_cfg(cfg.fps_title_native, cfg.fps_limit),
-        ),
+        preset_item,
+        fps_item,
         governor_item,
         brightness_item,
         toggle(
@@ -654,19 +692,30 @@ fn step_overlay_setting(
     let mut cfg = core.config();
     match id {
         "overlay.preset" => {
+            let eff = core.effective_config_for_selected(&cfg);
+            if is_portwatch_launch_mode(&eff.launch_mode) {
+                return;
+            }
             let presets_list = load_presets_for_overlay(core);
             if presets_list.is_empty() {
                 return;
             }
             let cur_id = presets::find_matching_preset_id(&presets_list, &cfg);
-            let cur = cur_id
+            let next = match cur_id
                 .as_deref()
                 .and_then(|pid| presets_list.iter().position(|p| p.id == pid))
-                .unwrap_or(0);
-            let next = wrap_step(cur, presets_list.len(), delta);
+            {
+                Some(cur) => wrap_step(cur, presets_list.len(), delta),
+                None if delta >= 0 => 0,
+                None => presets_list.len() - 1,
+            };
             presets::apply_preset(&mut cfg, &presets_list[next]);
         }
         "overlay.fps-limit" => {
+            let eff = core.effective_config_for_selected(&cfg);
+            if is_portwatch_launch_mode(&eff.launch_mode) || title_fps_overridden(core) {
+                return;
+            }
             let cur = fps_index_from_cfg(cfg.fps_title_native, cfg.fps_limit);
             let next = wrap_step(cur, FPS_LIMIT_LABELS.len(), delta);
             apply_fps_index(&mut cfg, next);
@@ -1538,6 +1587,13 @@ fn run_overlay_worker(
         }
         last_open = is_open;
 
+        if nav_dirty.replace(false) {
+            // INVARIANT (#538): Invalidate `NavBinding` BEFORE `renderer.tick(dt)` so model
+            // refreshes (e.g. `TOGGLE` / `resize` / `hdr`) rebuild the focus graph on the same
+            // iteration before publishing a frame or accepting subsequent SHM nav inputs.
+            renderer.binding().invalidate();
+        }
+
         let now = Instant::now();
         let dt = now.saturating_duration_since(last_tick);
         last_tick = now;
@@ -1683,13 +1739,30 @@ mod tests {
         assert!(meta.w > 0 && meta.h > 0);
         assert!(pixels.iter().any(|&px| px != 0), "rendered overlay pixels must be non-empty");
 
+        // Helper: push one nav event and wait for the overlay worker to publish a new frame so
+        // rapid pushes never overflow the SHM nav ring under parallel test CPU contention (#538).
+        let mut push_and_wait_frame = |code: u32, last_seq: &mut u32| {
+            assert!(shm.push_nav(code));
+            for _ in 0..120 {
+                if let Some(m) = shm.read_frame_into(&mut pixels)
+                    && m.seq > *last_seq
+                {
+                    *last_seq = m.seq;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Allow at least one extra worker loop (~8ms) so scroll resettle completes before the
+            // next directional move under parallel test CPU contention (#538).
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let mut last_seq = meta.seq;
+
         // Navigate down past the 11 setting rows + Report + Resume, then right to Hold-to-Quit.
         for _ in 0..13 {
-            assert!(shm.push_nav(shm_nav::DOWN));
-            std::thread::sleep(Duration::from_millis(25));
+            push_and_wait_frame(shm_nav::DOWN, &mut last_seq);
         }
-        assert!(shm.push_nav(shm_nav::RIGHT));
-        std::thread::sleep(Duration::from_millis(40));
+        push_and_wait_frame(shm_nav::RIGHT, &mut last_seq);
 
         // Short press (< 600ms) followed by CONFIRM_RELEASE must cancel the hold without quitting.
         assert!(shm.push_nav(shm_nav::CONFIRM));
@@ -1704,7 +1777,7 @@ mod tests {
         // Full hold (> 600ms) must trigger quit_requested.
         assert!(shm.push_nav(shm_nav::CONFIRM));
         let mut quit_fired = false;
-        for _ in 0..50 {
+        for _ in 0..100 {
             if shm.take_quit_requested() {
                 quit_fired = true;
                 break;
@@ -2368,5 +2441,63 @@ mod tests {
                 shm.set_open(false);
             }
         }
+    }
+
+    #[test]
+    fn overlay_preset_displays_custom_and_locks_under_portwatch_or_title_override_538() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+
+        // 1. Default config is Custom (not locked Series S/X), so overlay.preset must display "Custom".
+        let (items, _, _) = build_overlay_items(&core, false);
+        let preset_item = items.iter().find(|i| i.id.as_str() == "overlay.preset").unwrap();
+        assert_eq!(
+            preset_item.value_label.as_str(),
+            "Custom",
+            "Custom tuning must display 'Custom' instead of 'Series S' (#538)"
+        );
+        assert!(!preset_item.disabled);
+
+        // 2. PortWatch disables both overlay.preset and overlay.fps-limit with clear reasons.
+        let mut cfg = core.config();
+        cfg.launch_mode = "portwatch_rt_on".to_owned();
+        core.save_and_sync_overlay(cfg).unwrap();
+        let (pw_items, _, _) = build_overlay_items(&core, false);
+        let pw_preset = pw_items.iter().find(|i| i.id.as_str() == "overlay.preset").unwrap();
+        let pw_fps = pw_items.iter().find(|i| i.id.as_str() == "overlay.fps-limit").unwrap();
+        assert!(pw_preset.disabled);
+        assert!(pw_preset.disabled_reason.as_str().contains("PortWatch"));
+        assert!(pw_fps.disabled);
+        assert!(pw_fps.disabled_reason.as_str().contains("PortWatch"));
+
+        // 3. Per-title fps_limit override disables overlay.fps-limit with "Overridden per-title".
+        let mut cfg = core.config();
+        cfg.launch_mode = "normal".to_owned();
+        core.save_and_sync_overlay(cfg).unwrap();
+        {
+            let mut rep = core.report.lock().unwrap();
+            rep.entries.push(crate::library::TitleEntry {
+                title_id: "53800002".to_owned(),
+                display_name: "Override Title".to_owned(),
+                version: String::new(),
+                root_dir: dir.path().to_path_buf(),
+                executable: None,
+                manifest_path: dir.path().join("MicrosoftGame.config"),
+                splash_image: None,
+                cover_image: None,
+                warnings: Vec::new(),
+            });
+        }
+        *core.selected_title_id.lock().unwrap() = Some("53800002".to_owned());
+        let ov = crate::config::TitleOverrideConfig {
+            fps_limit: Some(45),
+            ..Default::default()
+        };
+        crate::config::save_title_override(&dir.path().join("titles"), "53800002", &ov).unwrap();
+        let (ov_items, _, _) = build_overlay_items(&core, false);
+        let ov_fps = ov_items.iter().find(|i| i.id.as_str() == "overlay.fps-limit").unwrap();
+        assert!(ov_fps.disabled);
+        assert_eq!(ov_fps.disabled_reason.as_str(), "Overridden per-title");
+        assert_eq!(ov_fps.value_label.as_str(), "45");
     }
 }

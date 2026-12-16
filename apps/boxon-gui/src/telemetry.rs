@@ -323,6 +323,14 @@ pub fn capture_session_report_pure(
     )
 }
 
+/// Returns `true` when `runner.rs` exports `VKB_LIVE_LOG` (`vk.log`) for `eff` (`#516`, `#538`).
+///
+/// INVARIANT (#516, #538): Matches `runner.rs` (`cfg.diagnostic_log || launch_mode == "diagnostic"`),
+/// comparing against canonical `"diagnostic"` from `config::normalize_launch_mode` (never `"diag"`).
+pub(crate) fn vk_log_expected_for(eff: &EffectiveConfig) -> bool {
+    eff.diagnostic_log || eff.launch_mode.eq_ignore_ascii_case("diagnostic")
+}
+
 pub(crate) fn capture_session_report_in(
     snap: &CaptureSnapshot,
     data_dir: &Path,
@@ -341,11 +349,11 @@ pub(crate) fn capture_session_report_in(
         _ => return None,
     };
 
-    // INVARIANT (#516): `runner.rs` only sets `VKB_LIVE_LOG` (`vk.log`) when
-    // `diagnostic_log || launch_mode == "diag"`. In normal mode, ignore any stale `vk.log` on
-    // disk and scan `snap.session_logs` (where `libvkback_unix.so` writes stderr summaries).
+    // INVARIANT (#516, #538): `runner.rs` only sets `VKB_LIVE_LOG` (`vk.log`) when
+    // `diagnostic_log || launch_mode == "diagnostic"`. In normal mode, ignore any stale `vk.log`
+    // on disk and scan `snap.session_logs` (where `libvkback_unix.so` writes stderr summaries).
     let eff = EffectiveConfig::resolve(&snap.cfg, None);
-    let vk_log_expected = eff.diagnostic_log || eff.launch_mode.eq_ignore_ascii_case("diag");
+    let vk_log_expected = vk_log_expected_for(&eff);
     let vk_tail = if vk_log_expected {
         read_tail_text(&log_dir.join("vk.log"), MAX_VK_LOG_BYTES)
     } else {
@@ -816,17 +824,22 @@ pub(crate) fn build_report_from_snapshot_in(
     let home = active_user_home();
     let user = active_user_name();
     let eff = EffectiveConfig::resolve(&snap.cfg, None);
-    let vk_log_expected = eff.diagnostic_log || eff.launch_mode.eq_ignore_ascii_case("diag");
-    // INVARIANT (#516): Only read `vk.log` when `VKB_LIVE_LOG` was enabled for this session
-    // (`diagnostic_log || launch_mode == "diag"`). When `vk.log` is absent or not expected,
-    // fall back to `snap.session_logs` so normal-mode reports still populate `metrics` without
-    // cross-contaminating from a stale `vk.log` left by an earlier diagnostic run.
+    let vk_log_expected = vk_log_expected_for(&eff);
+    // INVARIANT (#516, #538): Only read `vk.log` when `VKB_LIVE_LOG` was enabled for this session
+    // (`diagnostic_log || launch_mode == "diagnostic"`), and only read `portwatch-frametimes.csv`
+    // in PortWatch launch modes. When `vk.log` is absent or not expected, fall back to
+    // `snap.session_logs` so normal-mode reports still populate `metrics` without
+    // cross-contaminating from stale diagnostic/PortWatch artifacts.
     let vk_raw = if vk_log_expected {
         read_tail_text(&log_dir.join("vk.log"), MAX_VK_LOG_BYTES)
     } else {
         None
     };
-    let csv_raw = read_tail_text(&log_dir.join("portwatch-frametimes.csv"), MAX_VK_LOG_BYTES);
+    let csv_raw = if crate::overlay_worker::is_portwatch_launch_mode(&eff.launch_mode) {
+        read_tail_text(&log_dir.join("portwatch-frametimes.csv"), MAX_VK_LOG_BYTES)
+    } else {
+        None
+    };
     let session_joined = (!snap.session_logs.is_empty()).then(|| snap.session_logs.join("\n"));
     let metrics_src = vk_raw.as_deref().or(session_joined.as_deref());
     let mut metrics = metrics_src
@@ -2793,5 +2806,92 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
             "session_log must contain zero ESC bytes"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn diagnostic_launch_mode_reads_vk_log_for_auto_prompt_and_report_538() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let log_dir = tmp.path().join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(
+            log_dir.join("vk.log"),
+            "vkback: frame 120, 60.0 fps\nVK_ERROR_DEVICE_LOST during submit\n",
+        )
+        .unwrap();
+        std::fs::write(
+            log_dir.join("portwatch-frametimes.csv"),
+            "frame_idx,frame_ms\n1,10.0\n2,10.0\n",
+        )
+        .unwrap();
+
+        // Diagnostic launch_mode (with diagnostic_log = false) MUST read vk.log and auto-prompt on faults.
+        let make_snap = |mode: &str| {
+            let cfg = GlobalConfig {
+                launch_mode: mode.to_owned(),
+                diagnostic_log: false,
+                ..GlobalConfig::default()
+            };
+            CaptureSnapshot {
+                cfg,
+                hw: HardwareReport {
+                    gpus: Vec::new(),
+                    selected_gpu: None,
+                    checks: Vec::new(),
+                    hdr10: None,
+                },
+                library: DiscoveryReport::default(),
+                launch_status: LaunchStatus::Exited(0),
+                session_logs: vec!["clean session line".to_owned()],
+                connected_controllers: Vec::new(),
+            }
+        };
+        let empty_title = CaptureTitle {
+            name: None,
+            root: None,
+            exe: None,
+        };
+        let diag_snap = make_snap("diagnostic");
+        let ev = capture_session_report_in(
+            &diag_snap,
+            &data_dir,
+            &log_dir,
+            "stable",
+            false,
+            CaptureTitle { ..empty_title },
+        )
+        .expect("diagnostic session report");
+        assert!(
+            ev.auto_prompt,
+            "diagnostic launch_mode must scan vk.log for VK_ERROR_DEVICE_LOST (#538)"
+        );
+        let saved = load_local_report(&reports_dir(&data_dir), &ev.report_id).unwrap();
+        assert!(
+            saved
+                .logs
+                .vk_log
+                .as_deref()
+                .is_some_and(|v| v.contains("VK_ERROR_DEVICE_LOST")),
+            "diagnostic report must attach vk.log (#538)"
+        );
+        assert!(
+            saved.metrics.fps_mean.is_none(),
+            "stale portwatch-frametimes.csv must not contaminate non-PortWatch reports (#538)"
+        );
+
+        // Normal launch_mode with diagnostic_log = false ignores stale vk.log on disk.
+        let normal_snap = make_snap("normal");
+        let ev_norm = capture_session_report_in(
+            &normal_snap,
+            &data_dir,
+            &log_dir,
+            "stable",
+            false,
+            empty_title,
+        )
+        .expect("normal session report");
+        assert!(!ev_norm.auto_prompt);
+        let saved_norm = load_local_report(&reports_dir(&data_dir), &ev_norm.report_id).unwrap();
+        assert!(saved_norm.logs.vk_log.is_none());
     }
 }

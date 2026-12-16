@@ -98,17 +98,21 @@ pub fn discover_library(root: &Path) -> DiscoveryReport {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
         let mut warnings = Vec::new();
-        let executable = parsed
-            .executables
-            .first()
-            .map(|e| root_dir.join(e.name.replace('\\', "/")))
-            .filter(|p| {
-                let exists = p.is_file();
-                if !exists {
-                    warnings.push(format!("declared executable not found: {}", p.display()));
-                }
-                exists
-            });
+        let canonical_root = root_dir.canonicalize().ok();
+        // INVARIANT (#538): Resolve `<Executable Name="...">` through `resolve_contained_file`
+        // so manifests cannot escape `root_dir` via `..`, absolute paths, or external symlinks,
+        // and casing differences resolve cleanly on case-sensitive Linux filesystems.
+        let executable = parsed.executables.first().and_then(|e| {
+            let normalized = e.name.trim().replace('\\', "/");
+            let found = resolve_contained_file(&root_dir, canonical_root.as_deref(), &normalized);
+            if found.is_none() {
+                warnings.push(format!(
+                    "declared executable not found or outside title folder: {}",
+                    e.name
+                ));
+            }
+            found
+        });
 
         let display_name = if !parsed.visuals.default_display_name.is_empty() {
             parsed.visuals.default_display_name.clone()
@@ -179,7 +183,7 @@ fn find_first_image(root_dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
             continue;
         }
         let normalized = trimmed.replace('\\', "/");
-        if let Some(found) = resolve_contained_image(root_dir, canonical_root.as_deref(), &normalized) {
+        if let Some(found) = resolve_contained_file(root_dir, canonical_root.as_deref(), &normalized) {
             return Some(found);
         }
         // GDK MRT scale-qualified fallback (e.g. `Assets/Logo.png` -> `Assets/Logo.scale-200.png`).
@@ -187,7 +191,7 @@ fn find_first_image(root_dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
             for scale in MRT_SCALE_SUFFIXES {
                 let scaled = format!("{stem}{scale}.{ext}");
                 if let Some(found) =
-                    resolve_contained_image(root_dir, canonical_root.as_deref(), &scaled)
+                    resolve_contained_file(root_dir, canonical_root.as_deref(), &scaled)
                 {
                     return Some(found);
                 }
@@ -207,7 +211,7 @@ fn split_path_stem_ext(rel: &str) -> Option<(&str, &str)> {
     Some((&rel[..slash + dot], &file[dot + 1..]))
 }
 
-fn resolve_contained_image(
+fn resolve_contained_file(
     root_dir: &Path,
     canonical_root: Option<&Path>,
     rel: &str,
@@ -397,5 +401,44 @@ mod tests {
         assert_eq!(e2.cover_image.as_deref(), Some(t2.join("Art/Logo.scale-200.png").as_path()));
         let e3 = rep.entries.iter().find(|e| e.title_id == "CCCC3333").unwrap();
         assert_eq!(e3.cover_image, None);
+    }
+
+    #[test]
+    fn discover_library_rejects_escaping_executable_and_resolves_case_insensitive_538() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside_exe = dir.path().join("outside.exe");
+        std::fs::write(&outside_exe, b"MZ").unwrap();
+
+        // 1. Escaping `../outside.exe` must be rejected (executable = None, warning recorded).
+        let t_esc = dir.path().join("title_escape");
+        std::fs::create_dir_all(&t_esc).unwrap();
+        std::fs::write(
+            t_esc.join("MicrosoftGame.config"),
+            r#"<Game><Identity Name="Escape"/><TitleId>DDDD4444</TitleId><ExecutableList><Executable Name="../outside.exe"/></ExecutableList></Game>"#,
+        )
+        .unwrap();
+
+        // 2. Case-insensitive match (`Bin/Game.EXE` vs `bin/game.exe`) resolves on Linux ext4.
+        let t_case = dir.path().join("title_case");
+        std::fs::create_dir_all(t_case.join("bin")).unwrap();
+        std::fs::write(t_case.join("bin/game.exe"), b"MZ").unwrap();
+        std::fs::write(
+            t_case.join("MicrosoftGame.config"),
+            r#"<Game><Identity Name="CaseMatch"/><TitleId>EEEE5555</TitleId><ExecutableList><Executable Name="Bin\Game.EXE"/></ExecutableList></Game>"#,
+        )
+        .unwrap();
+
+        let rep = discover_library(dir.path());
+        let e_esc = rep.entries.iter().find(|e| e.title_id == "DDDD4444").unwrap();
+        assert_eq!(
+            e_esc.executable, None,
+            "manifest executable escaping root_dir must be rejected (#538)"
+        );
+        let e_case = rep.entries.iter().find(|e| e.title_id == "EEEE5555").unwrap();
+        assert_eq!(
+            e_case.executable.as_deref(),
+            Some(t_case.join("bin/game.exe").as_path()),
+            "manifest executable should resolve case-insensitively inside root_dir (#538)"
+        );
     }
 }
