@@ -100,10 +100,17 @@ impl LightbarMode {
 }
 
 /// Clamps `BOXON_HAPTICS_GAIN_DB` to `[-30.0, +6.0]` dB and converts to linear amplitude gain.
+///
+/// INVARIANT (#540): Values `<= -30.0` dB (the Quick Menu / Settings vibration mute floor) return
+/// exact `0.0` amplitude instead of `10^(-30/20) ~= 0.0316`, so muting vibration truly silences
+/// all rumble motors.
 #[inline]
 pub fn haptics_linear_gain(gain_db: f32) -> f32 {
     if !gain_db.is_finite() {
         return 1.0;
+    }
+    if gain_db <= -30.0 {
+        return 0.0;
     }
     let clamped = gain_db.clamp(-30.0, 6.0);
     10.0_f32.powf(clamped / 20.0)
@@ -144,11 +151,20 @@ impl Haptics {
         }
     }
 
-    /// The process's settings, read once.
+    /// The process's haptics settings: launch-time trigger strength and lightbar cached once,
+    /// paired with live `rumble_gain_db` from [`boxon_core::live_config::haptics_gain_db`] so
+    /// mid-session Quick Menu vibration toggles take effect immediately (`#540`).
     pub fn from_env() -> Self {
-        static SETTINGS: LazyLock<Haptics> =
-            LazyLock::new(|| Haptics::from_vars(boxon_core::env::var));
-        *SETTINGS
+        static BASE: LazyLock<(TriggerStrength, LightbarMode)> = LazyLock::new(|| {
+            let parsed = Haptics::from_vars(boxon_core::env::var);
+            (parsed.strength, parsed.lightbar)
+        });
+        let (strength, lightbar) = *BASE;
+        Self {
+            strength,
+            lightbar,
+            gain: haptics_linear_gain(boxon_core::live_config::haptics_gain_db()),
+        }
     }
 
     /// `[low, high, left trigger, right trigger]` after gain, each 0 to 1
@@ -1141,6 +1157,27 @@ pub(crate) mod tests {
         assert_eq!(pad.count(), writes, "lights are not an Xbox pad's");
         assert!(out.shutdown());
         assert_eq!(pad.last(), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn live_haptics_reload_and_true_mute_540() {
+        assert_eq!(haptics_linear_gain(-30.0), 0.0);
+        assert_eq!(haptics_linear_gain(-40.0), 0.0);
+        assert!(haptics_linear_gain(-24.0) > 0.0);
+
+        let prev = boxon_core::live_config::haptics_gain_db();
+        boxon_core::live_config::apply_haptics_gain_db(-30.0);
+        let muted = Haptics::from_env();
+        assert_eq!(muted.gain, 0.0);
+        assert_eq!(muted.levels([1.0, 1.0, 1.0, 1.0]), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(impulse_levels(muted.output_state([1.0, 1.0, 1.0, 1.0])), [0, 0, 0, 0]);
+
+        boxon_core::live_config::apply_haptics_gain_db(0.0);
+        let active = Haptics::from_env();
+        assert!((active.gain - 1.0).abs() < 1e-6);
+        assert_eq!(active.levels([0.5, 0.25, 0.0, 0.0])[0], 0.5);
+
+        boxon_core::live_config::apply_haptics_gain_db(prev);
     }
 
     #[test]

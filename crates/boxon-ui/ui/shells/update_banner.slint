@@ -48,7 +48,7 @@ export component UpdateBanner inherits Rectangle {
         }
 
         if AppState.update-can-restart: BoxonButton {
-            label: "Restart now";
+            label: AppState.update-action-label;
             node-id: "update.restart";
             active: root.active;
             clicked => { AppState.activate("update.restart"); }

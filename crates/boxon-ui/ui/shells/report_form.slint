@@ -17,6 +17,7 @@ export component ReportForm inherits Scroller {
     in property <string> preview;
     in property <string> prefix: "report";
     callback attach-toggled();
+    callback text-edited(string);
     callback quick-tag(string);
     callback send();
     callback save-file();
@@ -82,6 +83,7 @@ export component ReportForm inherits Scroller {
             multiline: true;
             active: root.active;
             text <=> root.text;
+            edited(val) => { root.text-edited(val); }
         }
         if !root.text-editable: Text {
             text: "Use quick tags above. Add extra details later from the launcher if needed.";

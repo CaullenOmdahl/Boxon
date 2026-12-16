@@ -154,10 +154,44 @@ export component AppSheetHost inherits Sheet {
         attach-disabled-reason: AppState.report-attach-disabled-reason;
         preview: AppState.report-preview;
         attach-toggled => { AppState.activate("report.attach"); }
+        text-edited(_) => { AppState.activate("report.text-edited"); }
         quick-tag(tag) => { AppState.activate("report.tag." + tag); }
         send => { AppState.activate("report.send"); }
         save-file => { AppState.activate("report.save-file"); }
         github => { AppState.activate("report.github"); }
+    }
+
+    if AppState.sheet == SheetKind.extra-args: VerticalLayout {
+        vertical-stretch: 1;
+        spacing: Scale.u * 3;
+        Text {
+            text: "Space-separated arguments passed to the Boxon runtime on launch. Use single or double quotes for values containing spaces; leave empty to clear.";
+            color: Surface.muted;
+            font-size: Scale.t-body;
+            wrap: word-wrap;
+        }
+        TextField {
+            node-id: "dev.extra-args.input";
+            placeholder: "--verbose --flag \"value with spaces\"";
+            text <=> AppState.input-text;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: Scale.gap;
+            BoxonButton {
+                label: "Save arguments";
+                kind: ButtonKind.primary;
+                node-id: "dev.extra-args.save";
+                clicked => { AppState.activate("dev.extra-args.save"); }
+            }
+            BoxonButton {
+                label: "Clear";
+                kind: ButtonKind.quiet;
+                node-id: "dev.extra-args.clear";
+                clicked => { AppState.activate("dev.extra-args.clear"); }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
     }
 
     if AppState.sheet == SheetKind.title-overrides || AppState.sheet == SheetKind.controllers || AppState.sheet == SheetKind.keyboard || AppState.sheet == SheetKind.storage-paths: Scroller {

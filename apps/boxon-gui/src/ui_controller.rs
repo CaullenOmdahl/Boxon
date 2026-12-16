@@ -1866,8 +1866,16 @@ impl ControllerState {
             }));
             s.set_update_version(SharedString::from(dto.latest_version.as_str()));
             s.set_update_reprep(dto.shader_reprep_required);
-            let can_restart = installed.is_some_and(|(_, r)| r) || dto.can_self_update;
+            let installed_restart = installed.is_some_and(|(_, r)| r);
+            let can_restart = installed_restart || dto.can_self_update;
             s.set_update_can_restart(can_restart);
+            // INVARIANT (#540): Match `System -> Updates` button wording: show "Install now" until
+            // the update is downloaded & staged, and "Restart now" once ready to relaunch.
+            s.set_update_action_label(SharedString::from(if installed_restart {
+                "Restart now"
+            } else {
+                "Install now"
+            }));
         } else {
             s.set_update_visible(false);
         }
@@ -2731,6 +2739,11 @@ impl ControllerState {
             SheetKind::StoragePaths => {
                 s.set_sheet_title(SharedString::from("Folders & launch paths"));
                 self.sync_storage_paths_sheet(app);
+            }
+            SheetKind::ExtraArgs => {
+                s.set_sheet_title(SharedString::from("Extra launch arguments"));
+                let cfg = self.core.config();
+                s.set_input_text(SharedString::from(format_extra_args(&cfg.extra_args)));
             }
             SheetKind::Diagnostics => {
                 s.set_sheet_title(SharedString::from("Diagnostics"));
@@ -4799,6 +4812,10 @@ impl ControllerState {
     fn handle_report_activate(&mut self, app: &BoxonApp, id: &str) {
         let s = app.global::<AppState>();
         match id {
+            "report.text-edited" => {
+                // INVARIANT (#540): Refresh "EXACTLY WHAT WILL BE SENT" live as the user types.
+                self.refresh_report_preview(app);
+            }
             "report.attach" => {
                 if !self.is_game_running() {
                     self.sync_report_attach_availability(app);
@@ -5225,23 +5242,46 @@ impl ControllerState {
                     });
             }
             "dev.extra-args" => {
+                // INVARIANT (#540): Open a real text-input sheet pre-populated with formatted
+                // `cfg.extra_args` instead of a destructive `--verbose` toggle.
+                self.open_sheet(app, SheetKind::ExtraArgs);
+            }
+            "dev.extra-args.save" => {
+                let raw = app.global::<AppState>().get_input_text().to_string();
+                let parsed = match parse_extra_args(&raw) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.show_toast(app, &e, None);
+                        return;
+                    }
+                };
                 let mut cfg = self.core.config();
-                if cfg.extra_args.is_empty() {
-                    cfg.extra_args = vec!["--verbose".to_owned()];
-                } else {
-                    cfg.extra_args.clear();
-                }
+                cfg.extra_args = parsed;
                 let msg = if cfg.extra_args.is_empty() {
-                    "Cleared extra launch arguments."
+                    "Cleared extra launch arguments.".to_owned()
                 } else {
-                    "Added --verbose extra launch argument."
+                    format!("Saved {} extra launch argument(s).", cfg.extra_args.len())
                 };
                 if let Err(e) = self.core.save_and_sync_overlay(cfg) {
                     self.show_toast(app, &format!("Could not save config: {e}"), None);
                     return;
                 }
                 self.sync_system(app);
-                self.show_toast(app, msg, None);
+                self.open_sheet(app, SheetKind::None);
+                self.show_toast(app, &msg, None);
+            }
+            "dev.extra-args.clear" => {
+                let mut cfg = self.core.config();
+                cfg.extra_args.clear();
+                if let Err(e) = self.core.save_and_sync_overlay(cfg) {
+                    self.show_toast(app, &format!("Could not save config: {e}"), None);
+                    return;
+                }
+                app.global::<AppState>()
+                    .set_input_text(SharedString::default());
+                self.sync_system(app);
+                self.open_sheet(app, SheetKind::None);
+                self.show_toast(app, "Cleared extra launch arguments.", None);
             }
             "ctrl.detect" => {
                 if !self.headless_test_mode {
@@ -5662,6 +5702,96 @@ fn gpu_selector_choice_index(gpus: &[crate::gpu::DetectedGpu], selector: &str) -
         return idx + 1;
     }
     0
+}
+
+/// Parses shell-like launch arguments (`dev.extra-args` editor, `#540`).
+///
+/// Supports whitespace-delimited tokens, single-quoted literal segments (`'...'`), double-quoted
+/// segments (`"..."` with `\"` and `\\` escapes), and rejects unclosed quotes with an error so
+/// malformed edits never silently corrupt `cfg.extra_args`.
+pub(crate) fn parse_extra_args(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    if let Some(&next) = chars.peek()
+                        && (next == '"' || next == '\\')
+                    {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        cur.push(c);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        out.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    cur.push(c);
+                    in_token = true;
+                }
+            },
+            Some(_) => unreachable!(),
+        }
+    }
+    if quote.is_some() {
+        return Err("Unclosed quote in extra launch arguments.".to_owned());
+    }
+    if in_token {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+/// Formats `cfg.extra_args` into a round-trippable shell-like string for [`SheetKind::ExtraArgs`].
+pub(crate) fn format_extra_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            let needs_quotes = arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '\'' || c == '"' || c == '\\');
+            if !needs_quotes {
+                arg.clone()
+            } else {
+                let mut quoted = String::with_capacity(arg.len() + 2);
+                quoted.push('"');
+                for c in arg.chars() {
+                    if c == '"' || c == '\\' {
+                        quoted.push('\\');
+                    }
+                    quoted.push(c);
+                }
+                quoted.push('"');
+                quoted
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -6136,15 +6266,17 @@ mod tests {
         let _ = std::fs::remove_file(&overlay_path);
         std::fs::create_dir(&overlay_path).unwrap();
 
-        ctrl.inner.borrow_mut().handle_activate("dev.extra-args");
         let s = app.global::<AppState>();
+        ctrl.inner.borrow_mut().handle_activate("dev.extra-args");
+        s.set_input_text(SharedString::from("--verbose"));
+        ctrl.inner.borrow_mut().handle_activate("dev.extra-args.save");
         let toast = s.get_toast_message().to_string();
         assert!(
             toast.contains("Could not save config"),
             "overlay.conf write failure must show an error toast, got: {toast}"
         );
         assert!(
-            !toast.contains("Added --verbose") && !toast.contains("Cleared extra"),
+            !toast.contains("Saved ") && !toast.contains("Cleared extra"),
             "must not show a success toast when config save fails: {toast}"
         );
 
@@ -6155,7 +6287,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let orig = std::fs::metadata(dir.path()).unwrap().permissions();
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-            ctrl.inner.borrow_mut().handle_activate("dev.extra-args");
+            ctrl.inner.borrow_mut().handle_activate("dev.extra-args.save");
             let ro_toast = s.get_toast_message().to_string();
             std::fs::set_permissions(dir.path(), orig).unwrap();
             assert!(
@@ -6163,7 +6295,7 @@ mod tests {
                 "read-only config dir must show an error toast, got: {ro_toast}"
             );
             assert!(
-                !ro_toast.contains("Added --verbose") && !ro_toast.contains("Cleared extra"),
+                !ro_toast.contains("Saved ") && !ro_toast.contains("Cleared extra"),
                 "must not show a success toast on read-only config dir: {ro_toast}"
             );
         }
@@ -7575,6 +7707,121 @@ mod tests {
         assert!(
             inv.checked,
             "sync_all must refresh open Keyboard sheet after Quick Menu edits (#538)"
+        );
+    }
+
+    #[test]
+    fn extra_args_editor_report_live_preview_and_update_banner_label_540() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let (app, _window) =
+            boxon_ui::overlay_host::headless_window(BoxonApp::new).expect("headless BoxonApp");
+        let ctrl = GuiController::attach_headless_for_test(&app, Arc::clone(&core), None);
+        let s = app.global::<AppState>();
+
+        // 1. Custom dev.extra-args editing preserves custom arguments with shell-like quoting.
+        let mut cfg = core.config();
+        cfg.extra_args = vec![
+            "--custom-flag".to_owned(),
+            "--path=two words".to_owned(),
+            "literal\"quote".to_owned(),
+        ];
+        core.save_and_sync_overlay(cfg).unwrap();
+
+        s.invoke_activate(SharedString::from("dev.extra-args"));
+        assert_eq!(s.get_sheet(), SheetKind::ExtraArgs);
+        let prefilled = s.get_input_text().to_string();
+        assert_eq!(
+            parse_extra_args(&prefilled).unwrap(),
+            vec![
+                "--custom-flag".to_owned(),
+                "--path=two words".to_owned(),
+                "literal\"quote".to_owned(),
+            ],
+            "reopening dev.extra-args must preserve existing arguments losslessly (#540)"
+        );
+
+        // Unclosed quote rejects cleanly without clobbering saved arguments.
+        s.set_input_text(SharedString::from("--flag \"unterminated"));
+        s.invoke_activate(SharedString::from("dev.extra-args.save"));
+        assert!(s.get_toast_message().as_str().contains("Unclosed quote"));
+        assert_eq!(core.config().extra_args.len(), 3);
+
+        // Saving edited quoted args persists them and closes the sheet.
+        s.set_input_text(SharedString::from("--trace 'my value' --threads 4"));
+        s.invoke_activate(SharedString::from("dev.extra-args.save"));
+        assert_eq!(s.get_sheet(), SheetKind::None);
+        assert_eq!(
+            core.config().extra_args,
+            vec![
+                "--trace".to_owned(),
+                "my value".to_owned(),
+                "--threads".to_owned(),
+                "4".to_owned(),
+            ]
+        );
+
+        // Clear button clears extra_args cleanly.
+        s.invoke_activate(SharedString::from("dev.extra-args"));
+        s.invoke_activate(SharedString::from("dev.extra-args.clear"));
+        assert!(core.config().extra_args.is_empty());
+
+        // 2. ReportForm live preview updates immediately on report.text-edited.
+        s.invoke_open_sheet(SheetKind::ReportProblem);
+        let before_preview = s.get_report_preview().to_string();
+        s.set_report_text(SharedString::from("Unique #540 live preview note"));
+        s.invoke_activate(SharedString::from("report.text-edited"));
+        let after_preview = s.get_report_preview().to_string();
+        assert_ne!(before_preview, after_preview);
+        assert!(
+            after_preview.contains("Unique #540 live preview note"),
+            "report preview must refresh live when text is edited (#540): {after_preview}"
+        );
+        s.invoke_close_sheet();
+
+        // 3. UpdateBanner shows "Install now" before download and "Restart now" once installed.
+        *core.update_check.lock().unwrap() = Some(crate::updater::UpdateCheckDto {
+            current_version: "0.17.1".to_owned(),
+            latest_version: "0.17.2".to_owned(),
+            tag_name: "v0.17.2".to_owned(),
+            channel: crate::updater::UpdateChannel::Stable,
+            update_available: true,
+            skipped: false,
+            shader_reprep_required: false,
+            release_url: String::new(),
+            release_notes: String::new(),
+            install_kind: crate::updater::InstallKind::PortableLinux {
+                root: dir.path().to_path_buf(),
+                exe: dir.path().join("boxon-gui"),
+            },
+            install_label: "Portable".to_owned(),
+            can_self_update: true,
+            disabled_reason: None,
+            target_asset_name: None,
+        });
+        *core.update_installed.lock().unwrap() = None;
+        ctrl.inner.borrow().sync_all(&app);
+        assert!(s.get_update_visible());
+        assert!(s.get_update_can_restart());
+        assert_eq!(s.get_update_action_label().as_str(), "Install now");
+
+        *core.update_installed.lock().unwrap() = Some(("0.17.2".to_owned(), true));
+        ctrl.inner.borrow().sync_all(&app);
+        assert_eq!(s.get_update_action_label().as_str(), "Restart now");
+
+        // 4. overlay.conf writes rumble_gain_db for live HLE reload + true mute.
+        let mut cfg = core.config();
+        cfg.rumble_gain_db = -30.0;
+        core.save_and_sync_overlay(cfg).unwrap();
+        let conf_text = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(
+            conf_text.contains("rumble_gain_db = -30.0\n"),
+            "overlay.conf must persist rumble_gain_db for live HLE reload (#540):\n{conf_text}"
+        );
+        assert_eq!(
+            boxon_core::live_config::parse_haptics_overlay_conf(&conf_text, 0.0),
+            -30.0
         );
     }
 }

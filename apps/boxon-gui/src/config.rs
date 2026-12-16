@@ -1454,6 +1454,7 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
     let mouse_camera = if mouse.enabled { "true" } else { "false" };
     let mouse_invert_y = if mouse.invert_y { "true" } else { "false" };
     let sprint_mode = if mouse.sprint_toggle { "toggle" } else { "hold" };
+    let rumble_gain_db = normalize_rumble_gain(cfg.rumble_gain_db);
     let control_legend = if cfg.control_legend { "true" } else { "false" };
     let dyn_norm = if profile_mode != "custom" {
         "off"
@@ -1481,6 +1482,7 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
          mouse_smoothing_ms = {:.1}\n\
          mouse_invert_y = {mouse_invert_y}\n\
          sprint_mode = {sprint_mode}\n\
+         rumble_gain_db = {:.1}\n\
          render_scale = {scale}\n\
          output_resolution = {output_res}\n\
          console_profile = {console}\n\
@@ -1503,6 +1505,7 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
         mouse.deadzone_comp,
         mouse.exponent,
         mouse.smoothing_ms,
+        rumble_gain_db,
     );
     write_text_atomic(&config_dir.join("overlay.conf"), &body)
 }

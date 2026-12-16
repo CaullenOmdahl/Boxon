@@ -148,18 +148,26 @@ pub fn poll_live_overlay_config() -> bool {
     };
     let current = boxon_core::live_config::mouse_stick_config();
     let updated = boxon_core::live_config::parse_mouse_overlay_conf(&text, current);
-    if updated == current {
-        return false;
+    let mouse_changed = updated != current;
+    if mouse_changed {
+        // INVARIANT (#515): Keep `SENSITIVITY_MILLI` and `live_config` synchronized when Quick Menu
+        // updates `overlay.conf`, and immediately release the cursor if `mouse_camera` turns off.
+        let milli = (updated.sensitivity * 1000.0).round().max(1.0) as u32;
+        SENSITIVITY_MILLI.store(milli, Ordering::Release);
+        if !updated.enabled {
+            release_cursor();
+        }
+        boxon_core::live_config::apply_mouse_stick(updated);
     }
-    // INVARIANT (#515): Keep `SENSITIVITY_MILLI` and `live_config` synchronized when Quick Menu
-    // updates `overlay.conf`, and immediately release the cursor if `mouse_camera` turns off.
-    let milli = (updated.sensitivity * 1000.0).round().max(1.0) as u32;
-    SENSITIVITY_MILLI.store(milli, Ordering::Release);
-    if !updated.enabled {
-        release_cursor();
+    // INVARIANT (#540): Also reload `rumble_gain_db` from `overlay.conf` on the same poll tick so
+    // mid-session Quick Menu Vibration mute/unmute updates `dualsense_output::Haptics::from_env()`.
+    let cur_gain = boxon_core::live_config::haptics_gain_db();
+    let new_gain = boxon_core::live_config::parse_haptics_overlay_conf(&text, cur_gain);
+    let haptics_changed = (new_gain - cur_gain).abs() > 1e-4;
+    if haptics_changed {
+        boxon_core::live_config::apply_haptics_gain_db(new_gain);
     }
-    boxon_core::live_config::apply_mouse_stick(updated);
-    true
+    mouse_changed || haptics_changed
 }
 
 /// Returns whether the cursor is currently captured for mouse camera look.

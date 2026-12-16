@@ -118,10 +118,11 @@ struct OverlayState {
     /// fallback of `hdr::Settings` when the launcher's `BOXON_HDR*` variables are not set (a CLI run),
     /// kept verbatim through F10 saves. Not F10 rows: the title's HDR answer is latched for the run.
     hdr: [Option<String>; 2],
-    /// KB+M mouse/sprint keys (`mouse_camera`, `mouse_sensitivity`, `mouse_ads_scale`,
-    /// `mouse_deadzone`, `mouse_curve`, `mouse_smoothing_ms`, `mouse_invert_y`, `sprint_mode`)
-    /// preserved verbatim across `vkback` F10 saves (`#515`).
-    kbm: [Option<String>; 8],
+    /// KB+M mouse/sprint and live haptics keys (`mouse_camera`, `mouse_sensitivity`,
+    /// `mouse_ads_scale`, `mouse_deadzone`, `mouse_curve`, `mouse_smoothing_ms`,
+    /// `mouse_invert_y`, `sprint_mode`, `rumble_gain_db`) preserved verbatim across `vkback`
+    /// F10 saves (`#515`, `#540`).
+    kbm: [Option<String>; 9],
 }
 
 impl Default for OverlayState {
@@ -347,6 +348,7 @@ fn apply_conf_text(s: &mut OverlayState, text: &str) {
             "mouse_smoothing_ms" => s.kbm[5] = Some(v.to_owned()),
             "mouse_invert_y" => s.kbm[6] = Some(v.to_owned()),
             "sprint_mode" => s.kbm[7] = Some(v.to_owned()),
+            "rumble_gain_db" => s.kbm[8] = Some(v.to_owned()),
             "render_scale" => if v.eq_ignore_ascii_case("auto") {
                 RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
             } else if let Ok(sc) = v.parse::<f32>() && (0.5..=1.0).contains(&sc) {
@@ -466,6 +468,7 @@ fn format_conf(s: &OverlayState) -> String {
         "mouse_smoothing_ms",
         "mouse_invert_y",
         "sprint_mode",
+        "rumble_gain_db",
     ]
     .iter()
     .zip(&s.kbm)
