@@ -86,6 +86,9 @@ boxon_find_title() {
 # Writes the in-game overlay file for this run, keeping the user's for boxon_restore_overlay.
 boxon_write_overlay() {
   local rt=true pm="${PRESENT_MODE:-mailbox}" pf="${PRESENT_FILTER:-scale}" qf="${QUAD_SAMPLE_FADES:-on}"
+  # INVARIANT (#339, #539): `overlay.conf` `present_filter` only accepts `scale` | `blit`;
+  # `spatial` writes `present_filter = scale` and exports `VKB_UPSCALER=spatial` (Rule 10 parity).
+  [[ "$pf" == "spatial" ]] && pf="scale"
   local fps_conf="${FPS_LIMIT}"
   [[ "$fps_conf" == "0" ]] && fps_conf="uncapped"
   [[ "$RT_OFF" -eq 1 ]] && rt=false
@@ -159,6 +162,8 @@ boxon_export_env() {
   export VKB_VRS_MODE="native"
   if [[ "${PRESENT_FILTER:-scale}" == "blit" ]]; then
     export VKB_UPSCALER="bilinear"
+  elif [[ "${PRESENT_FILTER:-scale}" == "spatial" ]]; then
+    export VKB_UPSCALER="spatial"
   else
     unset VKB_UPSCALER
   fi

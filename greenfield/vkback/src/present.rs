@@ -414,10 +414,20 @@ impl Presenter {
                     // compute shader (scale.rs); an uncomposited 1:1 copy, a plain enlargement, or
                     // the `blit` filter alone goes through the blit.
                     let sharpen = crate::config_overlay::sharpen();
+                    let filter_mode = crate::config_overlay::present_filter();
                     let shrink = (bw as u32) < w || (bh as u32) < h;
                     let enlarge = (bw as u32) > w || (bh as u32) > h;
-                    let fsr_on = fsr::FsrHook::cached().allow_compute_upscale();
-                    let eff_sharpen = if fsr_on { fsr::default_rcas_sharpness(enlarge, sharpen) } else { sharpen };
+                    let fsr_hook = fsr::FsrHook::cached();
+                    let fsr_on = fsr_hook.allow_compute_upscale();
+                    // INVARIANT (#246, #539): Console default (`Auto`/`Builtin`) never adds implicit
+                    // RCAS sharpening when `sharpen == 0.0`, while explicit `VKB_UPSCALER=spatial`
+                    // enables default RCAS (`SPATIAL_DEFAULT_RCAS`) on unlocked `Scale` frames.
+                    let eff_sharpen = fsr_hook.effective_rcas_sharpness(
+                        enlarge,
+                        sharpen,
+                        filter_mode,
+                        crate::config_overlay::is_profile_locked(),
+                    );
                     let over = over.filter(|&(_, _, _, ofmt)| {
                         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                         let ok = scale::sampleable(d, ofmt);
@@ -446,7 +456,7 @@ impl Presenter {
                             desc: planes.ui,
                         }),
                         out: (bw as u32, bh as u32),
-                        filter: crate::config_overlay::present_filter(),
+                        filter: filter_mode,
                         sharpen: eff_sharpen,
                         pq_out: self.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT,
                     };
@@ -914,6 +924,14 @@ impl Presenter {
             None => {}
         }
         self.follow(d, log)?;
+        if ext_overlay::is_active()
+            && ext_overlay::poll_config_epoch(&mut self.ext_config_epoch)
+        {
+            // INVARIANT (#393, #539): Reload `overlay.conf` before checking `take_swapchain_dirty()`
+            // and `fps_limit()` below so mid-session Quick Menu preset/display changes recreate the
+            // swapchain and apply pacing on the very next frame.
+            crate::config_overlay::reload_from_disk();
+        }
         if crate::config_overlay::take_swapchain_dirty() {
             self.recreate(d, log)?;
             log(&format!("vkback live: swapchain recreated for present mode {:?}", self.present_mode));
@@ -935,11 +953,6 @@ impl Presenter {
                 self.extent.height,
                 self.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT,
             );
-            // INVARIANT (#393): Reload `overlay.conf` before reading `fps_limit()` below so
-            // mid-session Quick Menu changes take effect on the very next frame.
-            if ext_overlay::poll_config_epoch(&mut self.ext_config_epoch) {
-                crate::config_overlay::reload_from_disk();
-            }
             let (quit_req, shot_req) = ext_overlay::take_quit_and_shot();
             if shot_req {
                 crate::hotkey::key(0x78);

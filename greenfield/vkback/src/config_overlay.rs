@@ -175,10 +175,22 @@ pub fn reload_from_disk() -> bool {
     let Ok(text) = std::fs::read_to_string(&p) else {
         return false;
     };
-    // INVARIANT (#393): Re-apply `overlay.conf` without re-clobbering by launch-time env vars so
+    let prev_present_mode = PRESENT_MODE.load(Ordering::Relaxed);
+    let prev_aniso = ANISO.load(Ordering::Relaxed);
+    let prev_mip_bias = MIP_BIAS_STEPS.load(Ordering::Relaxed);
+    // INVARIANT (#393, #539): Re-apply `overlay.conf` without re-clobbering by launch-time env vars so
     // mid-session Quick Menu edits immediately reach `FPS_LIMIT`, `RENDER_SCALE_BITS`, and live
-    // renderer atomics.
+    // renderer atomics, and trigger `SWAPCHAIN_DIRTY` / `SAMPLER_EPOCH` whenever `present_mode`,
+    // `aniso`, or `mip_lod_bias` actually changes.
     apply_conf_text(&mut s, &text);
+    if PRESENT_MODE.load(Ordering::Relaxed) != prev_present_mode {
+        SWAPCHAIN_DIRTY.store(true, Ordering::Release);
+    }
+    if ANISO.load(Ordering::Relaxed) != prev_aniso
+        || MIP_BIAS_STEPS.load(Ordering::Relaxed) != prev_mip_bias
+    {
+        SAMPLER_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
     UI_EPOCH.fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -781,6 +793,16 @@ pub fn sharpen() -> f32 {
         SHARPEN_TENTHS.load(Ordering::Relaxed)
     };
     if t == 0 { 0.0 } else { f32::from(t) * 0.1 }
+}
+
+/// Returns `true` while a locked 1:1 console profile (`series-s` / `series-x`) is active.
+#[inline]
+pub fn is_profile_locked() -> bool {
+    if !INIT_DONE.load(Ordering::Acquire) {
+        let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
+        ensure_init(&mut g);
+    }
+    PROFILE_LOCKED.load(Ordering::Relaxed)
 }
 
 /// The present scaling filter (#216), read at every present. A locked Series S/X profile is always
@@ -2137,6 +2159,87 @@ precision = 2
         QUAD_SAMPLE_FADES.store(true, Ordering::Relaxed);
         PRESENT_FILTER.store(PresentFilter::Scale as u8, Ordering::Relaxed);
         RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_from_disk_sets_swapchain_dirty_and_bumps_sampler_epoch_on_change_539() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "vkback-cfg-reload-539-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf_path = dir.join("overlay.conf");
+        std::fs::write(
+            &conf_path,
+            "present_mode = mailbox\naniso = off\nmip_lod_bias = 0.00\n",
+        )
+        .unwrap();
+
+        {
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            *st = OverlayState {
+                initialized: true,
+                conf_path_override: Some(conf_path.clone()),
+                ..Default::default()
+            };
+        }
+        INIT_DONE.store(true, Ordering::Release);
+        PRESENT_MODE.store(PresentModeChoice::Mailbox as u8, Ordering::Relaxed);
+        ANISO.store(0, Ordering::Relaxed);
+        MIP_BIAS_STEPS.store(0, Ordering::Relaxed);
+        let _ = take_swapchain_dirty();
+        let base_epoch = sampler_epoch();
+
+        // 1. Unchanged reload must not spuriously dirty swapchain or bump sampler epoch.
+        assert!(reload_from_disk());
+        assert!(!take_swapchain_dirty());
+        assert_eq!(sampler_epoch(), base_epoch);
+
+        // 2. Changing present_mode marks SWAPCHAIN_DIRTY without bumping SAMPLER_EPOCH.
+        std::fs::write(
+            &conf_path,
+            "present_mode = immediate\naniso = off\nmip_lod_bias = 0.00\n",
+        )
+        .unwrap();
+        assert!(reload_from_disk());
+        assert_eq!(present_mode(), PresentModeChoice::Immediate);
+        assert!(take_swapchain_dirty());
+        assert_eq!(sampler_epoch(), base_epoch);
+
+        // 3. Changing aniso bumps SAMPLER_EPOCH without dirtying SWAPCHAIN_DIRTY.
+        std::fs::write(
+            &conf_path,
+            "present_mode = immediate\naniso = 16x\nmip_lod_bias = 0.00\n",
+        )
+        .unwrap();
+        assert!(reload_from_disk());
+        assert_eq!(aniso_override(), 16);
+        assert!(!take_swapchain_dirty());
+        assert_eq!(sampler_epoch(), base_epoch + 1);
+
+        // 4. Changing mip_lod_bias bumps SAMPLER_EPOCH without dirtying SWAPCHAIN_DIRTY.
+        std::fs::write(
+            &conf_path,
+            "present_mode = immediate\naniso = 16x\nmip_lod_bias = -0.50\n",
+        )
+        .unwrap();
+        assert!(reload_from_disk());
+        assert!((mip_lod_bias() - (-0.50)).abs() < 1e-4);
+        assert!(!take_swapchain_dirty());
+        assert_eq!(sampler_epoch(), base_epoch + 2);
+
+        // Restore clean test state.
+        {
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            st.conf_path_override = None;
+        }
+        PRESENT_MODE.store(PresentModeChoice::Immediate as u8, Ordering::Relaxed);
+        ANISO.store(0, Ordering::Relaxed);
+        MIP_BIAS_STEPS.store(0, Ordering::Relaxed);
+        let _ = take_swapchain_dirty();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
