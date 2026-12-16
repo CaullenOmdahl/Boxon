@@ -18,11 +18,16 @@
 //! in the first cache whose scope is at least its own), so it can return a line as it was before
 //! another unit's store.
 //!
-//! [`device_scope`] adds the `Volatile` memory-access bit to exactly those loads and stores:
+//! [`device_scope`] adds the `Volatile` memory-access bit to non-`Workgroup` loads that carry
+//! `MakePointerVisible` (i.e. globally coherent `StorageBuffer` / `PhysicalStorageBuffer` loads):
 //! Mesa maps it to `ACCESS_VOLATILE`, which selects the device scope (and keeps the access from
-//! being merged with another, and from becoming a scalar-cache load). Nothing else in the module
-//! changes. Atomics stay as they are: ACO gives them the CU scope and no access flag changes that
-//! (`get_atomic_cache_flags`); the probe below finds them exact across the card all the same.
+//! being merged with another, and from becoming a scalar-cache load). `Workgroup` (LDS) loads are
+//! excluded because on-chip shared memory resides inside the CU/WGP and never traverses the
+//! L0/L1/L2 device cache hierarchy; stamping `Volatile` on `Workgroup` `OpLoad` disabled RADV
+//! NIR/ACO LDS load vectorization (`ds_read_b64` / `ds_read2_b32` / `ds_read_b128`), CSE, and
+//! scheduling across all LDS shaders (#228). Nothing else in the module changes. Atomics stay as
+//! they are: ACO gives them the CU scope and no access flag changes that (`get_atomic_cache_flags`);
+//! the probe below finds them exact across the card all the same.
 //!
 //! **Proof on the card** (rule 6): `vk-scopetest` (src/bin/vk-scopetest.rs, shaders/scopetest.comp)
 //! runs the climb over 2^20 leaves in host memory the card reads in place. RX 9070 XT, RADV
@@ -41,23 +46,62 @@
 //! only and stores only all end with every instance on a header and no tree write without one
 //! (known-wrong runs a1-a4).
 
-/// SPIR-V opcodes and memory-access bits (SPIR-V 1.5, 3.26 Memory Access).
+/// SPIR-V opcodes, storage classes, and memory-access bits (SPIR-V 1.5, 3.7 & 3.26).
+const OP_UNDEF: u32 = 1;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_FUNCTION_PARAMETER: u32 = 55;
+const OP_VARIABLE: u32 = 59;
 const OP_LOAD: u32 = 61;
 #[cfg(test)]
 const OP_STORE: u32 = 62;
+const OP_ACCESS_CHAIN: u32 = 65;
+const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+const OP_PTR_ACCESS_CHAIN: u32 = 67;
+const OP_IN_BOUNDS_PTR_ACCESS_CHAIN: u32 = 70;
+const OP_COPY_OBJECT: u32 = 83;
+const OP_BITCAST: u32 = 124;
+const OP_SELECT: u32 = 169;
+const OP_PHI: u32 = 245;
+const STORAGE_CLASS_WORKGROUP: u32 = 4;
 const VOLATILE: u32 = 0x1;
 const MAKE_POINTER_VISIBLE: u32 = 0x10;
 
-/// Marks every load with `MakePointerVisible` as `Volatile` (leaving stores and annotations intact so
-/// ACO can merge/vectorize coherent stores while `OpLoad` guarantees cross-CU device visibility,
-/// `OpDecorate NonWritable` and SPIR-V section layout are preserved).
+/// Returns true if `op` produces a value with `(result_type, result_id)` at words `(1, 2)` that
+/// can carry a pointer type (used to recognize `StorageClass::Workgroup` pointer SSA IDs).
+#[inline]
+fn is_pointer_producing_op(op: u32) -> bool {
+    matches!(
+        op,
+        OP_VARIABLE
+            | OP_ACCESS_CHAIN
+            | OP_IN_BOUNDS_ACCESS_CHAIN
+            | OP_PTR_ACCESS_CHAIN
+            | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
+            | OP_FUNCTION_PARAMETER
+            | OP_BITCAST
+            | OP_PHI
+            | OP_SELECT
+            | OP_COPY_OBJECT
+            | OP_UNDEF
+    )
+}
+
+/// Marks every non-`Workgroup` load with `MakePointerVisible` as `Volatile` (leaving `Workgroup`
+/// LDS loads, stores, and annotations intact so RADV NIR/ACO can vectorize LDS reads and coherent
+/// stores while global/buffer `OpLoad` guarantees cross-CU device visibility, `OpDecorate
+/// NonWritable` and SPIR-V section layout are preserved).
 /// Returns how many instructions were updated. A module without one is not copied.
 ///
-/// INVARIANT (#146, #171, #196): `OpDecorate NonWritable` must never be stripped here; post-translation
-/// SPIR-V passes in `vkback` bypass `BOXON_SHADER_SOURCE_HASH` and `VkPipelineCache` keys, so
-/// changing them requires invalidating pipeline caches. Only `OpLoad` needs `Volatile` (vk-scopetest
-/// proved 0 errors in 32 rounds regardless of store scope).
+/// INVARIANT (#146, #171, #196, #207, #228): `OpDecorate NonWritable` must never be stripped here;
+/// post-translation SPIR-V passes in `vkback` bypass `BOXON_SHADER_SOURCE_HASH` and
+/// `VkPipelineCache` keys (`VKB_POST_SPV_HASH` in `build.rs` invalidates caches on any edit here).
+/// Only non-`Workgroup` `OpLoad` (`StorageBuffer`, `PhysicalStorageBuffer`, etc., including unknown
+/// pointer types fail-closed) needs `Volatile` (vk-scopetest proved 0 errors in 32 rounds
+/// regardless of store scope). `Workgroup` pointers (on-chip LDS SRAM) must NOT receive `Volatile`
+/// so RADV can merge/vectorize `ds_read_b64` / `ds_read2_b32` / `ds_read_b128`.
 pub(crate) fn device_scope(code: &mut std::borrow::Cow<'_, [u32]>) -> usize {
+    let mut wg_ptr_types = std::collections::HashSet::new();
+    let mut wg_ptrs = std::collections::HashSet::new();
     let mut marks = vec![];
     let mut at = 5;
     while at < code.len() {
@@ -65,9 +109,20 @@ pub(crate) fn device_scope(code: &mut std::borrow::Cow<'_, [u32]>) -> usize {
         if len == 0 || at + len > code.len() {
             break;
         }
-        if op == OP_LOAD && len > 4 {
+        if op == OP_TYPE_POINTER && len >= 4 && code[at + 2] == STORAGE_CLASS_WORKGROUP {
+            wg_ptr_types.insert(code[at + 1]);
+        } else if !wg_ptr_types.is_empty()
+            && len >= 3
+            && is_pointer_producing_op(op)
+            && wg_ptr_types.contains(&code[at + 1])
+        {
+            wg_ptrs.insert(code[at + 2]);
+        } else if op == OP_LOAD && len > 4 {
             let i = at + 4;
-            if code[i] & MAKE_POINTER_VISIBLE != 0 && code[i] & VOLATILE == 0 {
+            if code[i] & MAKE_POINTER_VISIBLE != 0
+                && code[i] & VOLATILE == 0
+                && !wg_ptrs.contains(&code[at + 3])
+            {
                 marks.push(i);
             }
         }
@@ -220,5 +275,69 @@ mod tests {
         let mut code = std::borrow::Cow::Borrowed(&m[..]);
         assert_eq!(device_scope(&mut code), 1);
         validate_spirv(&code);
+    }
+
+    #[test]
+    fn workgroup_loads_skip_volatile_while_storage_buffer_loads_keep_volatile_228() {
+        // Valid SPIR-V 1.6 / Vulkan 1.3 compute shader containing BOTH a Workgroup (LDS)
+        // MakePointerVisible load and a StorageBuffer MakePointerVisible load.
+        // Only the StorageBuffer load must receive Volatile (0x1); Workgroup LDS stays 0x30.
+        let mut m = vec![0x0723_0203, 0x0001_0600, 0, 30, 0];
+        m.extend(inst(17, &[1])); // OpCapability Shader
+        m.extend(inst(17, &[5345])); // OpCapability VulkanMemoryModel
+        m.extend(inst(14, &[0, 3])); // OpMemoryModel Logical Vulkan
+        let mut ep = vec![5, 1]; // GLCompute, %main
+        ep.extend(pack_str("main"));
+        ep.push(10); // %buf
+        ep.push(19); // %lds
+        m.extend(inst(15, &ep)); // OpEntryPoint
+        m.extend(inst(16, &[1, 17, 1, 1, 1])); // OpExecutionMode %main LocalSize 1 1 1
+        m.extend(inst(OP_DECORATE, &[5, 2])); // OpDecorate %struct Block
+        m.extend(inst(72, &[5, 0, 35, 0])); // OpMemberDecorate %struct 0 Offset 0
+        m.extend(inst(OP_DECORATE, &[10, 34, 0])); // OpDecorate %buf DescriptorSet 0
+        m.extend(inst(OP_DECORATE, &[10, 33, 0])); // OpDecorate %buf Binding 0
+        m.extend(inst(19, &[2])); // OpTypeVoid %2
+        m.extend(inst(33, &[3, 2])); // OpTypeFunction %3 %2
+        m.extend(inst(21, &[4, 32, 0])); // OpTypeInt %4 32 0
+        m.extend(inst(30, &[5, 4])); // OpTypeStruct %5 %4
+        m.extend(inst(OP_TYPE_POINTER, &[6, 12, 5])); // StorageBuffer %5
+        m.extend(inst(OP_TYPE_POINTER, &[7, 12, 4])); // StorageBuffer %4
+        m.extend(inst(43, &[4, 8, 0])); // %8 = 0
+        m.extend(inst(43, &[4, 9, 5])); // %9 = 5 (QueueFamily)
+        m.extend(inst(43, &[4, 15, 2])); // %15 = 2 (Workgroup)
+        m.extend(inst(43, &[4, 16, 4])); // %16 = 4 (array len)
+        m.extend(inst(28, &[17, 4, 16])); // OpTypeArray %17 %4 %16
+        m.extend(inst(OP_TYPE_POINTER, &[18, STORAGE_CLASS_WORKGROUP, 17])); // Workgroup %arr
+        m.extend(inst(OP_TYPE_POINTER, &[20, STORAGE_CLASS_WORKGROUP, 4])); // Workgroup %u32
+        m.extend(inst(OP_VARIABLE, &[6, 10, 12])); // %10 StorageBuffer
+        m.extend(inst(OP_VARIABLE, &[18, 19, STORAGE_CLASS_WORKGROUP])); // %19 Workgroup
+        m.extend(inst(54, &[2, 1, 0, 3])); // OpFunction
+        m.extend(inst(248, &[11])); // OpLabel %11
+        m.extend(inst(OP_ACCESS_CHAIN, &[7, 12, 10, 8])); // %12 StorageBuffer ptr
+        let sb_load_pos = m.len();
+        m.extend(inst(OP_LOAD, &[4, 13, 12, 0x30, 9])); // StorageBuffer MPV QueueFamily
+        m.extend(inst(OP_ACCESS_CHAIN, &[20, 21, 19, 8])); // %21 Workgroup ptr
+        let wg_load_pos = m.len();
+        m.extend(inst(OP_LOAD, &[4, 22, 21, 0x30, 15])); // Workgroup MPV Workgroup
+        m.extend(inst(OP_STORE, &[21, 13, 0x28, 15])); // Workgroup MPA Workgroup
+        m.extend(inst(OP_STORE, &[12, 22, 0x28, 9])); // StorageBuffer MPA QueueFamily
+        m.extend(inst(253, &[])); // OpReturn
+        m.extend(inst(56, &[])); // OpFunctionEnd
+
+        validate_spirv(&m);
+        let mut code = std::borrow::Cow::Borrowed(&m[..]);
+        assert_eq!(device_scope(&mut code), 1, "only StorageBuffer load should be marked Volatile");
+        assert_eq!(code[sb_load_pos + 4], 0x31, "StorageBuffer load must keep Volatile");
+        assert_eq!(code[wg_load_pos + 4], 0x30, "Workgroup LDS load must NOT be marked Volatile");
+        validate_spirv(&code);
+
+        // A module with ONLY Workgroup MakePointerVisible loads must remain Cow::Borrowed (0 edits).
+        let mut wg_only = vec![0x0723_0203, 0x0001_0600, 0, 30, 0];
+        wg_only.extend(inst(OP_TYPE_POINTER, &[20, STORAGE_CLASS_WORKGROUP, 4]));
+        wg_only.extend(inst(OP_ACCESS_CHAIN, &[20, 21, 19, 8]));
+        wg_only.extend(inst(OP_LOAD, &[4, 22, 21, 0x30, 15]));
+        let mut wg_cow = std::borrow::Cow::Borrowed(&wg_only[..]);
+        assert_eq!(device_scope(&mut wg_cow), 0);
+        assert!(matches!(wg_cow, std::borrow::Cow::Borrowed(_)));
     }
 }
