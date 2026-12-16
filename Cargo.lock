@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "boxon"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "boxon-bench"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "boxon-core"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "anyhow",
  "ccd",
@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "boxon-formats"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "libc",
  "miniz_oxide 0.9.1",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "boxon-game"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "boxon-core",
  "memchr",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "boxon-gpu-vk"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "boxon-gui"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "boxon-hle"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "boxon-core",
  "boxon-formats",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "boxon-loader"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "boxon-pe"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "boxon-pipeline"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "boxon-save-tool"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "anyhow",
  "boxon-formats",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "boxon-ui"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "slint",
  "slint-build",
@@ -6829,7 +6829,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "anyhow",
  "clap",
