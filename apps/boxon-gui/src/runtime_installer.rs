@@ -429,6 +429,42 @@ where
     ))
 }
 
+/// Maximum time to wait for the next TCP chunk during runtime download before failing (`#538`).
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Poll slice while awaiting a download chunk so Cancel aborts a stalled stream within <= 250 ms (`#538`).
+const DOWNLOAD_CANCEL_POLL: Duration = Duration::from_millis(250);
+
+/// Awaits one chunk from `fut` while polling `cancel` every `poll_interval`, failing cleanly if no
+/// bytes arrive within `stall_timeout` (`#538`).
+async fn next_chunk_cancellable<T, E, F>(
+    fut: F,
+    cancel: &AtomicBool,
+    poll_interval: Duration,
+    stall_timeout: Duration,
+) -> Result<Option<T>, String>
+where
+    F: std::future::Future<Output = Result<Option<T>, E>>,
+    E: std::fmt::Display,
+{
+    let deadline = tokio::time::Instant::now() + stall_timeout;
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Runtime installation cancelled.".to_owned());
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err("Download stalled (timed out waiting for data).".to_owned());
+        }
+        let step = poll_interval.min(deadline.saturating_duration_since(now));
+        match tokio::time::timeout(step, fut.as_mut()).await {
+            Ok(Ok(chunk)) => return Ok(chunk),
+            Ok(Err(e)) => return Err(format!("Download interrupted: {e}")),
+            Err(_) => continue,
+        }
+    }
+}
+
 async fn install_runtime_from_repo_async<F>(
     repo: &str,
     target_dir: &Path,
@@ -451,6 +487,7 @@ where
     let client = reqwest::Client::builder()
         .user_agent(format!("boxon-gui/{CURRENT_VERSION}"))
         .connect_timeout(Duration::from_secs(20))
+        .read_timeout(DOWNLOAD_STALL_TIMEOUT)
         .build()
         .map_err(|e| format!("Failed creating HTTP client: {e}"))?;
 
@@ -528,10 +565,15 @@ where
     let mut downloaded: u64 = 0;
     let mut last_emit: u64 = 0;
 
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Download interrupted: {e}"))?
+    // INVARIANT (#538): Poll `cancel` every 250 ms while awaiting each chunk so cancelling a
+    // stalled download aborts immediately and releases `AppCore::runtime_installing`.
+    while let Some(chunk) = next_chunk_cancellable(
+        resp.chunk(),
+        &cancel,
+        DOWNLOAD_CANCEL_POLL,
+        DOWNLOAD_STALL_TIMEOUT,
+    )
+    .await?
     {
         if cancel.load(Ordering::Relaxed) {
             drop(out_file);
@@ -864,5 +906,49 @@ mod tests {
             std::fs::read_to_string(root.join("proton-link")).expect("read hardlinked file"),
             "#!/bin/sh\necho hardlink-ok\n"
         );
+    }
+
+    #[test]
+    fn next_chunk_cancellable_aborts_stalled_future_on_cancel_and_timeout_538() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        // 1. Setting cancel aborts a stalled future within one poll slice (without waiting for stall timeout).
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let t0 = std::time::Instant::now();
+        let res: Result<Option<Vec<u8>>, String> = rt.block_on(async move {
+            let trigger = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                cancel_bg.store(true, Ordering::Relaxed);
+            });
+            let stalled = std::future::pending::<Result<Option<Vec<u8>>, &str>>();
+            let out = next_chunk_cancellable(
+                stalled,
+                &cancel,
+                Duration::from_millis(20),
+                Duration::from_secs(10),
+            )
+            .await;
+            let _ = trigger.await;
+            out
+        });
+        assert_eq!(res.unwrap_err(), "Runtime installation cancelled.");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "cancel must abort stalled download promptly (#538)"
+        );
+
+        // 2. Without cancel, stall timeout terminates cleanly.
+        let cancel_off = AtomicBool::new(false);
+        let res_timeout: Result<Option<Vec<u8>>, String> = rt.block_on(next_chunk_cancellable(
+            std::future::pending::<Result<Option<Vec<u8>>, &str>>(),
+            &cancel_off,
+            Duration::from_millis(15),
+            Duration::from_millis(60),
+        ));
+        assert!(res_timeout.unwrap_err().contains("Download stalled"));
     }
 }

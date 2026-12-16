@@ -1702,13 +1702,15 @@ fn unpack_zip_checked(zip_path: &Path, out_dir: &Path) -> Result<(), String> {
             }
         }
         let mut comps = raw_path.components();
-        let first = comps.next();
+        let Some(first) = comps.next() else {
+            return Err("Refusing empty path in ZIP archive.".to_owned());
+        };
         let rest: PathBuf = comps.collect();
         let stripped = if rest.as_os_str().is_empty() {
             if normalized.ends_with('/') {
                 continue;
             }
-            PathBuf::from(first.expect("non-empty path").as_os_str())
+            PathBuf::from(first.as_os_str())
         } else {
             rest
         };
@@ -1798,6 +1800,74 @@ pub fn apply_tar_gz_to_dirs(
     apply_unpacked_tree(staging.path(), bin_dst, lib_dst, gui_exe_override)
 }
 
+/// Validates that `link_target` resolved lexically from `entry_rel.parent()` never escapes the
+/// archive root (rejecting absolute/prefixed paths and `..` traversal above root while permitting
+/// intra-archive relative links such as `lib/boxon/wine/x86_64-unix/boxon_vkback.so -> ../../libvkback_unix.so`)
+/// (`#538`).
+#[cfg(any(unix, test))]
+fn validate_tar_symlink_target(entry_rel: &Path, link_target: &Path) -> Result<(), String> {
+    if link_target.is_absolute() {
+        return Err(format!(
+            "Refusing absolute symlink in update archive: {} -> {}",
+            entry_rel.display(),
+            link_target.display()
+        ));
+    }
+    let mut depth: isize = entry_rel
+        .parent()
+        .map_or(0, |p| {
+            p.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count() as isize
+        });
+    for c in link_target.components() {
+        match c {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(format!(
+                        "Refusing symlink escaping update archive root: {} -> {}",
+                        entry_rel.display(),
+                        link_target.display()
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Refusing unsafe symlink in update archive: {} -> {}",
+                    entry_rel.display(),
+                    link_target.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensures no existing ancestor of `stripped` under `out_dir` is a symlink so archive entries
+/// cannot traverse through an earlier symlink to write outside `out_dir` (`#538`).
+fn ensure_no_symlink_ancestors(out_dir: &Path, stripped: &Path) -> Result<(), String> {
+    let mut cur = out_dir.to_path_buf();
+    if let Some(parent) = stripped.parent() {
+        for comp in parent.components() {
+            if let Component::Normal(seg) = comp {
+                cur.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(format!(
+                        "Refusing archive entry traversing through symlink ancestor: {}",
+                        stripped.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn unpack_tar_gz_checked(tar_gz: &Path, out_dir: &Path) -> Result<(), String> {
     let file = std::fs::File::open(tar_gz).map_err(|e| e.to_string())?;
     let dec = GzDecoder::new(file);
@@ -1807,17 +1877,15 @@ fn unpack_tar_gz_checked(tar_gz: &Path, out_dir: &Path) -> Result<(), String> {
     for entry in ar.entries().map_err(|e| e.to_string())? {
         let mut entry = entry.map_err(|e| e.to_string())?;
         let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
-        let mut comps = rel.components();
-        // Strip top-level archive folder (e.g. `boxon-linux-x86_64/...`) safely.
-        let _first = comps.next();
-        let stripped: PathBuf = comps.collect();
-        if stripped.as_os_str().is_empty() {
-            continue;
-        }
-        for c in stripped.components() {
+        // INVARIANT (#538): Validate EVERY component of `rel` before stripping the top-level
+        // archive directory, skipping only leading `./` (`Component::CurDir`) and rejecting any
+        // `..`, root, or prefix component anywhere in the path.
+        let mut normal_segs = Vec::new();
+        for c in rel.components() {
             match c {
-                Component::Normal(_) => {}
-                _ => {
+                Component::CurDir => {}
+                Component::Normal(seg) => normal_segs.push(seg.to_os_string()),
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(format!(
                         "Refusing unsafe path in update archive: {}",
                         rel.display()
@@ -1825,18 +1893,36 @@ fn unpack_tar_gz_checked(tar_gz: &Path, out_dir: &Path) -> Result<(), String> {
                 }
             }
         }
+        // Strip top-level archive folder (e.g. `boxon-linux-x86_64/...` or `./boxon-linux-x86_64/...`).
+        if normal_segs.len() <= 1 {
+            continue;
+        }
+        let stripped: PathBuf = normal_segs.into_iter().skip(1).collect();
+        ensure_no_symlink_ancestors(out_dir, &stripped)?;
         let target = out_dir.join(&stripped);
         if entry.header().entry_type().is_dir() {
             std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
         } else if entry.header().entry_type().is_symlink() {
+            let link_target = entry
+                .link_name()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| {
+                    format!(
+                        "Refusing symlink without target in update archive: {}",
+                        rel.display()
+                    )
+                })?;
+            #[cfg(any(unix, test))]
+            validate_tar_symlink_target(&stripped, link_target.as_ref())?;
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let _ = std::fs::remove_file(&target);
             #[cfg(unix)]
-            if let Some(link_target) = entry.link_name().map_err(|e| e.to_string())? {
-                std::os::unix::fs::symlink(link_target, &target).map_err(|e| e.to_string())?;
-            }
+            std::os::unix::fs::symlink(link_target.as_ref(), &target)
+                .map_err(|e| e.to_string())?;
+            #[cfg(not(unix))]
+            let _ = link_target;
         } else if entry.header().entry_type().is_file() {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -2559,5 +2645,74 @@ bad-line
         write_test_zip(&bad_zip, &[("boxon-windows-x86_64/../escape.exe", b"evil", false)]);
         let err = apply_windows_zip_to_dir(&bad_zip, &gui_exe).unwrap_err();
         assert!(err.contains("unsafe path"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn archive_extractors_reject_empty_zip_and_escaping_symlinks_and_allow_dot_slash_538() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Empty ZIP entry name must return Err (never panic).
+        let empty_zip = tmp.path().join("empty-name.zip");
+        write_test_zip(&empty_zip, &[("", b"bad", false)]);
+        let out_zip = tmp.path().join("out-zip");
+        let err = unpack_zip_checked(&empty_zip, &out_zip).unwrap_err();
+        assert!(err.contains("empty path"), "unexpected error: {err}");
+
+        // 2. Relative `./boxon-linux-x86_64/...` tarball extracts cleanly instead of stripping `.`.
+        let dot_tar = tmp.path().join("dot-slash.tar.gz");
+        {
+            let f = std::fs::File::create(&dot_tar).unwrap();
+            let enc = GzEncoder::new(f, Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut h = tar::Header::new_gnu();
+            let bytes = b"gui-bin";
+            h.set_size(bytes.len() as u64);
+            h.set_mode(0o755);
+            h.set_cksum();
+            tar.append_data(&mut h, "./boxon-linux-x86_64/bin/boxon-gui", &bytes[..])
+                .unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let dot_out = tmp.path().join("dot-out");
+        unpack_tar_gz_checked(&dot_tar, &dot_out).unwrap();
+        assert_eq!(std::fs::read(dot_out.join("bin/boxon-gui")).unwrap(), b"gui-bin");
+
+        // 3. validate_tar_symlink_target permits intra-archive relative links and rejects escapes.
+        assert!(
+            validate_tar_symlink_target(
+                Path::new("lib/boxon/wine/x86_64-unix/boxon_vkback.so"),
+                Path::new("../../libvkback_unix.so")
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_tar_symlink_target(Path::new("bin/evil"), Path::new("../../etc/passwd"))
+                .is_err()
+        );
+        assert!(
+            validate_tar_symlink_target(Path::new("bin/evil"), Path::new("/etc/passwd")).is_err()
+        );
+
+        // 4. Tarball containing an escaping symlink is rejected cleanly.
+        let bad_sym_tar = tmp.path().join("bad-sym.tar.gz");
+        {
+            let f = std::fs::File::create(&bad_sym_tar).unwrap();
+            let enc = GzEncoder::new(f, Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            h.set_cksum();
+            tar.append_link(&mut h, "boxon-linux-x86_64/bin/escape", "../../etc/passwd")
+                .unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let sym_out = tmp.path().join("sym-out");
+        let err = unpack_tar_gz_checked(&bad_sym_tar, &sym_out).unwrap_err();
+        assert!(
+            err.contains("escaping update archive root") || err.contains("unsafe"),
+            "unexpected error: {err}"
+        );
     }
 }

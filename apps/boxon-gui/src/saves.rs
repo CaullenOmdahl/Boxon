@@ -62,6 +62,11 @@ pub fn export_container(root: &Path, container: &str, out_dir: &Path) -> Result<
         .with_context(|| format!("reading container {container:?} from {}", root.display()))?;
     let mut paths = Vec::with_capacity(blobs.len());
     for (bname, data) in blobs {
+        // INVARIANT (#538): Reject manifest blob names containing path separators, `..`, or
+        // drive/root prefixes so corrupt/crafted containers cannot write outside `out_dir`.
+        if !is_plain_name(&bname) {
+            bail!("unsafe blob name {bname:?} in container {container:?}");
+        }
         let out_file = out_dir.join(bname);
         std::fs::write(&out_file, &data)?;
         paths.push(out_file);
@@ -1216,6 +1221,23 @@ mod tests {
             list_backups(&backups).unwrap().len(),
             before,
             "no snapshot for a refused import"
+        );
+    }
+
+    #[test]
+    fn export_container_rejects_unsafe_blob_names_538() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("saves");
+        let out_dir = tmp.path().join("export");
+        import_container_blob(&root, "slot0", "slot0", "../escape.bin", b"payload").unwrap();
+        let err = export_container(&root, "slot0", &out_dir).unwrap_err();
+        assert!(
+            err.to_string().contains("unsafe blob name"),
+            "export_container must reject traversal blob names (#538): {err}"
+        );
+        assert!(
+            !tmp.path().join("escape.bin").exists(),
+            "unsafe blob name must never write outside out_dir"
         );
     }
 }
