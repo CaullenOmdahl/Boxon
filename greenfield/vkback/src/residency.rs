@@ -16,6 +16,15 @@
 //! guards. On ReBAR and UMA devices (one device-local heap) both are the same heap. Only a device
 //! with no device-local heap falls back to `Kind::Vram`'s, as before. Renderer and descriptor
 //! threads; no locks beyond the 50 ms budget caches.
+//!
+//! Host-RAM admission floor (#150): `over_line` also takes the host side of the GTT line from
+//! `/proc/meminfo` `MemAvailable` (cached 250 ms). Boxon may keep at most
+//! `avail - BOXON_HOST_RAM_FLOOR_MB` bytes above the GTT headroom; when less remains, `og` turns
+//! positive, `room_for_textures` refuses new streamed textures, GTT demotions stop and
+//! `let_go_idle` evicts idle textures, keeping host RAM out of swap so a long frame stall does not
+//! trip the title's 30 s hang watchdog (and a 32 GiB host does not OOM/oomd-kill the launcher).
+//! `BOXON_HOST_RAM_FLOOR_MB=0` disables the clamp (default 1024 MiB; `VKB_GTT_BUDGET_GB` still
+//! caps the driver budget first).
 
 use crate::{img_bytes, residency, VulkanBackend};
 use ash::vk;
@@ -177,6 +186,12 @@ pub(crate) enum Ensured {
 /// so transient RTAS bursts do not permanently lock VRAM placement off).
 const ROOM_HYSTERESIS: i64 = 96 << 20;
 
+/// Headroom kept below the physical GTT budget (`#272`): 10% bounded to `[2 GiB, budget/6]`.
+#[inline]
+pub(crate) fn gtt_headroom(gtt_budget: u64) -> u64 {
+    (gtt_budget / 10).max(2 << 30).min(gtt_budget / 6)
+}
+
 /// Computes `(over_vram, over_gtt)` in bytes (negative means under the line / headroom remains).
 ///
 /// Uses a single budget-relative VRAM headroom (`max(budget / 8, 1.5 GiB)`, capped at `budget / 4`
@@ -200,8 +215,7 @@ pub(crate) fn compute_over_line(
     let rt_reserve = crate::streambudget::rt_reserve(vram_budget);
     let kept = rt_reserve.saturating_sub(targets);
     let ov = (vram_usage + kept).saturating_sub(arena_free) as i64 - vram_line as i64;
-    let gtt_headroom = (gtt_budget / 10).max(2 << 30).min(gtt_budget / 6);
-    let gtt_line = gtt_budget.saturating_sub(gtt_headroom);
+    let gtt_line = gtt_budget.saturating_sub(gtt_headroom(gtt_budget));
     let og = if gtt_budget == 0 {
         i64::MIN / 2
     } else {
@@ -334,39 +348,83 @@ pub(crate) fn has_safety_floor(usage: u64, budget: u64) -> bool {
     budget == 0 || usage.saturating_add(512 << 20) < budget
 }
 
-/// #150: Cached host available RAM probe (250 ms TTL, zero per-draw syscalls).
-/// Returns `true` when available host RAM is below `floor_bytes` (`0` = disabled).
-#[cfg(test)]
-pub(crate) fn host_ram_below_floor(floor_bytes: u64) -> bool {
-    if floor_bytes == 0 {
-        return false;
-    }
-    static CACHE: std::sync::Mutex<(Option<std::time::Instant>, u64)> = std::sync::Mutex::new((None, u64::MAX));
-    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let fresh = g.0.is_some_and(|t| t.elapsed().as_millis() < 250);
-    let avail = if fresh {
-        g.1
-    } else {
-        let a = read_host_avail_bytes().unwrap_or(u64::MAX);
-        *g = (Some(std::time::Instant::now()), a);
-        a
-    };
-    avail < floor_bytes
+/// Default host available-RAM floor (MiB) kept free for the OS/desktop while Boxon's streamed
+/// textures occupy GTT (`#150`). `BOXON_HOST_RAM_FLOOR_MB=0` disables the host clamp.
+pub(crate) const HOST_RAM_FLOOR_DEFAULT_MB: u64 = 1024;
+/// Upper bound accepted from `BOXON_HOST_RAM_FLOOR_MB` (1 TiB, effectively disabling the clamp).
+const HOST_RAM_FLOOR_MAX_MB: u64 = 1 << 20;
+
+/// Configured host available-RAM floor in bytes (`BOXON_HOST_RAM_FLOOR_MB`, read once; default
+/// 1024 MiB, `0` = disabled).
+///
+/// #150: Owner/removal: keep the OS/desktop out of swap while streamed textures live in GTT;
+/// remove once `umem`/`vkback` no longer place streamed textures in host-visible memory on
+/// discrete GPUs.
+pub(crate) fn host_ram_floor_bytes() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        crate::envc!("BOXON_HOST_RAM_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(HOST_RAM_FLOOR_DEFAULT_MB)
+            .min(HOST_RAM_FLOOR_MAX_MB)
+            .saturating_mul(1 << 20)
+    })
 }
 
-#[cfg(test)]
-fn read_host_avail_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-                return Some(kb * 1024);
-            }
-        }
-    }
+/// Pure parser for the `MemAvailable:` line of `/proc/meminfo` (bytes) (`#150`).
+pub(crate) fn parse_mem_available_bytes(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let rest = line.strip_prefix("MemAvailable:")?;
+        let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        Some(kb.saturating_mul(1024))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_host_available_bytes() -> Option<u64> {
+    parse_mem_available_bytes(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_host_available_bytes() -> Option<u64> {
     None
+}
+
+/// Cached host `MemAvailable` bytes (250 ms TTL, zero per-frame syscalls); `None` when host RAM
+/// availability is unavailable (non-Linux or unreadable `/proc/meminfo`) (`#150`).
+pub(crate) fn host_available_bytes() -> Option<u64> {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<u64>)>> =
+        std::sync::Mutex::new(None);
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, value)) = *g
+        && at.elapsed().as_millis() < 250
+    {
+        return value;
+    }
+    let value = read_host_available_bytes();
+    *g = Some((std::time::Instant::now(), value));
+    value
+}
+
+/// Host-RAM side of the GTT line (`#150`): positive bytes mean less than the GTT headroom of host
+/// RAM remains above `floor`, so Boxon must stop adding GTT memory and evict textures. Negative
+/// (or `i64::MIN / 2` when disabled/unavailable/zero budget) leaves the driver's GTT line in charge.
+pub(crate) fn host_gtt_over(gtt_budget: u64, host_avail: Option<u64>, floor: u64) -> i64 {
+    let Some(avail) = host_avail else {
+        return i64::MIN / 2;
+    };
+    if floor == 0 || gtt_budget == 0 {
+        return i64::MIN / 2;
+    }
+    let headroom = gtt_headroom(gtt_budget).min(i64::MAX as u64) as i64;
+    let allowed = avail.saturating_sub(floor).min(i64::MAX as u64) as i64;
+    headroom.saturating_sub(allowed)
+}
+
+/// Whether host available RAM is below the configured floor plus `gtt_budget`'s headroom.
+pub(crate) fn host_ram_pressure_for(gtt_budget: u64) -> bool {
+    host_gtt_over(gtt_budget, host_available_bytes(), host_ram_floor_bytes()) > 0
 }
 
 /// Evaluates whether there is room for new VRAM textures, requiring `hysteresis` extra headroom to
@@ -551,6 +609,12 @@ impl VulkanBackend {
         // Credit all usable free bytes in device-local arena blocks (GTT blocks hold spilled textures).
         let arena_free = self.res.arena.free_where(|ty| self.device_local(ty));
         let (phys_ov, og) = compute_over_line(v.heap_usage, v.heap_budget, g.heap_usage, g.heap_budget, targets, arena_free);
+        // INVARIANT (#150): the GTT line also obeys the host-RAM floor + GTT headroom, not only
+        // the driver's `heapBudget` (RADV reports ~half of host RAM for GTT). Without this a
+        // 32 GiB host fills 13+ GiB of GTT -> swap/OOM thrash -> title 30 s hang watchdog and
+        // unclean launcher death; positive `og` refuses new textures, stops GTT demotions, and
+        // lets `let_go_idle` evict them until `MemAvailable` recovers.
+        let og = og.max(host_gtt_over(g.heap_budget, host_available_bytes(), host_ram_floor_bytes()));
         // INVARIANT (#272): `auto` resolves from the largest `DEVICE_LOCAL` heap
         // (`streambudget::resolve`); an explicit value resolves to exactly `N << 20` as before.
         // `v` is that same heap (`cached_line_budget`: where streamed textures live, and what the
@@ -601,13 +665,17 @@ impl VulkanBackend {
             pw.record(high_pressure, cap);
             self.res.pressure_win.set(pw);
         }
+        let host_pressure = self.host_ram_pressure();
         let completed = self.completed_serial();
-        self.reclaim_arena_with_pool(completed, high_pressure);
+        self.reclaim_arena_with_pool(completed, high_pressure || host_pressure);
         self.res.life.gtt_room_at = None;
         let was_room = self.res.room_at.1;
         let over = self.over_line();
-        let room = over.is_none_or(|(v, g, _)| room_with_hysteresis(was_room, v, g, ROOM_HYSTERESIS));
-        let any_place = room || over.is_none_or(|(_, g, _)| g < 0);
+        // INVARIANT (#150): host-RAM pressure denies new texture placement even if the driver's
+        // GTT budget still shows room; the GTT line's own positive `og` also keeps `room` false.
+        let room = !host_pressure
+            && over.is_none_or(|(v, g, _)| room_with_hysteresis(was_room, v, g, ROOM_HYSTERESIS));
+        let any_place = room || (!host_pressure && over.is_none_or(|(_, g, _)| g < 0));
         // Room again (in VRAM or GTT): wake refused slots so they can spill or re-enter VRAM (#194).
         if (room && !was_room) || (any_place && !self.desc.refused_slots.is_empty()) {
             let refused: Vec<u64> = self.desc.refused_slots.drain().collect();
@@ -637,6 +705,13 @@ impl VulkanBackend {
             .is_none_or(|v| has_safety_floor(v.heap_usage, v.heap_budget))
     }
 
+    /// True when the host-RAM floor (`#150`) currently pushes the GTT line positive, so texture
+    /// placement and GTT demotion must stop and idle textures should drain.
+    pub(crate) fn host_ram_pressure(&self) -> bool {
+        let Some(tm) = self.tm.as_ref() else { return false };
+        host_ram_pressure_for(gtt_budget(tm).heap_budget)
+    }
+
     /// Marks a live `flags & 7 != 0` target as used on the current present (`#503` Phase 0/5).
     /// O(1) lookup-only fast path: non-target IDs never allocate or insert into `target_last_used`,
     /// and `gtt_targets` is only checked when at least one target has been demoted to GTT.
@@ -661,6 +736,7 @@ impl VulkanBackend {
     pub(crate) fn let_go_idle(&mut self) {
         let t0 = crate::tick::Tick::now();
         let high_pressure = self.device_local_pressure();
+        let host_pressure = self.host_ram_pressure();
         if let Some(v) = self.cached_line_budget()
             && v.heap_budget > 0
         {
@@ -675,7 +751,7 @@ impl VulkanBackend {
         self.promote_hot_gtt_textures(completed, high_pressure);
         self.promote_touched_gtt_targets(completed, high_pressure);
         self.demote_stale_targets(completed, high_pressure);
-        let reclaimed = self.reclaim_arena_with_pool(completed, high_pressure);
+        let reclaimed = self.reclaim_arena_with_pool(completed, high_pressure || host_pressure);
         if reclaimed > 0 {
             self.res.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
             self.res.life.gtt_room_at = None;
@@ -726,7 +802,9 @@ impl VulkanBackend {
         } else {
             64
         };
-        let vram_pressure = !soft_cap && ov >= og;
+        // INVARIANT (#150): host-RAM pressure also evicts GTT-resident idle textures (not only
+        // VRAM ones) and forbids warm VRAM -> GTT demotion while host RAM is under the floor.
+        let vram_pressure = !soft_cap && !host_pressure && ov >= og;
         let mut to_free = if soft_cap {
             (streamed_bytes.saturating_sub(streamed_cap) as i64).max(if self.res.unnamed.len() > 2048 { 64 << 20 } else { 0 })
         } else {
@@ -861,6 +939,25 @@ impl VulkanBackend {
             let (v, g) = (t.m.budget(umem::Kind::Vram), residency::gtt_budget(t));
             format!("; VRAM {}/{} MB, GTT {}/{} MB (use/budget)", v.heap_usage >> 20, v.heap_budget >> 20, g.heap_usage >> 20, g.heap_budget >> 20)
         }).unwrap_or_default();
+        // #150: surface the host-RAM clamp only while it is active so future reports show why
+        // streamed textures were refused / evicted.
+        let host_note = match (self.tm.as_ref(), host_available_bytes(), host_ram_floor_bytes()) {
+            (Some(t), Some(avail), floor) if floor > 0 => {
+                let g = gtt_budget(t);
+                let over = host_gtt_over(g.heap_budget, Some(avail), floor);
+                if over > 0 {
+                    format!(
+                        "; host RAM low: available {} MB, floor {} MB (GTT host over {} MB)",
+                        avail >> 20,
+                        floor >> 20,
+                        over >> 20
+                    )
+                } else {
+                    String::new()
+                }
+            }
+            _ => String::new(),
+        };
         let kept_b: u64 = self.res.kept_shown.values().map(|(_, i)| approx(i)).sum();
         let temps: u64 = self.sync.inflight_temps.iter().flat_map(|(_, b)| b.iter()).map(|b| b.size).sum();
         let report = umem::memreport::summary();
@@ -937,7 +1034,7 @@ impl VulkanBackend {
             pw_snap.cap_min >> 20,
             pw_snap.cap_max >> 20,
         );
-        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); img_pool {} (~{} MB, hits {pool_hits} misses {pool_misses} evicted {pool_evicted} expired {pool_expired}; precreated {pre_ready} ready, hits {pre_hits} made {pre_made}); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free; VRAM {v_blk} blks {} MB free, GTT {g_blk} blks {} MB free; {empty} empty, largest free range {} MB){heaps}{pad}; CPU uploads {} ({} MB; host_image_copy {} / {} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{census}{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.res.img_pool.len(), self.res.img_pool.total_bytes() >> 20, self.res.kept_shown.len(), kept_b >> 20, self.desc.twins.len(), temps >> 20, free >> 20, v_free >> 20, g_free >> 20, largest >> 20, self.res.cpu_uploads.0, self.res.cpu_uploads.1 >> 20, self.res.host_image_copies.0, self.res.host_image_copies.1 >> 20, self.desc.exact.usage().0, self.desc.exact.usage().1 >> 10, self.desc.exact_copies, self.desc.exact_backs)
+        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); img_pool {} (~{} MB, hits {pool_hits} misses {pool_misses} evicted {pool_evicted} expired {pool_expired}; precreated {pre_ready} ready, hits {pre_hits} made {pre_made}); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free; VRAM {v_blk} blks {} MB free, GTT {g_blk} blks {} MB free; {empty} empty, largest free range {} MB){heaps}{host_note}{pad}; CPU uploads {} ({} MB; host_image_copy {} / {} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{census}{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.res.img_pool.len(), self.res.img_pool.total_bytes() >> 20, self.res.kept_shown.len(), kept_b >> 20, self.desc.twins.len(), temps >> 20, free >> 20, v_free >> 20, g_free >> 20, largest >> 20, self.res.cpu_uploads.0, self.res.cpu_uploads.1 >> 20, self.res.host_image_copies.0, self.res.host_image_copies.1 >> 20, self.desc.exact.usage().0, self.desc.exact.usage().1 >> 10, self.desc.exact_copies, self.desc.exact_backs)
     }
 
     /// Gives the command pool's free list back once a second (`retire`).
@@ -989,7 +1086,10 @@ pub(crate) fn gtt_budget(tm: &crate::tmem::TitleMemory) -> umem::Budget {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_streaming_budget, arena_streamed_cap_bytes, compute_over_line, room_with_hysteresis, ROOM_HYSTERESIS};
+    use super::{
+        apply_streaming_budget, arena_streamed_cap_bytes, compute_over_line, gtt_headroom,
+        host_gtt_over, parse_mem_available_bytes, room_with_hysteresis, ROOM_HYSTERESIS,
+    };
 
     const MIB: u64 = 1 << 20;
 
@@ -1062,7 +1162,43 @@ mod tests {
         assert!(super::vram_high_pressure(13_742 * MIB, 14_426 * MIB));
         assert_eq!(super::arena_streamed_cap_bytes_for(14_426 * MIB, true, 512 * MIB), 1_792 * MIB);
         assert_eq!(super::arena_streamed_cap_bytes_for(14_426 * MIB, false, 512 * MIB), 2_048 * MIB);
-        assert!(!super::host_ram_below_floor(0));
+    }
+
+    /// INVARIANT (#150): host available RAM below floor + GTT headroom turns the GTT line
+    /// positive (evict/refuse) so a 32 GiB host cannot be pushed into swap by streamed textures.
+    #[test]
+    fn host_ram_floor_clamps_gtt_line_below_floor_plus_headroom_150() {
+        let budget = 15_520 * MIB;
+        let headroom = gtt_headroom(budget);
+        assert_eq!(headroom, 2_048 * MIB, "10% of 15520 MiB clamps to the 2 GiB floor (below budget/6)");
+        // Healthy host: plenty of RAM above the floor, so the host side stays negative.
+        assert!(host_gtt_over(budget, Some(16_384 * MIB), 1_024 * MIB) < 0);
+        // Exactly floor + headroom available: on the line boundary (not yet over).
+        assert_eq!(
+            host_gtt_over(budget, Some(1_024 * MIB + headroom), 1_024 * MIB),
+            0
+        );
+        // Below the floor: allowed host growth is zero, so the whole headroom is over.
+        assert_eq!(
+            host_gtt_over(budget, Some(512 * MIB), 1_024 * MIB),
+            headroom as i64
+        );
+        assert_eq!(
+            host_gtt_over(budget, Some(0), 1_024 * MIB),
+            headroom as i64
+        );
+        // Disabled floor, no GTT budget, or an unavailable host probe never blocks.
+        assert_eq!(host_gtt_over(budget, Some(0), 0), i64::MIN / 2);
+        assert_eq!(host_gtt_over(0, Some(0), 1_024 * MIB), i64::MIN / 2);
+        assert_eq!(host_gtt_over(budget, None, 1_024 * MIB), i64::MIN / 2);
+    }
+
+    #[test]
+    fn meminfo_memavailable_parser_reads_bytes_150() {
+        let text = "MemTotal: 32768000 kB\nMemFree: 100 kB\nMemAvailable: 1310720 kB\n";
+        assert_eq!(parse_mem_available_bytes(text), Some(1_310_720 * 1024));
+        assert_eq!(parse_mem_available_bytes("MemFree: 1 kB\n"), None);
+        assert_eq!(parse_mem_available_bytes("MemAvailable: junk kB\n"), None);
     }
 
     /// INVARIANT (#272): the streamed-bytes cap is bounded by the physical line's heap, which is

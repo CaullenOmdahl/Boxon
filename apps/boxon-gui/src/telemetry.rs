@@ -9,6 +9,10 @@
 //! an explicit user action. Optional per-report screenshots (`screenshot_png_b64`) are strictly
 //! gated to the private intake (`submit_report_http`) and never included in GitHub issue URLs,
 //! public/offline Markdown summaries, or exported `.tar.gz` bundles (Rule #1).
+//! Loaded local reports (e.g. a startup-salvaged launcher crash created before the deferred
+//! hardware probe) have their placeholder GPU block backfilled from the current hardware snapshot
+//! (`backfill_loaded_gpu`, #474), so a report no longer says `No graphics card detected` on a
+//! working adapter.
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -667,6 +671,9 @@ fn build_draft_sync(
     let mut report = if let Some(id) = local_report_id.map(str::trim).filter(|s| !s.is_empty()) {
         let mut loaded = load_local_report(&reports_dir(data_dir), id)?;
         resanitize_loaded_report(&mut loaded, home.as_deref(), user.as_deref(), &extras);
+        // INVARIANT (#474): startup-salvaged reports are built before the deferred hardware
+        // probe; backfill their placeholder GPU block when the probe result is available.
+        backfill_loaded_gpu(&mut loaded, snap);
         loaded
     } else {
         let default_kind = kind_opt
@@ -746,6 +753,9 @@ fn finalize_report_sync(
     let mut report = if let Some(id) = local_report_id.map(str::trim).filter(|s| !s.is_empty()) {
         let mut loaded = load_local_report(&reports_dir(data_dir), id)?;
         resanitize_loaded_report(&mut loaded, home.as_deref(), user.as_deref(), &extras);
+        // INVARIANT (#474): startup-salvaged reports are built before the deferred hardware
+        // probe; backfill their placeholder GPU block when the probe result is available.
+        backfill_loaded_gpu(&mut loaded, snap);
         loaded
     } else {
         build_report_from_snapshot(
@@ -806,6 +816,64 @@ fn build_report_from_snapshot(
         auto_prompted,
         extras,
     )
+}
+
+/// Builds the report's GPU telemetry block from a hardware snapshot (`#474`).
+///
+/// `fallback_budget_mb` supplies `effective_budget_bytes` when the adapter did not report one
+/// (the live session log's parsed VRAM budget); loaded reports pass their own metrics value.
+fn gpu_telemetry_from_hw(
+    hw: &HardwareReport,
+    fallback_budget_mb: Option<u64>,
+) -> GpuTelemetry {
+    let active_gpu = selected_or_primary_gpu(hw);
+    let gpu_name = active_gpu
+        .map(|g| g.name.clone())
+        .unwrap_or_else(|| hw.active_gpu_name());
+    let (vendor, driver) = infer_gpu_vendor_driver(&gpu_name);
+    let rebar = active_gpu.and_then(|g| {
+        if g.detail.contains("Resizable BAR is off") {
+            Some(false)
+        } else if g.usable {
+            Some(true)
+        } else {
+            None
+        }
+    });
+    let device_type = active_gpu
+        .map(|g| g.kind.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty());
+    let is_uma = device_type.as_deref().map(|k| k == "integrated");
+    let local_heap_bytes = active_gpu.and_then(|g| g.local_heap_bytes);
+    let effective_budget_bytes = active_gpu
+        .and_then(|g| g.effective_budget_bytes)
+        .or_else(|| fallback_budget_mb.map(|mb| mb << 20));
+    GpuTelemetry {
+        name: gpu_name,
+        vendor,
+        driver,
+        vram_mb: active_gpu.and_then(|g| g.vram_mb),
+        rebar,
+        vrs: active_gpu.and_then(|g| g.vrs),
+        hdr10: hw.hdr10,
+        device_type,
+        is_uma,
+        local_heap_bytes,
+        effective_budget_bytes,
+    }
+}
+
+/// Backfills a startup-salvaged report's placeholder GPU block once the deferred hardware probe
+/// has produced an adapter (`#474`: salvage runs before `refresh_hardware` so the window opens
+/// immediately, which used to leave `gpu: No graphics card detected` in launcher crash reports).
+/// Only touches the placeholder, never a deliberately recorded adapter.
+fn backfill_loaded_gpu(report: &mut TelemetryReport, snap: &CaptureSnapshot) {
+    let placeholder =
+        report.gpu.name.trim().is_empty() || report.gpu.name == "No graphics card detected";
+    if !placeholder || snap.hw.gpus.is_empty() {
+        return;
+    }
+    report.gpu = gpu_telemetry_from_hw(&snap.hw, report.metrics.vram_budget_mb);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -870,29 +938,7 @@ pub(crate) fn build_report_from_snapshot_in(
     } else {
         None
     };
-    let active_gpu = selected_or_primary_gpu(&snap.hw);
-    let gpu_name = active_gpu
-        .map(|g| g.name.clone())
-        .unwrap_or_else(|| snap.hw.active_gpu_name());
-    let (vendor, driver) = infer_gpu_vendor_driver(&gpu_name);
-    let rebar = active_gpu.and_then(|g| {
-        if g.detail.contains("Resizable BAR is off") {
-            Some(false)
-        } else if g.usable {
-            Some(true)
-        } else {
-            None
-        }
-    });
-
-    let device_type = active_gpu
-        .map(|g| g.kind.trim().to_ascii_lowercase())
-        .filter(|k| !k.is_empty());
-    let is_uma = device_type.as_deref().map(|k| k == "integrated");
-    let local_heap_bytes = active_gpu.and_then(|g| g.local_heap_bytes);
-    let effective_budget_bytes = active_gpu
-        .and_then(|g| g.effective_budget_bytes)
-        .or_else(|| metrics.vram_budget_mb.map(|mb| mb << 20));
+    let gpu = gpu_telemetry_from_hw(&snap.hw, metrics.vram_budget_mb);
 
     let controller_backend = match snap.cfg.controller.input_backend {
         boxon_core::controller::BackendRequest::Auto => {
@@ -976,19 +1022,7 @@ pub(crate) fn build_report_from_snapshot_in(
         summary: truncate_chars(&clean_summary, 2000),
         user_notes: truncate_chars(&clean_notes, 8000),
         system: collect_system_info_with_channel(update_channel),
-        gpu: GpuTelemetry {
-            name: gpu_name,
-            vendor,
-            driver,
-            vram_mb: active_gpu.and_then(|g| g.vram_mb),
-            rebar,
-            vrs: active_gpu.and_then(|g| g.vrs),
-            hdr10: snap.hw.hdr10,
-            device_type,
-            is_uma,
-            local_heap_bytes,
-            effective_budget_bytes,
-        },
+        gpu,
         input,
         settings: SettingsTelemetry {
             console_profile: eff.console_profile,
@@ -2249,6 +2283,96 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
             assert!(!content.contains(&b64), "Offline bundle leaked screenshot data");
             assert!(!content.contains("screenshot_png_b64"));
         }
+    }
+
+    #[test]
+    fn salvaged_report_backfills_missing_gpu_from_later_hardware_probe_474() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let log_dir = tmp.path().join("logs");
+        let empty_snap = CaptureSnapshot {
+            cfg: GlobalConfig::default(),
+            library: DiscoveryReport::default(),
+            hw: HardwareReport {
+                gpus: Vec::new(),
+                selected_gpu: None,
+                checks: Vec::new(),
+                hdr10: None,
+            },
+            launch_status: LaunchStatus::Failed("failed".to_owned()),
+            session_logs: Vec::new(),
+            connected_controllers: Vec::new(),
+        };
+        let saved = build_report_from_snapshot_in(
+            &empty_snap,
+            &log_dir,
+            "stable",
+            "crash",
+            "",
+            "",
+            false,
+            false,
+            true,
+            &[],
+        );
+        assert_eq!(saved.gpu.name, "No graphics card detected");
+        let report_id = saved.local_id.clone();
+        save_local_report(&data_dir, &saved).unwrap();
+
+        let probed_snap = CaptureSnapshot {
+            cfg: GlobalConfig::default(),
+            library: DiscoveryReport::default(),
+            hw: HardwareReport {
+                gpus: vec![crate::gpu::DetectedGpu {
+                    name: "AMD Radeon RX 7600 (RADV NAVI33)".to_owned(),
+                    kind: "Discrete".to_owned(),
+                    selector: "pci:0000:03:00.0".to_owned(),
+                    usable: true,
+                    detail: String::new(),
+                    vrs: Some(true),
+                    vram_mb: Some(8176),
+                    local_heap_bytes: Some(8_573_157_376),
+                    effective_budget_bytes: Some(8_573_157_376),
+                }],
+                selected_gpu: None,
+                checks: Vec::new(),
+                hdr10: Some(false),
+            },
+            launch_status: LaunchStatus::Idle,
+            session_logs: Vec::new(),
+            connected_controllers: Vec::new(),
+        };
+        let draft = build_report_draft(
+            &probed_snap,
+            &data_dir,
+            "stable",
+            Some("manual"),
+            None,
+            None,
+            false,
+            false,
+            Some(&report_id),
+        )
+        .unwrap();
+        assert_eq!(draft.report.gpu.name, "AMD Radeon RX 7600 (RADV NAVI33)");
+        assert_eq!(draft.report.gpu.vendor.as_deref(), Some("amd"));
+        assert_eq!(draft.report.gpu.driver.as_deref(), Some("radv"));
+        assert_eq!(draft.report.gpu.vram_mb, Some(8176));
+        assert_eq!(draft.report.gpu.device_type.as_deref(), Some("discrete"));
+
+        let finalized = finalize_report_sync(
+            &probed_snap,
+            &data_dir,
+            "stable",
+            "manual",
+            "",
+            "",
+            false,
+            false,
+            Some(&report_id),
+        )
+        .unwrap();
+        assert_eq!(finalized.gpu.name, "AMD Radeon RX 7600 (RADV NAVI33)");
     }
 
     #[test]
