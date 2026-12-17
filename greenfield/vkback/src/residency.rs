@@ -373,6 +373,7 @@ pub(crate) fn host_ram_floor_bytes() -> u64 {
 }
 
 /// Pure parser for the `MemAvailable:` line of `/proc/meminfo` (bytes) (`#150`).
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_mem_available_bytes(text: &str) -> Option<u64> {
     text.lines().find_map(|line| {
         let rest = line.strip_prefix("MemAvailable:")?;
