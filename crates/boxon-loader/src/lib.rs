@@ -52,6 +52,10 @@ mod thunks;
 mod tls;
 #[cfg(windows)]
 mod windows;
+#[cfg(any(windows, test))]
+mod wine_sync;
+#[cfg(windows)]
+pub use wine_sync::patch_wait_on_address_race;
 #[cfg(windows)]
 pub mod write_sites;
 

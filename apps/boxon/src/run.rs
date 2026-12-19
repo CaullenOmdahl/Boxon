@@ -20,6 +20,7 @@ pub fn run(
     use boxon_hle::{HleResolver, HostPolicy};
     use boxon_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    boxon_loader::patch_wait_on_address_race();
     // A target binary that relaunched itself: the old process must be gone first.
     boxon_hle::modules::lifecycle::wait_for_previous();
     boxon_loader::before_threads_end(boxon_hle::modules::before_process_end);
